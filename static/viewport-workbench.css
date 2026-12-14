@@ -1,7 +1,7 @@
 /* The workspace uses viewport-sized views rather than stacked panels. */
 html, body { height:100%; min-height:0; }
 body { margin:0; overflow:hidden; background:#101d1d; }
-.viewport-workspace { width:100%; height:100vh; height:100dvh; min-height:0; overflow:hidden; }
+.viewport-workspace { display:flex; flex-direction:column; width:100%; height:100vh; height:100dvh; min-height:0; overflow:hidden; }
 .work-form, #brush-edit-section:not(.hidden), #completion-stage:not(.hidden), #completion-editor-section:not(.hidden) { display:contents; }
 .work-screen { display:none; width:100%; height:100%; min-height:0; grid-template-columns:minmax(370px, 42%) minmax(0, 1fr); background:#101d1d; }
 .work-screen.is-active:not(.hidden) { display:grid; }
@@ -592,13 +592,19 @@ html:has(#image-dialog[open]) { overflow:hidden; }
   .work-screen .picture-result-visual { overflow:visible; }
 }
 
-/* Application chrome: top-left update prompt and top-right triple-dot menu */
+/* Application chrome: in-flow update banner and top-right triple-dot menu */
+.viewport-workspace .work-screen.is-active:not(.hidden) {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: auto;
+}
 .app-update-prompt {
-  position: fixed;
-  top: 12px;
-  left: 12px;
+  position: relative;
+  flex: 0 0 auto;
   z-index: 1200;
-  max-width: calc(100vw - 80px);
+  width: auto;
+  max-width: calc(100% - 80px);
+  margin: 8px 68px 8px 12px;
   box-sizing: border-box;
   background: #f8f7f1;
   color: #172725;
@@ -642,7 +648,7 @@ html:has(#image-dialog[open]) { overflow:hidden; }
 
 .app-menu-container {
   position: fixed;
-  top: 12px;
+  top: 8px;
   right: 12px;
   z-index: 1200;
 }

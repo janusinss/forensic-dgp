@@ -1389,6 +1389,19 @@
     byId('brush-refresh').addEventListener('click', checkService);
     byId('brush-model').addEventListener('change', () => { clearResults(); update(); });
 
+    window.dgpUpdaterBridge = {
+        endpoints: {
+            version: '/app/version',
+            check: '/app/update/check',
+            install: '/app/update/install',
+            status: '/app/update/status',
+            events: '/app/update/events',
+            cancel: '/app/update/cancel',
+        },
+        isBusy: () => Boolean(busy),
+        hasActiveInput: () => Boolean(sourceFile || (videoBatch && Array.isArray(videoBatch.items) && videoBatch.items.length > 0) || (Array.isArray(videoBatch) && videoBatch.length > 0)),
+    };
+
     const appMenuContainer = byId('app-menu-container');
     const appMenuButton = byId('app-menu-button');
     const appMenuDropdown = byId('app-menu-dropdown');
@@ -1414,6 +1427,7 @@
 
     if (appMenuButton && appMenuDropdown && appCheckUpdate) {
         appMenuButton.addEventListener('click', event => {
+            if (window.dgpUpdaterManaged === true) return;
             event.stopPropagation?.();
             const isOpen = !appMenuDropdown.classList.contains('hidden');
             setMenuOpen(!isOpen);
@@ -1421,11 +1435,13 @@
 
         if (typeof document.addEventListener === 'function') {
             document.addEventListener('click', event => {
+                if (window.dgpUpdaterManaged === true) return;
                 if (appMenuDropdown.classList.contains('hidden')) return;
                 if (appMenuContainer && typeof appMenuContainer.contains === 'function' && appMenuContainer.contains(event.target)) return;
                 setMenuOpen(false);
             });
             document.addEventListener('keydown', event => {
+                if (window.dgpUpdaterManaged === true) return;
                 if (event.key === 'Escape' && !appMenuDropdown.classList.contains('hidden')) {
                     setMenuOpen(false);
                     appMenuButton.focus?.();
@@ -1434,6 +1450,7 @@
         }
 
         appCheckUpdate.addEventListener('click', async () => {
+            if (window.dgpUpdaterManaged === true) return;
             if (updateBusy) return;
             updateBusy = true;
             appCheckUpdate.disabled = true;
@@ -1465,6 +1482,7 @@
 
     if (appInstallUpdate) {
         appInstallUpdate.addEventListener('click', async () => {
+            if (window.dgpUpdaterManaged === true) return;
             if (updateBusy) return;
             updateBusy = true;
             appInstallUpdate.disabled = true;

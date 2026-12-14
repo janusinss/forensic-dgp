@@ -2,9 +2,15 @@
 
 Local experimental face restoration, reviewed input preparation, video face capture, and optional covering removal. Generated facial detail is an estimate; these models are not qualified for identifying people.
 
-## Windows installer 0.3.4
+## Windows installer 0.3.5
 
-Download the offline Windows installer. It includes Python, packages (`onnxruntime` included) and all 10 verified models (restoration V3.4, Completion R2, and the 5 Auto Mode ONNX models). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.4 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.4)
+Download the offline Windows installer. It includes Python, packages (`onnxruntime` included) and all 10 verified models (restoration V3.4, Completion R2, and the 5 Auto Mode ONNX models). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.5 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.5)
+
+### What changed in 0.3.5
+
+- **Resilient In-App Updater Overhaul (`updater.py`, `app.py`, `updater.js`, `updater.css`)**: Replaces blocking in-app updates with a 13-state single-flight `UpdateManager` supporting ETag/`304` + 300s TTL manifest caching, HTTP 206 `Range`/`If-Range` resumable downloads into private `%LOCALAPPDATA%\DGP\updater` storage, live SSE progress/speed/ETA streaming (`/app/update/events`), cooperative cancellation retaining partial bytes, verified cache reuse, and disk-space preflight.
+- **Desktop Installer Handoff & Integrity Fixes**: Fixes Windows PowerShell 5.1 `/DIR=` space-splitting via JSON handoff config + Win32 `Quote-Win32Arg`, gracefully signals `ForensicDGP.exe --request-close` and waits for server PID + `Local\ForensicDGP-Desktop` mutex release before silent Inno Setup, preserves `{app}\release.json` (`commit` & `files`), captures `/LOG=` failure excerpts (`last_install_result.json`), retains verified installers on error for 0-byte retry, and eliminates fake version bumps / `SIGTERM` exit in non-desktop mode.
+- **Security Hardening & Update Center UI**: Enforces hop-by-hop redirect SSRF/downgrade protection, loopback `Host` + `Origin`/`Sec-Fetch-Site` CSRF (`403`), `application/json` (`415`), `413` streaming body cap, `429` SSE cap, pre-execution SHA-256 TOCTOU re-verification, and strict CSP (`0` inline styles) alongside a zero-overlap in-flow Update Center `<dialog>`, `instance_id` restart/reconnect handshake, active-work busy guard (Picture + Video queue), 24h snooze/skip persistence, and WAI-ARIA keyboard menu.
 
 ### What changed in 0.3.4
 
