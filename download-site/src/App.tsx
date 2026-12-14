@@ -30,6 +30,7 @@ const v031Features = major > 0 || minor > 3 || (minor === 3 && patch >= 1)
 const v032Features = major > 0 || minor > 3 || (minor === 3 && patch >= 2)
 const v033Features = major > 0 || minor > 3 || (minor === 3 && patch >= 3)
 const v034Features = major > 0 || minor > 3 || (minor === 3 && patch >= 4)
+const v035Features = major > 0 || minor > 3 || (minor === 3 && patch >= 5)
 
 function DownloadIcon() {
   return (
@@ -116,8 +117,10 @@ export default function App() {
               ? 'Includes Python, application libraries and models. After downloading, setup works offline. Microsoft Edge is required; setup checks available disk space. Existing installations can be updated, repaired or moved.'
               : 'First setup needs internet access, Microsoft Edge and at least 4 GB of free space. Setup shows download progress for Python and approximately 720 MiB of models.'}</p>
             {updateCheck && (
-              <p className="setup-note">{inAppUpdater
-                ? 'Use Check Update in the top-right triple-dot menu inside the app to check for updates and install verified releases in place while keeping your saved records. This release strips network update checks from the installer, fixes Avast EvoGen and Windows Defender false-positive triggers, automatically closes running Forensic DGP instances during upgrade/uninstall, uses \\\\?\\ long-path safe uninstall, and includes Windows PE version, DPI-aware and long-path launcher metadata.'
+              <p className="setup-note">{v035Features
+                ? 'Use Check Update or Update Center in the top-right triple-dot menu inside the app for resumable HTTP 206 downloads, live progress and ETA, SHA-256 verification, verified local cache retry, active-work restart protection, and graceful in-place desktop upgrades while keeping your saved records. Existing installations continue to support safe upgrade, repair, relocation, and \\\\?\\ long-path uninstall.'
+                : inAppUpdater
+                  ? 'Use Check Update in the top-right triple-dot menu inside the app to check for updates and install verified releases in place while keeping your saved records. This release strips network update checks from the installer, fixes Avast EvoGen and Windows Defender false-positive triggers, automatically closes running Forensic DGP instances during upgrade/uninstall, uses \\\\?\\ long-path safe uninstall, and includes Windows PE version, DPI-aware and long-path launcher metadata.'
                 : safeLifecycle
                   ? 'Use Check for updates on the installer’s Before you install page. To upgrade, run the newer installer in your existing folder to keep your saved records. This release automatically closes running Forensic DGP instances during upgrade/uninstall, uses \\\\?\\ long-path safe uninstall, includes Windows PE version, DPI-aware and long-path launcher metadata, quiet helper execution, and fixes startup when Windows uses different spellings of the same temporary folder.'
                   : alignedReference

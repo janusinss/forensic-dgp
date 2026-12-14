@@ -1,6 +1,33 @@
 # Cloudflare Pages deployment
 
-## Current 0.3.4 offline preview
+## Current 0.3.5 offline preview
+
+Published December 14, 2026 in Asia/Manila. The
+[live download page](https://forensic-dgp.pages.dev/) runs
+[Pages deployment fe59c2af](https://fe59c2af.forensic-dgp.pages.dev/).
+
+The [GitHub prerelease](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.5)
+references `ForensicDGP_Setup-0.3.5.exe` from build source
+`5b1ca7addbd0fd219fb75d1723040ed1c636b709` (`1,370,614,859` bytes, SHA-256
+`18282c6425264fe5c7d6f9094ee991d7bb03b04494a1289d487670d37313524e`). GitHub confirmed
+`Content-Range: bytes 0-15/1370614859` (`HTTP 206`) and exact `.sha256` match, and
+Windows Defender (`MpCmdRun.exe -Scan -ScanType 3`) reported zero threats. This
+release ships the resilient in-app updater overhaul (13-state single-flight
+`UpdateManager`, ETag/`304` + 300s TTL manifest cache, resumable HTTP 206
+downloads into private `%LOCALAPPDATA%\DGP\updater` storage, live SSE
+progress/speed/ETA streaming, Win32-quoted PowerShell `/DIR=` & `/LOG=` desktop
+handoff with `ForensicDGP.exe --request-close` + mutex wait and preserved
+`{app}\release.json`, hop-by-hop redirect SSRF/downgrade and loopback-Host CSRF
+hardening, zero-overlap Update Center `<dialog>`, `instance_id` restart/reconnect
+handshake, and Picture + Video queue active-work guards) while keeping all
+restoration, capture, completion, and frozen V3.4/R2 pipelines intact (empirically
+verified Steps 1–5 live for image and video). All 19 site tests, `tsc --noEmit`,
+Vite production build, and live Playwright audits across 375px, 768px, and 1280px
+passed with zero overflow, console, network, or accessibility errors. Published
+versions remain immutable: future updates must use a new version, build, and
+release rather than replacing `0.3.5`.
+
+## Historical 0.3.4 offline preview
 
 Published November 27, 2026 in Asia/Manila. The
 [live download page](https://forensic-dgp.pages.dev/) runs
