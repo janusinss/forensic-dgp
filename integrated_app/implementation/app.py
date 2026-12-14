@@ -7,6 +7,7 @@ from collections import OrderedDict
 import copy
 from functools import lru_cache
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -35,12 +36,20 @@ from .quality import quality_signals
 from .runtime import MAX_IMAGE_SIDE, model_contract, prepare_crop
 from .setup_models import ROOT, verify_models
 from .managed_paths import data_path
+import asyncio
+from urllib.parse import urlsplit as _urlsplit
+from fastapi.responses import JSONResponse, StreamingResponse
 from .updater import (
+    UpdateConflictError,
     UpdateUnavailableError,
     UpdateValidationError,
+    cancel_update,
     check_for_updates,
     get_current_version,
+    get_update_manager,
+    get_update_status,
     install_update,
+    start_async_install,
 )
 
 app = FastAPI(title="Forensic face restoration — IMPLEMENTATION")
@@ -223,10 +232,10 @@ def one_forward(contents, model):
         metadata = result['metadata']
         need(np.array_equal(expected, pixels) and np.array_equal(raw[~observed], canvas[~observed].astype(np.float32) / np.float32(255)),
              'Delivered RAW/PNG or padding preservation differs.')
-        need(metadata['uploaded_bytes_sha256'] == digest(contents) and metadata['geometry'] == geometry
-             and metadata['raw_rgb_sha256'] == digest(raw.tobytes())
-             and metadata['PNG_RGB8_sha256'] == digest(pixels.tobytes())
-             and metadata['PNG_file_sha256'] == digest(png_bytes), 'Worker delivery hashes differ.')
+        need(hmac.compare_digest(str(metadata['uploaded_bytes_sha256']), digest(contents)) and metadata['geometry'] == geometry
+             and hmac.compare_digest(str(metadata['raw_rgb_sha256']), digest(raw.tobytes()))
+             and hmac.compare_digest(str(metadata['PNG_RGB8_sha256']), digest(pixels.tobytes()))
+             and hmac.compare_digest(str(metadata['PNG_file_sha256']), digest(png_bytes)), 'Worker delivery hashes differ.')
         return raw_bytes, png_bytes, metadata
     except BaseException:
         STATE['uncertain'] = True
@@ -268,32 +277,248 @@ def health():
             'model_qualified': False, 'busy': LOCK.locked(), 'uncertain': STATE['uncertain']}
 
 
+_MAX_UPDATE_BODY_BYTES = 4096
+_MAX_UPDATE_SSE_STREAMS = 8
+_ACTIVE_UPDATE_SSE_STREAMS = 0
+_UPDATE_SSE_LOCK = threading.Lock()
+
+
+def is_workspace_busy() -> bool:
+    if LOCK.locked() or bool(STATE.get('active_worker')):
+        return True
+    completion_mod = sys.modules.get('implementation.completion_api')
+    if completion_mod is not None and bool(getattr(completion_mod, 'STATE', {}).get('active_worker')):
+        return True
+    capture_mod = sys.modules.get('implementation.capture_api')
+    if capture_mod is not None:
+        det_lock = getattr(capture_mod, 'DETECTION_LOCK', None)
+        if det_lock is not None and det_lock.locked():
+            return True
+        if bool(getattr(capture_mod, 'STREAMS', None)):
+            return True
+    return False
+
+
+def _enforce_same_origin_post(request: Request) -> None:
+    host_hdr = (request.headers.get('host') or '').strip()
+    if host_hdr:
+        try:
+            host_name = (_urlsplit('http://' + host_hdr).hostname or '').lower()
+        except ValueError as error:
+            raise HTTPException(403, 'Invalid host.') from error
+        if host_name not in ('localhost', '127.0.0.1', '::1'):
+            raise HTTPException(403, 'Local access only.')
+    sec_site = (request.headers.get('sec-fetch-site') or '').strip().lower()
+    if sec_site and sec_site not in ('same-origin', 'none'):
+        raise HTTPException(403, 'Cross-origin update requests are forbidden.')
+    origin = (request.headers.get('origin') or '').strip()
+    if origin:
+        if origin.lower() == 'null':
+            raise HTTPException(403, 'Cross-origin update requests are forbidden.')
+        try:
+            parsed = _urlsplit(origin)
+        except ValueError as error:
+            raise HTTPException(403, 'Cross-origin update requests are forbidden.') from error
+        expected_host = (host_hdr or request.url.netloc or '').strip().lower()
+        if not parsed.netloc or (expected_host and parsed.netloc.lower() != expected_host):
+            raise HTTPException(403, 'Cross-origin update requests are forbidden.')
+
+
+async def _parse_strict_update_body(request: Request, allowed_bool_fields: set[str]) -> dict[str, bool]:
+    _enforce_same_origin_post(request)
+    content_length = (request.headers.get('content-length') or '').strip()
+    if content_length:
+        try:
+            declared_len = int(content_length)
+        except ValueError as error:
+            raise HTTPException(400, 'Invalid Content-Length header.') from error
+        if declared_len < 0:
+            raise HTTPException(400, 'Invalid Content-Length header.')
+        if declared_len > _MAX_UPDATE_BODY_BYTES:
+            raise HTTPException(413, 'Request body is too large.')
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_UPDATE_BODY_BYTES:
+            raise HTTPException(413, 'Request body is too large.')
+        chunks.append(chunk)
+    raw = b''.join(chunks)
+
+    if not raw or not raw.strip():
+        return {}
+    content_type = (request.headers.get('content-type') or '').lower().split(';', 1)[0].strip()
+    if content_type != 'application/json':
+        raise HTTPException(415, 'Content-Type must be application/json.')
+    try:
+        parsed = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise HTTPException(400, 'Request body must be valid JSON.') from error
+    if not isinstance(parsed, dict):
+        raise HTTPException(400, 'Request body must be a JSON object.')
+    unknown = set(parsed.keys()) - allowed_bool_fields
+    if unknown:
+        raise HTTPException(400, f'Unknown request field(s): {", ".join(sorted(unknown))}.')
+    for key, value in parsed.items():
+        if type(value) is not bool:
+            raise HTTPException(400, f'Field "{key}" must be a boolean.')
+    return parsed
+
+
+def _raise_updater_http_error(error: Exception) -> None:
+    if isinstance(error, UpdateValidationError):
+        raise HTTPException(400, str(error)) from error
+    if isinstance(error, UpdateConflictError):
+        raise HTTPException(409, str(error)) from error
+    if isinstance(error, UpdateUnavailableError):
+        headers = {'Retry-After': str(error.retry_after)} if error.retry_after is not None else None
+        raise HTTPException(502, str(error), headers=headers) from error
+    raise error
+
+
 @app.get('/app/version')
 def app_version():
     return {'version': get_current_version()}
 
 
+@app.get('/app/update/status')
+async def app_update_status():
+    return await run_in_threadpool(lambda: get_update_status(busy=is_workspace_busy()))
+
+
+@app.get('/app/update/events')
+async def app_update_events(request: Request):
+    global _ACTIVE_UPDATE_SSE_STREAMS
+    query_items = list(request.query_params.multi_items())
+    seen_keys: set[str] = set()
+    once = False
+    for key, value in query_items:
+        if key != 'once':
+            raise HTTPException(400, f'Unknown query parameter: {key}.')
+        if key in seen_keys:
+            raise HTTPException(400, 'Duplicate query parameter: once.')
+        seen_keys.add(key)
+        if value not in ('0', '1'):
+            raise HTTPException(400, 'Query parameter "once" must be "0" or "1".')
+        once = value == '1'
+
+    acquired_slot = False
+    if not once:
+        with _UPDATE_SSE_LOCK:
+            if _ACTIVE_UPDATE_SSE_STREAMS >= _MAX_UPDATE_SSE_STREAMS:
+                raise HTTPException(
+                    429,
+                    'Too many concurrent update event streams.',
+                    headers={'Retry-After': '2'},
+                )
+            _ACTIVE_UPDATE_SSE_STREAMS += 1
+            acquired_slot = True
+
+    manager = get_update_manager()
+
+    async def event_stream():
+        global _ACTIVE_UPDATE_SSE_STREAMS
+        try:
+            initial = await asyncio.to_thread(lambda: manager.get_status(busy=is_workspace_busy()))
+            last_seq = initial['seq']
+            last_emit = time.monotonic()
+            yield f"event: status\ndata: {json.dumps(initial, separators=(',', ':'))}\n\n"
+            if once:
+                return
+            while not await request.is_disconnected():
+                changed, snapshot = await asyncio.to_thread(
+                    manager.wait_for_change,
+                    last_seq,
+                    1.0,
+                    is_workspace_busy,
+                )
+                if await request.is_disconnected():
+                    break
+                if changed:
+                    last_seq = snapshot['seq']
+                    last_emit = time.monotonic()
+                    yield f"event: status\ndata: {json.dumps(snapshot, separators=(',', ':'))}\n\n"
+                elif time.monotonic() - last_emit >= 15.0:
+                    last_emit = time.monotonic()
+                    yield ': heartbeat\n\n'
+        finally:
+            if acquired_slot:
+                with _UPDATE_SSE_LOCK:
+                    _ACTIVE_UPDATE_SSE_STREAMS = max(0, _ACTIVE_UPDATE_SSE_STREAMS - 1)
+
+    try:
+        return StreamingResponse(
+            event_stream(),
+            media_type='text/event-stream',
+            headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+        )
+    except BaseException:
+        if acquired_slot:
+            with _UPDATE_SSE_LOCK:
+                _ACTIVE_UPDATE_SSE_STREAMS = max(0, _ACTIVE_UPDATE_SSE_STREAMS - 1)
+        raise
+
+
 @app.post('/app/update/check')
-async def app_update_check():
+async def app_update_check(request: Request):
+    payload = await _parse_strict_update_body(request, {'force'})
+    force = payload.get('force', True)
+
     def execute():
         try:
-            return check_for_updates()
-        except UpdateValidationError as error:
-            raise HTTPException(400, str(error)) from error
-        except UpdateUnavailableError as error:
-            raise HTTPException(502, str(error)) from error
+            return check_for_updates(force=force)
+        except (UpdateValidationError, UpdateConflictError, UpdateUnavailableError) as error:
+            _raise_updater_http_error(error)
+
     return await run_in_threadpool(execute)
 
 
 @app.post('/app/update/install')
-async def app_update_install():
+async def app_update_install(request: Request):
+    payload = await _parse_strict_update_body(
+        request,
+        {'async', 'stage_only', 'launch_installer', 'allow_while_busy'},
+    )
+    async_mode = payload.get('async', False)
+    stage_only = payload.get('stage_only', False)
+    launch_installer = payload.get('launch_installer', False)
+    allow_while_busy = payload.get('allow_while_busy', False)
+
     def execute():
         try:
-            return install_update()
-        except UpdateValidationError as error:
-            raise HTTPException(400, str(error)) from error
-        except UpdateUnavailableError as error:
-            raise HTTPException(502, str(error)) from error
+            if async_mode:
+                return start_async_install(
+                    stage_only=stage_only,
+                    launch_installer=launch_installer,
+                    allow_while_busy=allow_while_busy,
+                    busy_probe=is_workspace_busy,
+                )
+            return install_update(
+                stage_only=stage_only,
+                launch_installer=launch_installer,
+                allow_while_busy=allow_while_busy,
+                busy_probe=is_workspace_busy,
+            )
+        except (UpdateValidationError, UpdateConflictError, UpdateUnavailableError) as error:
+            _raise_updater_http_error(error)
+
+    result = await run_in_threadpool(execute)
+    if async_mode:
+        return JSONResponse(status_code=202, content=result)
+    return result
+
+
+@app.post('/app/update/cancel')
+async def app_update_cancel(request: Request):
+    await _parse_strict_update_body(request, set())
+
+    def execute():
+        try:
+            return cancel_update(busy=is_workspace_busy())
+        except (UpdateValidationError, UpdateConflictError, UpdateUnavailableError) as error:
+            _raise_updater_http_error(error)
+
     return await run_in_threadpool(execute)
 
 

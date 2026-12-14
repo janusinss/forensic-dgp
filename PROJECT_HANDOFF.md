@@ -1,5 +1,20 @@
 # Forensic DGP project handoff
 
+## 14 December 2026 — Version 0.3.5 release (Resilient In-App Updater Overhaul)
+
+| Component | Verified revision or version |
+| --- | --- |
+| Standalone app, `IMPLEMENTATION` | [`ccd47e4`](https://github.com/janusinss/forensic-dgp/commit/ccd47e4b213075cc80661a953a3d450debafec83) |
+| Offline installer build, `codex/r2-installer-release` | [`5b1ca7a`](https://github.com/janusinss/forensic-dgp/commit/5b1ca7addbd0fd219fb75d1723040ed1c636b709) (site sync [`9f1dd07`](https://github.com/janusinss/forensic-dgp/commit/9f1dd078433af5e7a0404a58d9921b5b03000e6d)) |
+| Public download page | [Forensic DGP 0.3.5 preview](https://forensic-dgp.pages.dev/) · [Pages deployment `fe59c2af`](https://fe59c2af.forensic-dgp.pages.dev/) · [deployment record](download-site/DEPLOYMENT.md) |
+| GitHub prerelease | [`v0.3.5`](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.5) |
+
+- Published and verified the Windows offline installer `ForensicDGP_Setup-0.3.5.exe` (`1,370,614,859` bytes, SHA-256 `18282c6425264fe5c7d6f9094ee991d7bb03b04494a1289d487670d37313524e`, Inno Setup `7.1.1`, `upx=False`, bit-exact offline payload manifest `4ef817e3247320490cc3d1df00ce867c3fe2edc664a73f949074ef24f5d7c383`) on GitHub Releases (`v0.3.5`, verified anonymous `HTTP 206` `Content-Range: bytes 0-15/1370614859` and exact `.sha256` match) and Cloudflare Pages (`https://forensic-dgp.pages.dev/release.json` and `/downloads/ForensicDGP_Setup-0.3.5.exe.sha256`), with zero detections under Windows Defender (`MpCmdRun.exe -Scan -ScanType 3`), `19/19` download-site tests + `tsc --noEmit` + Vite build passing, and clean live Playwright audits across `375x667`, `768x1024`, and `1280x800` (`0` overflow, `0` console/network errors, `0` a11y violations).
+- Ships the **Resilient In-App Updater Overhaul** strictly scoped to the in-app updater across `integrated_app/`, `IMPLEMENTATION`, and `codex/r2-installer-release` while keeping all restoration, capture, completion, and frozen V3.4/R2 pipelines intact (empirically verified Steps 1–5 end-to-end live in Chromium for both 1 image `synthetic_data_6.png` and 1 video `AQN7iEW9...mp4` with `0` console/page/CSP/HTTP errors):
+  - **Resumable State-Machine Engine (`updater.py`, `app.py`)**: 13-state single-flight `UpdateManager`, ETag/`304` + 300s TTL manifest cache, HTTP 206 `Range`/`If-Range` resumable downloads into private `%LOCALAPPDATA%\DGP\updater` storage (reparse-point checked), non-blocking SSE `/app/update/events`, cooperative cancellation retaining partial bytes, verified cache reuse, disk-space preflight, and truthful `standalone_installer` mode (zero fake `ROOT/release.json` bumps or `SIGTERM` exits).
+  - **Desktop Handoff & Security Hardening**: Win32-quoted `/DIR=` & `/LOG=` via JSON handoff config + `System.Diagnostics.Process` (fixing PowerShell 5.1 space-splitting and Unicode single-quote escaping), graceful `ForensicDGP.exe --request-close` + PID/`Local\ForensicDGP-Desktop` mutex wait before silent Inno Setup, preserved `{app}\release.json` (`commit` & `files`), `/LOG=` failure excerpts (`last_install_result.json`) retaining verified installers for 0-byte retry, hop-by-hop redirect SSRF/downgrade defense, loopback-`Host` + `Origin`/`Sec-Fetch-Site` CSRF (`403`), `application/json` (`415`), `413` streaming body cap, `429` SSE cap, and pre-exec SHA-256 TOCTOU re-verification (`22/22` Python tests).
+  - **Update Center UI (`updater.js`, `updater.css`, `implementation.html`, `implementation.js`, `viewport-workbench.css`)**: Zero-overlap in-flow flex banner + `56px` safe gutter (`0 px²` overlap across `375`/`768`/`1280px`), strict CSP (`0` inline styles), Update Center `<dialog>` with 5-stage stepper, live MiB/s/ETA, copyable SHA-256, `instance_id` restart/reconnect handshake, Picture + Video queue (`videoBatch.items`) active-work guard, 24h snooze/skip persistence, and WAI-ARIA keyboard menu (`51/51` `npm test`, `35/35` CJS tests).
+
 ## 27 November 2026 — Version 0.3.4 release (Auto Mode vNext + Offline ONNX Bundle)
 
 | Component | Verified revision or version |
