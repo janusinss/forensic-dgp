@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; base-uri 'self'; object-src 'none'; form-action 'self'">
   <meta name="referrer" content="no-referrer">
   <meta name="application-name" content="Forensic DGP">
   <meta name="apple-mobile-web-app-title" content="Forensic DGP">
@@ -19,22 +19,43 @@
   <link rel="stylesheet" href="/static/protection_editor.css">
   <link rel="stylesheet" href="/static/completion.css">
   <link rel="stylesheet" href="/static/workbench.css">
-  <link rel="stylesheet" href="/static/viewport-workbench.css?v=36">
+  <link rel="stylesheet" href="/static/viewport-workbench.css?v=37">
   <link rel="stylesheet" href="/static/left-progress.css?v=1">
   <link rel="stylesheet" href="/static/capture.css?v=11">
   <link rel="stylesheet" href="/static/capture-modern.css?v=2">
   <link rel="stylesheet" href="/static/selects.css?v=1">
+  <link rel="stylesheet" href="/static/updater.css?v=1">
 </head>
 <body>
 <main class="viewport-workspace" id="workspace" aria-label="Face restoration workspace">
   <aside id="app-update-prompt" class="app-update-prompt hidden" role="region" aria-label="Application update">
-    <span id="app-update-prompt-text" class="app-update-prompt-text">Update available</span>
-    <button id="app-install-update" class="execute-btn app-install-update-btn" type="button">Install Update</button>
+    <div class="app-update-prompt-lead">
+      <span id="app-update-prompt-badge" class="app-update-badge">Update</span>
+      <div class="app-update-prompt-main">
+        <span id="app-update-prompt-text" class="app-update-prompt-text">Update available</span>
+        <progress id="app-update-banner-progress" class="app-update-banner-progress hidden" max="1000" value="0" aria-label="Download progress"></progress>
+      </div>
+    </div>
+    <div class="app-update-prompt-actions">
+      <button id="app-install-update" class="execute-btn app-install-update-btn" type="button">Install Update</button>
+      <button id="app-update-details" class="tool-btn app-update-secondary-btn" type="button">Details</button>
+      <button id="app-update-snooze" class="tool-btn app-update-secondary-btn" type="button">Later</button>
+      <button id="app-update-dismiss" class="tool-btn app-update-dismiss-btn" type="button" aria-label="Dismiss update notification" title="Dismiss">&#215;</button>
+    </div>
   </aside>
   <div id="app-menu-container" class="app-menu-container">
-    <button id="app-menu-button" class="tool-btn app-menu-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Application menu" title="Menu">&#8943;</button>
-    <div id="app-menu-dropdown" class="app-menu-dropdown hidden" role="menu" aria-labelledby="app-menu-button">
-      <button id="app-check-update" class="app-menu-item" type="button" role="menuitem">Check Update</button>
+    <button id="app-menu-button" class="tool-btn app-menu-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="app-menu-dropdown" aria-label="Application menu" title="Application menu">&#8943;<span id="app-menu-indicator" class="app-menu-indicator hidden" aria-hidden="true"></span></button>
+    <div id="app-menu-dropdown" class="app-menu-dropdown hidden">
+      <div class="app-menu-header">
+        <span id="app-menu-version" class="app-menu-version">Forensic DGP</span>
+        <span id="app-menu-state-pill" class="app-menu-state-pill">Ready</span>
+      </div>
+      <div id="app-menu-items" class="app-menu-items" role="menu" aria-labelledby="app-menu-button">
+        <button id="app-check-update" class="app-menu-item" type="button" role="menuitem">Check Update</button>
+        <button id="app-open-update-center" class="app-menu-item" type="button" role="menuitem">Update Center&#8230;</button>
+        <button id="app-toggle-autocheck" class="app-menu-item app-menu-checkbox" type="button" role="menuitemcheckbox" aria-checked="true"><span>Auto-check on startup</span><span class="app-menu-check-mark" aria-hidden="true"></span></button>
+        <button id="app-open-about" class="app-menu-item" type="button" role="menuitem">About Forensic DGP</button>
+      </div>
       <p id="app-update-status" class="app-update-status hidden" role="status" aria-live="polite"></p>
     </div>
   </div>
@@ -231,14 +252,94 @@
 <dialog id="about-dialog" class="work-dialog" aria-labelledby="about-heading"><h2 id="about-heading">About this workflow</h2><p>This app tries to improve a face picture. Its results are experimental and are still being reviewed. Removing a covering is an optional extra step.</p><p>Use a clearer or less-covered picture if the face is hard to see. A sharper face is not proof of identity.</p><button class="tool-btn" type="button" data-close-dialog>Close</button></dialog>
 <dialog id="preparation-dialog" class="work-dialog" aria-labelledby="preparation-heading"><h2 id="preparation-heading">Prepare the picture</h2><p>Bypass keeps the original picture. You can also blur areas before improving it. This may not help every picture and can make some worse.</p><p>Mark only green to protect an area and select the rest for blur. Mark blue to blur only the areas you choose; no green is needed. If you use both, blue selects where to blur and green takes priority. With no markings, the picture stays unchanged.</p><p>Preparation is used only if the picture is improved. Off skips preparation and restoration. Auto chooses preparation automatically before restoring. Review the preview, including already blurry areas: selected areas can become blurrier. Protected areas stay unchanged during preparation, but the generated face may still look different.</p><button class="tool-btn" type="button" data-close-dialog>Close</button></dialog>
 <dialog id="image-dialog" class="work-dialog" aria-labelledby="image-dialog-title"><div class="image-dialog-header"><h2 id="image-dialog-title">Image detail</h2><button class="tool-btn" type="button" data-close-dialog>Close</button></div><img id="image-dialog-view" alt=""></dialog>
+<dialog id="app-update-dialog" class="work-dialog update-dialog" aria-labelledby="app-update-dialog-title">
+  <div class="update-dialog-header">
+    <div>
+      <p class="work-kicker">APPLICATION UPDATE</p>
+      <h2 id="app-update-dialog-title">Update Center</h2>
+    </div>
+    <button id="app-update-dialog-close-x" class="tool-btn update-dialog-close-x" type="button" data-close-dialog aria-label="Close Update Center">&#215;</button>
+  </div>
+  <ol id="app-update-stepper" class="update-stepper" aria-label="Update progress stages">
+    <li data-stage="check"><span class="update-step-index" aria-hidden="true">1</span><span>Check</span></li>
+    <li data-stage="preflight"><span class="update-step-index" aria-hidden="true">2</span><span>Preflight</span></li>
+    <li data-stage="download"><span class="update-step-index" aria-hidden="true">3</span><span>Download</span></li>
+    <li data-stage="verify"><span class="update-step-index" aria-hidden="true">4</span><span>Verify SHA-256</span></li>
+    <li data-stage="install"><span class="update-step-index" aria-hidden="true">5</span><span>Install &amp; Restart</span></li>
+  </ol>
+  <section id="app-update-telemetry" class="update-telemetry" aria-label="Transfer progress">
+    <p id="app-update-stage-summary" class="update-stage-summary" role="status" aria-live="polite">Checking update status&#8230;</p>
+    <progress id="app-update-progress-bar" class="update-progress-bar" max="1000" value="0" aria-label="Update transfer progress"></progress>
+    <div class="update-telemetry-row">
+      <span id="app-update-telemetry-text" class="update-telemetry-text"></span>
+      <span id="app-update-cache-badge" class="update-pill hidden"></span>
+    </div>
+  </section>
+  <section id="app-update-last-result" class="update-callout hidden" aria-label="Previous install result">
+    <p id="app-update-last-result-title" class="update-callout-title"></p>
+    <p id="app-update-last-result-body" class="update-callout-body"></p>
+    <pre id="app-update-last-result-log" class="update-log-excerpt hidden"></pre>
+  </section>
+  <div id="app-update-error-box" class="update-callout is-error hidden" role="alert">
+    <p id="app-update-error-text" class="update-callout-body"></p>
+  </div>
+  <section id="app-update-busy-warning" class="update-callout is-warning hidden" aria-label="Active workspace warning">
+    <p class="update-callout-title">Active work detected</p>
+    <p id="app-update-busy-text" class="update-callout-body">An active restoration, capture, or loaded input is in progress. Download and stage the update safely now, or confirm below if you want to restart immediately.</p>
+    <label class="context-confirm update-force-confirm">
+      <input id="app-update-force-confirm" type="checkbox">
+      <span>I understand restarting now will interrupt current work.</span>
+    </label>
+  </section>
+  <section id="app-update-release-card" class="update-release-card" aria-label="Release and integrity details">
+    <div class="update-version-row">
+      <div class="update-version-pair">
+        <span id="app-update-current-version">&#8212;</span>
+        <span aria-hidden="true">&#8594;</span>
+        <span id="app-update-target-version">Up to date</span>
+      </div>
+      <div id="app-update-meta-badges" class="update-meta-pills">
+        <span id="app-update-mode-badge" class="update-pill">Local App</span>
+        <span id="app-update-pill-offline" class="update-pill hidden">Offline</span>
+        <span id="app-update-pill-preview" class="update-pill hidden">Preview</span>
+        <span id="app-update-pill-signed" class="update-pill hidden">Unsigned</span>
+      </div>
+    </div>
+    <dl class="update-meta-grid">
+      <div><dt>Package</dt><dd id="app-update-filename">&#8212;</dd></div>
+      <div><dt>Size</dt><dd id="app-update-size">&#8212;</dd></div>
+    </dl>
+    <div class="update-sha-row">
+      <span class="update-sha-label">SHA-256</span>
+      <div class="update-sha-controls">
+        <code id="app-update-sha256" class="update-sha256">&#8212;</code>
+        <button id="app-copy-sha256" class="tool-btn update-copy-btn" type="button" disabled>Copy SHA-256</button>
+        <span id="app-copy-sha256-status" class="update-copy-status" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+    <div id="app-update-notes-block" class="update-notes-block hidden">
+      <p class="update-notes-label">Release notes</p>
+      <p id="app-update-notes" class="update-notes"></p>
+    </div>
+  </section>
+  <div class="update-dialog-actions">
+    <button id="app-dialog-check" class="tool-btn" type="button">Check Now</button>
+    <button id="app-dialog-stage" class="tool-btn hidden" type="button">Download &amp; Stage</button>
+    <button id="app-dialog-install" class="execute-btn hidden" type="button">Install &amp; Restart</button>
+    <button id="app-dialog-cancel" class="tool-btn hidden" type="button">Cancel Download</button>
+    <button id="app-dialog-skip" class="tool-btn hidden" type="button">Skip This Version</button>
+    <button id="app-dialog-close" class="tool-btn" type="button" data-close-dialog>Close</button>
+  </div>
+</dialog>
 <script src="/static/restoration_queue.js?v=3"></script>
 <script src="/static/capture_geometry.js?v=2"></script>
-<script src="/static/implementation.js?v=51"></script>
+<script src="/static/implementation.js?v=52"></script>
 <script src="/static/completion.js?v=17"></script>
 <script src="/static/viewport-workbench.js?v=24"></script>
 <script src="/static/capture_playback.js?v=3"></script>
 <script src="/static/capture.js?v=21"></script>
 <script src="/static/restoration_reference.js?v=9"></script>
 <script src="/static/shader-background.js?v=16"></script>
+<script src="/static/updater.js?v=1"></script>
 </body>
 </html>
