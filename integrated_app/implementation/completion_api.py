@@ -404,9 +404,26 @@ def propose(ident):
             save(auto_mask_path, proposed_raw)
         result_meta = result['metadata']
 
+    if proposed.any():
+        proposal_visibility = auto_meta.get('visibility') if isinstance(auto_meta.get('visibility'), dict) else visibility_check256(
+            np.where(observed, proposed, 255).astype(np.uint8), observed=observed, rgb=rgb
+        )
+    else:
+        proposal_visibility = {
+            'rejected': False,
+            'face_covered_fraction': 0.0,
+            'face_roi_occlusion_pct': 0.0,
+            'coverage_tier': 'ok',
+            'rejection_reason': None,
+            'obliterated_features': [],
+        }
+
     metadata = {
         **result_meta,
         'auto_covering': auto_meta,
+        'visibility': proposal_visibility,
+        'face_roi_occlusion_pct': float(proposal_visibility.get('face_roi_occlusion_pct', 0.0)),
+        'coverage_tier': str(proposal_visibility.get('coverage_tier', 'ok')),
         'proposed_mask_pixels': int((proposed > 0).sum()),
         'proposal_empty': not bool(proposed.any()),
     }
@@ -415,9 +432,20 @@ def propose(ident):
                                         'path': output, 'metadata': metadata,
                                         'sha256': sha(proposed_raw), 'supervisor': supervisor}
     record['review'] = None
+    if not proposed.any():
+        msg = 'No covering was proposed. This does not establish an uncovered face; paint any covered area.'
+    elif proposal_visibility.get('rejected'):
+        msg = proposal_visibility.get('rejection_reason') or 'Occlusion too high — reliable reconstruction is not possible; face is indistinguishable.'
+    elif proposal_visibility.get('coverage_tier') == 'caution':
+        msg = (
+            f"Moderate-high occlusion ({float(proposal_visibility.get('face_roi_occlusion_pct', 0.0)):.1f}% of face covered) "
+            "— verify or refine the detected mask before generating."
+        )
+    else:
+        msg = 'Correct the proposed area before confirming. Clear glasses and visible features must stay protected.'
     return {'proposal_id': proposal_id, 'proposal_png': restoration.url(proposed_raw),
-            'message': ('No covering was proposed. This does not establish an uncovered face; paint any covered area.'
-                        if not proposed.any() else 'Correct the proposed area before confirming. Clear glasses and visible features must stay protected.'),
+            'visibility': proposal_visibility,
+            'message': msg,
             'metadata': metadata}
 
 
@@ -426,9 +454,13 @@ def review(ident, mask_raw, proposal_id=''):
     mask = read_png(mask_raw, 'L')
     from .completion_runtime import visibility_check256
     observed = read_png((record['path']/'observed.png').read_bytes(), 'L') > 0
+    rgb = read_png((record['path']/'input.png').read_bytes(), 'RGB')
     need(not mask[~observed].any(), 'Removal must not include neutral padding.')
-    visibility = visibility_check256(np.where(observed, mask, 255), observed=observed)
-    need(not visibility['rejected'], 'Too little visible face remains. Upload a clearer or less-covered crop.')
+    visibility = visibility_check256(np.where(observed, mask, 255), observed=observed, rgb=(rgb if mask.any() else None))
+    need(
+        not visibility['rejected'],
+        visibility.get('rejection_reason') or 'Too little visible face remains. Upload a clearer or less-covered crop.',
+    )
     need(not proposal_id or proposal_id in record['proposals'], 'The proposal is stale. Review this mask again.')
     review_id = uuid.uuid4().hex
     record['review'] = {'id': review_id, 'mask_sha256': sha(mask_raw), 'proposal_id': proposal_id}

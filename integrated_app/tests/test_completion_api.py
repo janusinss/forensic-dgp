@@ -518,11 +518,14 @@ class CompletionAPITests(unittest.TestCase):
         giant_prob = np.full((256, 256), 0.9, np.float32)
         giant_base = np.where(observed, 255, 0).astype(np.uint8)
         mask, meta = detect_face_covering(base_rgb, giant_prob, giant_base, observed)
-        self.assertTrue(meta['visibility_trimmed'])
         self.assertFalse(mask[~observed].any())
         self.assertGreater(int((mask > 0).sum()), 0)
-        vis = visibility_check256(np.where(observed, mask, 255))
-        self.assertFalse(vis['rejected'])
+        # Over-coverage inside the face ROI must NOT be silently peeled away; it must flag as blocked.
+        self.assertTrue(meta['over_coverage_blocked'])
+        self.assertEqual(meta['coverage_tier'], 'blocked')
+        self.assertGreaterEqual(meta['face_roi_occlusion_pct'], 65.0)
+        vis = visibility_check256(np.where(observed, mask, 255), observed=observed, rgb=base_rgb)
+        self.assertTrue(vis['rejected'])
 
     def _run_propose_review_generate(self, canvas_rgb, expected_neural_calls):
         from implementation.covering_detector import proposal_from_probability

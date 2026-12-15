@@ -537,6 +537,8 @@ _STAGE_REASONS = {
     'gradient_debanding': 'suspected_quantized_gradient_banding',
     'tangent_antialiasing': 'suspected_diagonal_staircase_aliasing',
     'chroma_debleeding': 'suspected_luma_chroma_color_bleeding',
+    'vertical_moire': 'strong_vertical_monitor_moire_pattern',
+    'dark_socket_lift': 'extreme_blur_dark_eye_socket_shadow_lift',
 }
 
 
@@ -1204,6 +1206,14 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
         softened_detection = None
         tiny_report = None
         alignment_info = None
+        moire_report = None
+        r1_alignment_info = None
+        skin_tone_report = None
+        clean_fast_path = False
+        face_record_for_r1 = None
+        source_rgb_for_r1 = None
+        selected_rect_for_r1 = rectangle
+        step2_modified = False
         if automatic:
             need(protect is None and apply is None and not preview_id and not confirmed,
                  'Auto selects its own preparation. Remove manual preparation fields.')
@@ -1233,7 +1243,7 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             )
             from .blur_match import match_surroundings
             from .motion_blur import detect_motion_blur
-            from .scanline_cleanup import detect_scanlines
+            from .scanline_cleanup import detect_scanlines, detect_vertical_moire, prepare_vertical_moire
             from .v34_probe import (
                 choose_closed_loop_mosaic_sigma,
                 is_clean_control_probe,
@@ -1293,6 +1303,8 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     and not prescreen['irr_hint']
                     and not prescreen['paste_hint']
                     and detect_scanlines(native) is None
+                    and detect_vertical_moire(source_rgb) is None
+                    and detect_vertical_moire(native) is None
                     and detect_motion_blur(native) is None
                 ):
                     clean_fast_path = True
@@ -1870,11 +1882,9 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     auto_decision['stage_reports'] = extra_reports
                 payloads.update({'derived-native.png': selected, 'processing.json': canonical(preparation)})
             elif clean_fast_path:
+                # Guardrail #1: strictly bypass geometric warping on clear-photo fast-path
+                # (even on tilted clear faces) to preserve bit-exact 0.00000 MAE.
                 face, detection_method = _detect_single_face()
-                aligned_rgb = _apply_upright_roll_if_needed(native, allow_source_context=True)
-                if alignment_info is not None:
-                    selected = png(aligned_rgb)
-                    prepared, _, _, _ = prepare_crop(aligned_rgb)
                 auto_decision = {
                     'route': 'direct',
                     'reason': 'clean_control_v34_fast_path',
@@ -1898,6 +1908,25 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                 elif scanline_report is not None and region_input is not None:
                     applied_stages.append('scanline_cleanup')
                     stage_reports['scanline_cleanup'] = scanline_report
+
+                # 0) Periodic vertical monitor-recapture moire suppression (strictly gated).
+                # Check full source_rgb first when a sub-crop is active (mirrors horizontal scanline detection).
+                moire_out = m_rep = None
+                if selected_rectangle is not None and source_rgb is not None and not applied_stages:
+                    full_moire, full_m_rep = prepare_vertical_moire(source_rgb)
+                    if full_moire is not None and full_m_rep is not None:
+                        rx_m, ry_m, rw_m, rh_m = [int(v) for v in selected_rectangle]
+                        moire_out = full_moire[ry_m : ry_m + rh_m, rx_m : rx_m + rw_m].copy()
+                        m_rep = full_m_rep
+                if moire_out is None:
+                    moire_out, m_rep = prepare_vertical_moire(current_rgb)
+                if moire_out is not None and m_rep is not None:
+                    current_rgb = moire_out
+                    moire_report = m_rep
+                    applied_stages.append('vertical_moire')
+                    stage_reports['vertical_moire'] = m_rep
+                    stage_evidence['vertical-moire-cleaned.png'] = png(moire_out)
+                    cur_probe = probe_v34(current_rgb, include_photo=True) or cur_probe
 
                 # Non-commutative DAG order:
                 # 1) Macroblock deblocking BEFORE noise_denoise so NLM never erases 8x8 DCT seams.
@@ -1947,6 +1976,26 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                         stage_reports[cd_route] = cd_report
                         stage_evidence.update(cd_evidence)
                         cur_probe = cd_after or cur_probe
+
+                # 4b) Guardrail #2: strictly gated mild shadow lift for extreme-blur dark eye sockets only.
+                if not any(s in applied_stages for s in ('low_light_recovery', 'glare_recovery')):
+                    from .cast_dehaze import (
+                        apply_extreme_blur_dark_socket_lift,
+                        detect_extreme_blur_dark_sockets,
+                    )
+                    ds_rep = detect_extreme_blur_dark_sockets(
+                        current_rgb,
+                        blur_variance=signals.get('blur_variance'),
+                        v34_probe=cur_probe,
+                    )
+                    if ds_rep is not None:
+                        ds_out = apply_extreme_blur_dark_socket_lift(current_rgb, ds_rep)
+                        if not np.array_equal(ds_out, current_rgb):
+                            current_rgb = ds_out
+                            applied_stages.append('dark_socket_lift')
+                            stage_reports['dark_socket_lift'] = ds_rep
+                            stage_evidence['dark-socket-lifted.png'] = png(ds_out)
+                            cur_probe = probe_v34(current_rgb, include_photo=True) or cur_probe
 
                 # 5) Fine edge composables with clean-control V3.4 veto & censor-bar exclusion.
                 comp_out, comp_stages, comp_reports, comp_evidence = prepare_composables(
@@ -2018,13 +2067,29 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                         blur_source = blur_native_in
                         if selected_rectangle is not None:
                             bx_r, by_r, _, _ = selected_rectangle
-                            blur_face = [
-                                max(0, int(face[0]) - bx_r),
-                                max(0, int(face[1]) - by_r),
-                                int(face[2]),
-                                int(face[3]),
-                            ]
+                            fx0 = float(face[0]) - float(bx_r)
+                            fy0 = float(face[1]) - float(by_r)
+                            fw0, fh0 = float(face[2]), float(face[3])
                             blur_rect = None
+                        else:
+                            fx0, fy0, fw0, fh0 = float(face[0]), float(face[1]), float(face[2]), float(face[3])
+                        if _last_roll_warp is not None:
+                            ox_w, oy_w = _last_roll_warp['offset']
+                            corners = np.array([
+                                [fx0 + ox_w, fy0 + oy_w, 1.0],
+                                [fx0 + fw0 + ox_w, fy0 + oy_w, 1.0],
+                                [fx0 + ox_w, fy0 + fh0 + oy_w, 1.0],
+                                [fx0 + fw0 + ox_w, fy0 + fh0 + oy_w, 1.0],
+                            ], dtype=np.float64)
+                            rot_c = corners @ _last_roll_warp['mat'].T
+                            rh_w, rw_w = blur_native_in.shape[:2]
+                            rx0 = int(np.clip(math.floor(float(rot_c[:, 0].min()) - ox_w), 0, max(0, rw_w - 1)))
+                            ry0 = int(np.clip(math.floor(float(rot_c[:, 1].min()) - oy_w), 0, max(0, rh_w - 1)))
+                            rx1 = int(np.clip(math.ceil(float(rot_c[:, 0].max()) - ox_w), rx0 + 1, rw_w))
+                            ry1 = int(np.clip(math.ceil(float(rot_c[:, 1].max()) - oy_w), ry0 + 1, rh_w))
+                            blur_face = [rx0, ry0, max(1, rx1 - rx0), max(1, ry1 - ry0)]
+                        else:
+                            blur_face = [max(0, int(fx0)), max(0, int(fy0)), int(fw0), int(fh0)]
                     elif applied_stages:
                         if selected_rectangle is None:
                             blur_source = current_rgb
@@ -2160,6 +2225,10 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             if censor_bar_report is not None and auto_decision is not None:
                 auto_decision['synthetic_censor_bar_suspected'] = True
                 auto_decision['censor_bar_bounds'] = censor_bar_report['bar_bounds']
+            face_record_for_r1 = _face_cache.get('record')
+            source_rgb_for_r1 = source_rgb
+            selected_rect_for_r1 = selected_rectangle
+            step2_modified = bool(preparation is not None or alignment_info is not None)
             payloads['automatic-decision.json'] = canonical(auto_decision)
         elif preparation_mode == 'bypass':
             need(protect is None and apply is None and not preview_id and not confirmed,
@@ -2173,10 +2242,123 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             payloads.update(prepared_payloads)
             selected, preparation = prepared_payloads['derived-native.png'], response['metadata']
             prepared, _, _, _ = prepare_crop(decode_original(selected))
+            step2_modified = True
         raw_bytes, output, worker = None, png(original), None
+        is_clean_bypass = bool(automatic and clean_fast_path)
         if applied:
-            raw_bytes, output, worker = one_forward(selected, model)
+            if not is_clean_bypass:
+                from .face_alignment_r1 import (
+                    estimate_r1_ffhq_alignment,
+                    unwarp_from_ffhq_256,
+                    warp_to_ffhq_256,
+                )
+                from .skin_tone_policy import preserve_r1_color_and_skin
+
+                r1_align = estimate_r1_ffhq_alignment(
+                    prepared,
+                    observed,
+                    face_record=face_record_for_r1,
+                    selected_rectangle=selected_rect_for_r1,
+                    geometry=geometry,
+                    already_roll_rotated=bool(alignment_info is not None),
+                )
+                align_mat = r1_align.pop('matrix', None) if r1_align.get('applied') else None
+                if align_mat is not None:
+                    aligned_256 = warp_to_ffhq_256(
+                        prepared,
+                        observed,
+                        align_mat,
+                        source_rgb=source_rgb_for_r1,
+                        selected_rectangle=selected_rect_for_r1,
+                        geometry=geometry,
+                        use_source_context=(
+                            not step2_modified
+                            and selected_rect_for_r1 is not None
+                            and source_rgb_for_r1 is not None
+                        ),
+                    )
+                    aligned_png = png(aligned_256)
+                    raw_bytes, output, worker = one_forward(aligned_png, model)
+                    r1_align['aligned_input_sha256'] = digest(aligned_png)
+                else:
+                    raw_bytes, output, worker = one_forward(selected, model)
+
+                if raw_bytes is not None:
+                    raw_f32 = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
+                    if align_mat is not None:
+                        raw_f32, _ = unwarp_from_ffhq_256(raw_f32, align_mat, observed, prepared)
+                    # Skip LAB anchoring if V3.4 already returned a bit-exact clear passthrough.
+                    prep_f32 = prepared.astype(np.float32) / np.float32(255.0)
+                    clear_passthrough = (
+                        align_mat is None
+                        and float(np.abs(raw_f32[observed] - prep_f32[observed]).mean()) < 1e-3
+                    )
+                    if not clear_passthrough:
+                        raw_f32, skin_tone_report = preserve_r1_color_and_skin(
+                            raw_f32, prepared, observed
+                        )
+                    if align_mat is not None or (skin_tone_report and skin_tone_report.get('applied')):
+                        raw_f32[~observed] = prep_f32[~observed]
+                        out_u8 = np.floor(np.clip(raw_f32, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)
+                        out_u8[~observed] = prepared[~observed]
+                        raw_buf = io.BytesIO()
+                        np.save(raw_buf, raw_f32.astype(np.float32), allow_pickle=False)
+                        raw_bytes = raw_buf.getvalue()
+                        output = png(out_u8)
+                r1_alignment_info = r1_align
+            else:
+                raw_bytes, output, worker = one_forward(selected, model)
         output_signals = quality_signals(decode_original(output), (~observed).astype(np.uint8)) if applied else signals
+        # Non-blocking input-quality advisories (extreme blur, behind-glass glare, steep pose, screen moire).
+        input_advisories = []
+        blur_var_before = signals.get('blur_variance')
+        if isinstance(blur_var_before, (int, float)) and math.isfinite(float(blur_var_before)) and float(blur_var_before) < 6.5:
+            input_advisories.append({
+                'code': 'extreme_blur',
+                'severity': 'warning',
+                'title': 'Severely blurred input',
+                'message': f'Input sharpness is very low ({float(blur_var_before):.2f} px\u00b2). Fine facial features (eyes, nose, mouth) may be unreliable.',
+            })
+        try:
+            import cv2 as _cv2_adv
+            _hsv_adv = _cv2_adv.cvtColor(original, _cv2_adv.COLOR_RGB2HSV)
+            _luma_adv = _cv2_adv.cvtColor(original, _cv2_adv.COLOR_RGB2GRAY)
+            _core_mask = np.zeros((256, 256), dtype=bool)
+            _core_mask[52:204, 52:204] = True
+            _core_obs = observed & _core_mask
+            if int(_core_obs.sum()) >= 256:
+                _clip_hi = float((_luma_adv[_core_obs] >= 245).mean())
+                _spec_streak = float(((_luma_adv[_core_obs] >= 242) & (_hsv_adv[..., 1][_core_obs] < 28)).mean())
+                if _clip_hi >= 0.06 or _spec_streak >= 0.025:
+                    input_advisories.append({
+                        'code': 'behind_glass_glare',
+                        'severity': 'warning',
+                        'title': 'Behind-glass glare or specular reflection suspected',
+                        'message': 'Strong specular highlights or reflective glare detected. Distortion through glass (windshields, tinted windows, mirrored lenses) cannot be reliably recovered.',
+                    })
+        except Exception:
+            pass
+        _adv_roll = 0.0
+        _adv_yaw = 0.0
+        if isinstance(r1_alignment_info, dict):
+            _adv_roll = abs(float(r1_alignment_info.get('roll_deg', 0.0)))
+            _adv_yaw = float(r1_alignment_info.get('yaw_proxy', 0.0))
+        elif isinstance(face_record_for_r1, dict) and face_record_for_r1.get('roll_deg') is not None:
+            _adv_roll = abs(float(face_record_for_r1.get('roll_deg', 0.0)))
+        if _adv_roll > 25.0 or _adv_yaw > 0.34:
+            input_advisories.append({
+                'code': 'steep_pose',
+                'severity': 'warning',
+                'title': 'Steep non-frontal head pose',
+                'message': 'Strong head tilt or profile angle detected. Non-frontal views reduce facial feature mapping accuracy.',
+            })
+        if moire_report is not None:
+            input_advisories.append({
+                'code': 'screen_moire',
+                'severity': 'info',
+                'title': 'Monitor screen-recapture pattern detected',
+                'message': 'Periodic vertical display stripes were detected and suppressed before restoration.',
+            })
         mask_u8 = (~observed).astype(np.uint8)
         before_diag = {name: signals[name] for name in ('blur_variance', 'noise_sigma_255')}
         noise_native = signals.get('noise_sigma_native')
@@ -2226,6 +2408,14 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             metadata['automatic_preparation'] = auto_decision
         if alignment_info is not None:
             metadata['alignment'] = alignment_info
+        if r1_alignment_info is not None:
+            metadata['r1_ffhq_alignment'] = r1_alignment_info
+        if skin_tone_report is not None:
+            metadata['skin_tone_policy'] = skin_tone_report
+        if moire_report is not None:
+            metadata['vertical_moire'] = moire_report
+        if input_advisories:
+            metadata['input_advisories'] = input_advisories
         if picture_regions is not None:
             metadata['picture_pixelation'] = picture_regions
         if frame_regions is not None:

@@ -277,12 +277,14 @@ def _detect_eyewear_and_glare(
     both_eyes_visible: bool = False,
     bprob: np.ndarray | None = None,
     bface: np.ndarray | None = None,
-) -> np.ndarray:
+    split_glare: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Detect dark sunglasses lenses/frames and bright specular lens glare."""
     eye_zone = _EYE_ZONE & observed
     if seg is not None:
         eye_zone = eye_zone & (seg != 17)
-    eye_mask = np.zeros((256, 256), dtype=bool)
+    dark_eye_mask = np.zeros((256, 256), dtype=bool)
+    glare_mask = np.zeros((256, 256), dtype=bool)
     chroma = np.hypot(lab[..., 1] - 128.0, lab[..., 2] - 128.0)
     is_monochrome = False
     if bface is not None and int(bface.sum()) >= 400:
@@ -327,7 +329,7 @@ def _detect_eyewear_and_glare(
                     continue
             if int((comp & _INNER_EYE_BAND).sum()) < 180:
                 continue
-            eye_mask |= comp
+            dark_eye_mask |= comp
 
     glare_cand = (
         eye_zone
@@ -351,9 +353,11 @@ def _detect_eyewear_and_glare(
             ring = (cv2.dilate(comp_u8, _ERODE_1PX) > 0) & (cv2.erode(comp_u8, _ERODE_1PX) == 0)
             sharp_edge = bool(ring.any()) and float(l_grad[ring].mean()) > 14.0
             if dark_border or sharp_edge:
-                eye_mask |= comp
+                glare_mask |= comp
 
-    return eye_mask
+    if split_glare:
+        return dark_eye_mask, glare_mask
+    return dark_eye_mask | glare_mask
 
 
 def _detect_masks_and_scarves(
@@ -460,63 +464,44 @@ def _enforce_visibility(
     probability: np.ndarray,
     px: np.ndarray | None = None,
     seg: np.ndarray | None = None,
-) -> tuple[np.ndarray, bool]:
-    """Coherently peel non-face periphery then outer geodesic boundary until visibility passes."""
+    rgb: np.ndarray | None = None,
+    face_roi: np.ndarray | None = None,
+) -> tuple[np.ndarray, bool, dict]:
+    """Trim non-face exterior spill only; NEVER silently peel valid covering pixels inside face ROI.
+
+    If true face-ROI occlusion remains >= 65% (or >= 3/4 core features obliterated),
+    returns the intact face-ROI mask with ``visibility['rejected'] == True`` so the caller
+    and UI hard-block generation with an explicit coverage percentage warning.
+    """
     empty_unavailable = np.where(observed, 0, 255).astype(np.uint8)
-    if visibility_check256(empty_unavailable, observed=observed)["rejected"]:
-        return mask, False
+    empty_vis = visibility_check256(empty_unavailable, observed=observed, rgb=None)
+    if empty_vis["rejected"]:
+        return mask, False, empty_vis
 
-    def _is_rejected(m: np.ndarray) -> bool:
+    def _eval_vis(m: np.ndarray) -> dict:
         unavailable = np.where(observed, np.where(m, 255, 0), 255).astype(np.uint8)
-        return bool(visibility_check256(unavailable, observed=observed)["rejected"])
+        return visibility_check256(unavailable, observed=observed, rgb=(rgb if m.any() else None))
 
-    if not _is_rejected(mask):
-        return mask, False
+    vis = _eval_vis(mask)
+    if not vis["rejected"]:
+        return mask, False, vis
 
     trimmed = mask.copy()
-    dist_from_center = np.hypot(_XX - 127.5, _YY - 137.0).astype(np.float32)
-    occ_confidence = np.maximum(probability, 1.0 - px) if px is not None else probability.astype(np.float32)
-    outer_penalty = np.where((_YY > 224) | (~_FACE_ELLIPSE), np.float32(0.35), np.float32(0.0))
-    priority = occ_confidence - np.float32(0.0025) * dist_from_center - outer_penalty
-
-    # Stage 1: peel non-face hair/background/collar and outer periphery outside core face ellipse first.
-    non_face_spill = ((_YY > 226) | (~_FACE_ELLIPSE))
+    roi_ref = face_roi if (face_roi is not None and face_roi.any()) else _FACE_ELLIPSE
+    # Stage 1 ONLY: trim exterior background/hair/collar spill outside the anatomical face ROI.
+    non_face_spill = ((_YY > 226) | (~roi_ref))
     if seg is not None:
-        non_face_spill = non_face_spill | (np.isin(seg, (0, 7, 8, 9, 14, 15, 16, 17, 18)) & (~_INNER_FACE))
+        non_face_spill = non_face_spill | (np.isin(seg, (0, 7, 8, 9, 14, 15, 16, 17, 18)) & (~roi_ref))
     outer_slice = trimmed & non_face_spill
+    spill_trimmed = False
     if outer_slice.any():
         candidate = trimmed & (~outer_slice)
         if candidate.any():
             trimmed = candidate
-            if not _is_rejected(trimmed):
-                return trimmed, True
+            spill_trimmed = True
+            vis = _eval_vis(trimmed)
 
-    # Stage 2: coherent outer geodesic boundary peeling (never punches interior Swiss-cheese holes).
-    for _ in range(128):
-        if not trimmed.any() or not _is_rejected(trimmed):
-            break
-        eroded = cv2.erode(trimmed.astype(np.uint8), _ERODE_1PX) > 0
-        boundary = trimmed & (~eroded)
-        if not boundary.any():
-            trimmed[:] = False
-            break
-        b_scores = priority[boundary]
-        # Peel the lowest-priority 55% of the outer boundary ring (or all boundary pixels if small).
-        if b_scores.size <= 32:
-            next_mask = eroded
-        else:
-            cutoff = float(np.percentile(b_scores, 55.0))
-            peel = boundary & (priority <= cutoff)
-            if not peel.any():
-                peel = boundary
-            next_mask = trimmed & (~peel)
-        if np.array_equal(next_mask, trimmed):
-            next_mask = eroded
-        trimmed = next_mask
-
-    if _is_rejected(trimmed):
-        trimmed[:] = False
-    return trimmed, True
+    return trimmed, spill_trimmed, vis
 
 
 def _is_ordinary_entry(entry: Path, *, directory: bool) -> bool:
@@ -1306,6 +1291,45 @@ def _detect_onnx_face_hull_occlusions(
                     chin_gaiter_mask |= filled_dc
                     has_lower_occ = True
 
+    # Branch D: Centered/blurry skin-colored hand/arm over mouth/nose tip (OFIQ core + missing lips).
+    if not lips_visible and int(lips_mask.sum()) < 40 and not has_lower_occ and int(bface.sum()) >= 2000 and l_ref >= 75.0:
+        hand_domain = (
+            face_hull
+            & (_YY >= 112)
+            & (_YY < 236)
+            & observed
+            & (~non_face_ext)
+            & (~above_eye_hat)
+            & (~outer_collar_corners)
+            & (~(eyes_mask & (px >= 0.55)))
+            & (~clear_glasses_zone)
+        )
+        hand_seed = hand_domain & (px < 0.45)
+        if int(hand_seed.sum()) >= 500:
+            center_mouth = (_YY >= 125) & (_YY < 225) & (_XX >= 72) & (_XX < 184)
+            n_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(hand_seed.astype(np.uint8), connectivity=8)
+            valid_hand_seeds = np.zeros((256, 256), dtype=bool)
+            for idx in range(1, n_h):
+                area_h = int(st_h[idx, cv2.CC_STAT_AREA])
+                if area_h < 500:
+                    continue
+                comp_h = lbl_h == idx
+                if int((comp_h & center_mouth).sum()) >= 260 and float(px[comp_h].mean()) < 0.34:
+                    valid_hand_seeds |= comp_h
+            if valid_hand_seeds.any():
+                grow_band = hand_domain & (px < 0.56)
+                n_g, lbl_g, _, _ = cv2.connectedComponentsWithStats((grow_band | valid_hand_seeds).astype(np.uint8), connectivity=8)
+                seed_dil = cv2.dilate(valid_hand_seeds.astype(np.uint8), _ELLIPSE_7PX) > 0
+                grown_hand = valid_hand_seeds.copy()
+                for idx in range(1, n_g):
+                    g_comp = lbl_g == idx
+                    if (g_comp & seed_dil).any():
+                        grown_hand |= g_comp
+                grown_hand = cv2.morphologyEx(grown_hand.astype(np.uint8), cv2.MORPH_CLOSE, _ELLIPSE_9PX) > 0
+                grown_hand = _fill_mask_holes(grown_hand) & hand_domain
+                occ_mask |= grown_hand
+                has_lower_occ = True
+
     return occ_mask & observed, has_lower_occ, ear_strap_mask & observed, chin_gaiter_mask & observed
 
 
@@ -1507,7 +1531,17 @@ def _absorb_opaque_fringe(
         else:
             fringe = np.zeros((256, 256), dtype=bool)
 
-        result |= (base_comp | cast_shadow | fringe)
+        # Step E: Bright white/light KN95 chin & edge rim absorption (<=4px around lower-face opaque masks).
+        bright_rim = np.zeros((256, 256), dtype=bool)
+        if area >= 1200 and (y + h) >= 130:
+            rim_ring = (cv2.dilate(base_comp.astype(np.uint8), _ELLIPSE_9PX) > 0) & (~base_comp) & leash & observed
+            if rim_ring.any():
+                chroma_lab = np.hypot(lab[..., 1] - 128.0, lab[..., 2] - 128.0)
+                bright_rim = rim_ring & (lab[..., 0] >= 185.0) & (chroma_lab < 22.0)
+                if px is not None:
+                    bright_rim &= (px < 0.72)
+
+        result |= (base_comp | cast_shadow | fringe | bright_rim)
 
     if protect_mask is not None:
         result &= ~protect_mask
@@ -2017,7 +2051,7 @@ def detect_face_covering(
                             ofiq_extra &= ~(eyes_mask & (px >= 0.55))
 
     # 4. Deterministic Lab/YCrCb occlusion families (gated by ONNX when active)
-    eye_mask = _detect_eyewear_and_glare(
+    dark_eye_mask, glare_eye_mask = _detect_eyewear_and_glare(
         lab,
         skin,
         observed,
@@ -2027,9 +2061,12 @@ def detect_face_covering(
         both_eyes_visible=both_eyes_visible,
         bprob=bprob,
         bface=bface,
+        split_glare=True,
     )
     if clear_glasses_zone.any():
-        eye_mask &= ~clear_glasses_zone
+        # Protect clear prescription lenses from dark-lens heuristics without erasing specular glare!
+        dark_eye_mask &= ~clear_glasses_zone
+    eye_mask = dark_eye_mask | glare_eye_mask
     if eye_mask.any() or onnx_clear_eye.any() or onnx_opaque_eye.any():
         families_triggered.append("eyewear_or_glare")
 
@@ -2169,7 +2206,10 @@ def detect_face_covering(
         )
 
     final_mask &= observed
-    final_mask, visibility_trimmed = _enforce_visibility(final_mask, observed, probability, px=px, seg=seg)
+    face_roi_ref = face_hull_from_106(pts106, dilate_px=0, forehead_lift=0.20) if pts106 is not None else None
+    final_mask, visibility_trimmed, visibility_report = _enforce_visibility(
+        final_mask, observed, probability, px=px, seg=seg, rgb=rgb, face_roi=face_roi_ref
+    )
     if not final_mask.any():
         families_triggered = []
 
@@ -2177,6 +2217,10 @@ def detect_face_covering(
         "auto_detected_pixels": int(final_mask.sum()),
         "families_triggered": families_triggered,
         "visibility_trimmed": bool(visibility_trimmed),
+        "over_coverage_blocked": bool(visibility_report.get("rejected", False)),
+        "face_roi_occlusion_pct": float(visibility_report.get("face_roi_occlusion_pct", 0.0)),
+        "coverage_tier": str(visibility_report.get("coverage_tier", "ok")),
+        "visibility": visibility_report,
         "neural_seed_pixels": int(seed_pixels),
         "onnx_used": bool(onnx_used),
         "p3_refiner_actions": p3_refiner_actions,

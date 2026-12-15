@@ -71,39 +71,167 @@ def validate_arrays(rgb, mask, prepared_bounds=None):
     observed = unavailable == 0
     need(not removal[unavailable != 0].any(), "Keep prepared padding outside the removal area.")
     unavailable = np.maximum(unavailable, removal)
-    review = visibility_check256(unavailable, observed=observed)
+    review = visibility_check256(unavailable, observed=observed, rgb=(rgb if removal.any() else None))
     if review["rejected"]:
-        raise CompletionRefused("Too little visible facial structure remains. Use a clearer or less-covered face crop.")
+        raise CompletionRefused(
+            review.get("rejection_reason")
+            or "Too little visible facial structure remains. Use a clearer or less-covered face crop."
+        )
     return removal, list(bounds), review
 
 
-def visibility_check256(unavailable, observed=None):
-    """Retained frontal-crop geometry heuristic; not a face/quality detector."""
+def _dynamic_feature_boxes(pts5: np.ndarray) -> dict[str, tuple[int, int, int, int]]:
+    """Build landmark-anchored bounding boxes for {left_eye, right_eye, nose, mouth} on 256x256."""
+    re, le, nose, rm, lm = pts5
+    d = max(20.0, float(np.hypot(float(le[0] - re[0]), float(le[1] - re[1]))))
+    mouth_cx = 0.5 * (float(rm[0]) + float(lm[0]))
+    mouth_cy = 0.5 * (float(rm[1]) + float(lm[1]))
+    mouth_hw = max(0.55 * float(np.hypot(float(lm[0] - rm[0]), float(lm[1] - rm[1]))), 0.40 * d)
+
+    def _box(cx: float, cy: float, hw: float, hh: float) -> tuple[int, int, int, int]:
+        x1 = int(np.clip(round(cx - hw), 0, 254))
+        y1 = int(np.clip(round(cy - hh), 0, 254))
+        x2 = int(np.clip(round(cx + hw), x1 + 2, 256))
+        y2 = int(np.clip(round(cy + hh), y1 + 2, 256))
+        return (x1, y1, x2, y2)
+
+    return {
+        "left_eye": _box(float(re[0]), float(re[1]), 0.36 * d, 0.28 * d),
+        "right_eye": _box(float(le[0]), float(le[1]), 0.36 * d, 0.28 * d),
+        "nose": _box(float(nose[0]), float(nose[1]), 0.28 * d, 0.34 * d),
+        "mouth": _box(mouth_cx, mouth_cy, mouth_hw, 0.26 * d),
+    }
+
+
+def compute_face_roi_geometry(rgb: np.ndarray | None, observed: np.ndarray | None = None) -> dict:
+    """Estimate anatomical face ROI mask and 4 feature boxes excluding background/padding.
+
+    Tier 1: 2d106det anatomical face hull (forehead_lift=0.20, dilate_px=0).
+    Tier 2: Bundled YuNet 5-point inscribed face ellipse.
+    Tier 3: Static fallback ellipse (used when rgb is None or detectors find no face).
+    """
+    yy, xx = np.mgrid[:256, :256]
+    static_face = ((xx - 127.5) / 83.0) ** 2 + ((yy - 137.0) / 104.0) ** 2 <= 1.0
+    static_bands = {
+        "left_eye": (60, 84, 119, 133),
+        "right_eye": (137, 84, 196, 133),
+        "nose": (108, 119, 149, 166),
+        "mouth": (82, 165, 174, 208),
+    }
+    if rgb is None or not isinstance(rgb, np.ndarray) or rgb.shape != (256, 256, 3):
+        return {"face_roi": static_face, "bands": static_bands, "source": "static_ellipse"}
+
+    # Tier 1: 2d106det anatomical hull (lazy import; keeps module import onnxruntime-free).
+    try:
+        from .automatic_covering import _run_landmarks_106, face_hull_from_106, landmarks_5pt_from_106
+
+        pts106 = _run_landmarks_106(rgb)
+        if pts106 is not None:
+            hull = face_hull_from_106(pts106, dilate_px=0, forehead_lift=0.20)
+            pts5 = landmarks_5pt_from_106(pts106)
+            if hull is not None and int(hull.sum()) >= 2500 and pts5 is not None and np.isfinite(pts5).all():
+                return {
+                    "face_roi": hull.astype(bool),
+                    "bands": _dynamic_feature_boxes(pts5),
+                    "source": "2d106det_hull",
+                }
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+        pass
+
+    # Tier 2: Bundled YuNet 5-point landmarks -> inscribed anatomical face ellipse.
+    try:
+        det = _detect_yunet_landmarks_256(rgb)
+        if det is not None:
+            pts5, score = det
+            if score >= 0.45:
+                re, le, nose, rm, lm = pts5
+                d_eye = float(np.hypot(float(le[0] - re[0]), float(le[1] - re[1])))
+                emx, emy = 0.5 * (float(re[0]) + float(le[0])), 0.5 * (float(re[1]) + float(le[1]))
+                mmx, mmy = 0.5 * (float(rm[0]) + float(lm[0])), 0.5 * (float(rm[1]) + float(lm[1]))
+                d_em = float(np.hypot(mmx - emx, mmy - emy))
+                cx = 0.5 * (emx + mmx)
+                cy = emy + 0.35 * (mmy - emy)
+                rx = max(24.0, 1.05 * d_eye)
+                ry = max(30.0, 1.45 * max(d_em, 0.85 * d_eye))
+                yunet_face = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0
+                if int(yunet_face.sum()) >= 2500:
+                    return {
+                        "face_roi": yunet_face,
+                        "bands": _dynamic_feature_boxes(pts5),
+                        "source": "yunet_ellipse",
+                    }
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+        pass
+
+    return {"face_roi": static_face, "bands": static_bands, "source": "static_ellipse"}
+
+
+def visibility_check256(unavailable, observed=None, rgb=None):
+    """Anatomical face-ROI occlusion coverage check with calibrated 65% hard-block gate."""
     need(isinstance(unavailable, np.ndarray) and unavailable.shape == (256, 256), "Expected256 visibility support.")
     m = unavailable != 0
-    yy, xx = np.mgrid[:256, :256]
-    face = ((xx - 127.5) / 83) ** 2 + ((yy - 137) / 104) ** 2 <= 1
-    bands = {"left_eye": (60, 84, 119, 133), "right_eye": (137, 84, 196, 133),
-             "nose": (108, 119, 149, 166), "mouth": (82, 165, 174, 208)}
-    fractions = {name: float(m[y1:y2, x1:x2].mean()) for name, (x1, y1, x2, y2) in bands.items()}
+    roi_geo = compute_face_roi_geometry(rgb, observed)
+    face = roi_geo["face_roi"]
+    bands = roi_geo["bands"]
     if observed is not None:
         need(isinstance(observed, np.ndarray) and observed.shape == (256, 256) and observed.dtype == np.bool_,
              "Expected boolean256 observed support.")
         obs_face = face & observed
         obs_face_fraction = float(obs_face.sum()) / float(max(1, int(face.sum())))
-        covered = float(m[obs_face].mean()) if obs_face.any() else 1.0
+        mask_only = m & observed
+        covered = float(mask_only[obs_face].mean()) if obs_face.any() else 1.0
         insufficient_observed_face = obs_face_fraction < 0.45
     else:
         obs_face_fraction = 1.0
-        covered = float(m[face].mean())
+        mask_only = m
+        covered = float(mask_only[face].mean()) if face.any() else 1.0
         insufficient_observed_face = False
-    all_features = (fractions["left_eye"] >= .85 and fractions["right_eye"] >= .85
-                    and fractions["nose"] >= .9 and fractions["mouth"] >= .9 and covered >= .65)
-    return {"rejected": bool(insufficient_observed_face or covered >= .82 or all_features or m.mean() >= .85),
-            "face_covered_fraction": covered, "observed_face_fraction": obs_face_fraction,
-            "feature_covered_fractions": fractions,
-            "padding_counts_as_unavailable": True,
-            "scope": "Approximate frontal/mild-turn crop geometry conditional on the reviewed mask; not a detector or proof of adequate detail."}
+
+    fractions = {}
+    for name, (x1, y1, x2, y2) in bands.items():
+        if observed is not None:
+            band_obs = observed[y1:y2, x1:x2]
+            fractions[name] = float(mask_only[y1:y2, x1:x2][band_obs].mean()) if band_obs.any() else 1.0
+        else:
+            fractions[name] = float(mask_only[y1:y2, x1:x2].mean())
+
+    obliterated_features = [name for name, frac in fractions.items() if frac >= 0.85]
+    core_features_obliterated = len(obliterated_features) >= 3
+    face_roi_occlusion_pct = round(100.0 * covered, 1)
+    rejected = bool(
+        insufficient_observed_face
+        or covered >= 0.65
+        or core_features_obliterated
+        or m.mean() >= 0.85
+    )
+    coverage_tier = "blocked" if rejected else ("caution" if covered >= 0.50 else "ok")
+    if not rejected:
+        rejection_reason = None
+    elif insufficient_observed_face:
+        rejection_reason = "Too little of the face is visible inside the crop. Upload a clearer or better-framed face crop."
+    elif core_features_obliterated and covered < 0.65:
+        rejection_reason = (
+            f"Too little visible face remains — occlusion too high ({face_roi_occlusion_pct:.1f}% of face covered; "
+            f"{len(obliterated_features)} of 4 core features hidden). Reliable reconstruction is not possible; face is indistinguishable."
+        )
+    else:
+        rejection_reason = (
+            f"Too little visible face remains — occlusion too high ({face_roi_occlusion_pct:.1f}% of face covered). "
+            "Reliable reconstruction is not possible; face is indistinguishable."
+        )
+    return {
+        "rejected": rejected,
+        "face_covered_fraction": covered,
+        "face_roi_occlusion_pct": face_roi_occlusion_pct,
+        "face_roi_source": roi_geo["source"],
+        "observed_face_fraction": obs_face_fraction,
+        "feature_covered_fractions": fractions,
+        "obliterated_features": obliterated_features,
+        "coverage_tier": coverage_tier,
+        "rejection_reason": rejection_reason,
+        "padding_counts_as_unavailable": True,
+        "scope": "Anatomical face-ROI occlusion coverage conditional on the reviewed mask; not proof of biometric identity.",
+    }
 
 
 _FFHQ_5PT_256 = np.array(
@@ -241,14 +369,14 @@ def _estimate_ffhq_alignment(rgb: np.ndarray, removal: np.ndarray, observed: np.
         if 0 <= px_i < 256 and 0 <= py_i < 256 and observed[py_i, px_i] and not mask_pad[py_i, px_i]:
             vis_idx.append(idx)
 
-    # Prefer >= 3 unoccluded landmarks; fall back to unoccluded eye pair (0,1) or nose+mouth (2,3,4),
-    # or all 5 high-confidence YuNet points when the detector strongly tracks the face geometry.
+    # Require >= 3 unoccluded landmarks, unoccluded eye pair (0,1), or 2 unoccluded landmarks
+    # with adequate geometric baseline (>= 28 px). Never force occluded 2d106det points into Umeyama.
     if len(vis_idx) >= 3:
         use_idx = vis_idx
     elif 0 in vis_idx and 1 in vis_idx:
         use_idx = [0, 1]
-    elif score >= 0.72:
-        use_idx = [0, 1, 2, 3, 4]
+    elif len(vis_idx) == 2 and float(np.linalg.norm(pts[vis_idx[1]] - pts[vis_idx[0]])) >= 28.0:
+        use_idx = vis_idx
     else:
         return bypass
 
@@ -277,7 +405,7 @@ def _estimate_ffhq_alignment(rgb: np.ndarray, removal: np.ndarray, observed: np.
         "anchors_used": int(len(use_idx)),
     }
     # Safety bounds: reject extreme angles/scales or high reprojection residual.
-    if abs(roll_deg) > 35.0 or not (0.70 <= scale <= 1.45) or (len(use_idx) >= 3 and reproj_err >= 6.0):
+    if abs(roll_deg) > 35.0 or not (0.70 <= scale <= 1.80) or (len(use_idx) >= 3 and reproj_err >= 6.0):
         return info
     # Canonical bypass: zero warp on already-aligned faces.
     if abs(roll_deg) < 5.0 and offset_px <= 12.0 and abs(scale - 1.0) <= 0.12:
@@ -429,6 +557,24 @@ def _blend_inside_mask(rgb, generated, removal, observed):
     gen_u8 = np.rint(gen_f * np.float32(255.0)).clip(0, 255).astype(np.uint8)
     gen_lab = cv2.cvtColor(gen_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
 
+    # Optional ONNX skin/visibility guard (only if onnxruntime is already loaded so pure unit tests stay lazy).
+    non_skin_ext = np.zeros((256, 256), dtype=bool)
+    low_vis_fringe = np.zeros((256, 256), dtype=bool)
+    if "onnxruntime" in sys.modules:
+        try:
+            from .automatic_covering import _load_onnx_sessions, _run_bisenet_parse, _run_ofiq_occlusion
+
+            if _load_onnx_sessions() is not None:
+                bprob = _run_bisenet_parse(rgb)
+                if bprob is not None:
+                    seg_b = np.argmax(bprob, axis=0)
+                    non_skin_ext = np.isin(seg_b, (0, 7, 8, 9, 14, 15, 16, 17, 18))
+                px_b = _run_ofiq_occlusion(rgb)
+                if px_b is not None:
+                    low_vis_fringe = px_b < 0.55
+        except Exception:
+            pass
+
     # 1. Per-component spatially-varying screened-harmonic Lab illumination transfer.
     n_comp, labels, stats, _ = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
     shift_field = np.zeros((256, 256, 3), dtype=np.float32)
@@ -465,6 +611,11 @@ def _blend_inside_mask(rgb, generated, removal, observed):
         ab_dist = np.hypot(orig_lab_roi[..., 1] - ab_med[0], orig_lab_roi[..., 2] - ab_med[1])
         ab_mad = float(np.median(ab_dist[outer_roi]))
         clean_outer = outer_roi & (orig_lab_roi[..., 0] >= min_l) & (ab_dist <= max(16.0, 2.8 * ab_mad + 6.0))
+        # Prefer facial-skin exterior pixels (excluding hair/collar/background & occluder fringes).
+        ext_excl = non_skin_ext[y0:y1, x0:x1] | low_vis_fringe[y0:y1, x0:x1]
+        skin_outer = clean_outer & (~ext_excl)
+        if int(skin_outer.sum()) >= 24:
+            clean_outer = skin_outer
         if int(clean_outer.sum()) < 16:
             clean_outer = outer_roi
         med_lab = np.array([np.median(orig_lab_roi[..., c][clean_outer]) for c in range(3)], dtype=np.float32)
@@ -474,11 +625,14 @@ def _blend_inside_mask(rgb, generated, removal, observed):
         has_out_med[y0:y1, x0:x1][comp_roi] = True
 
         # Estimate local outer skin Lab and local inner generated Lab separately (since gen == orig outside mask!).
+        # Exclude dark generated eyes/brows/lips inside inner_roi so tight masks don't skew skin tone transfer.
+        skin_inner = inner_roi & (gen_lab_roi[..., 0] >= 40.0) & (gen_lab_roi[..., 0] <= 238.0)
+        eff_inner = skin_inner if int(skin_inner.sum()) >= 16 else inner_roi
         w_out = clean_outer.astype(np.float32)
-        w_in = inner_roi.astype(np.float32)
+        w_in = eff_inner.astype(np.float32)
         w_out_blur = cv2.GaussianBlur(w_out, (0, 0), sigmaX=4.5, sigmaY=4.5)
         w_in_blur = cv2.GaussianBlur(w_in, (0, 0), sigmaX=4.5, sigmaY=4.5)
-        in_med_lab = np.array([np.median(gen_lab_roi[..., c][inner_roi]) for c in range(3)], dtype=np.float32)
+        in_med_lab = np.array([np.median(gen_lab_roi[..., c][eff_inner]) for c in range(3)], dtype=np.float32)
         bnd_delta = np.zeros_like(orig_lab_roi)
         for c in range(3):
             out_num = cv2.GaussianBlur(orig_lab_roi[..., c] * w_out, (0, 0), sigmaX=4.5, sigmaY=4.5)
@@ -503,25 +657,30 @@ def _blend_inside_mask(rgb, generated, removal, observed):
     shifted_u8 = np.rint(shifted_lab).clip(0, 255).astype(np.uint8)
     gen_adj_f = cv2.cvtColor(shifted_u8, cv2.COLOR_LAB2RGB).astype(np.float32) / np.float32(255.0)
 
-    # 2. Covering-bleed guard: suppress edge feathering where original edge pixels are covering color (de > 20).
+    # 2. Covering-bleed guard: suppress edge feathering where original edge pixels are covering/non-skin (de > 18).
     bleed_guard = np.zeros((256, 256), dtype=bool)
-    edge_band = mask_bool & (dist <= 3.0) & has_out_med
+    edge_band = mask_bool & (dist <= 6.0) & has_out_med
     if edge_band.any():
         de_orig = np.linalg.norm(orig_lab - out_med_map, axis=2)
-        bleed_guard = edge_band & (de_orig > 20.0)
+        outer_non_skin_near = (cv2.dilate((non_skin_ext | low_vis_fringe).astype(np.uint8), ring_kernel) > 0)
+        bleed_guard = edge_band & ((de_orig > 18.0) | ((dist <= 4.0) & outer_non_skin_near))
 
     # 3. 4-level Multi-Band Laplacian Pyramid blending strictly inside removal_mask.
     # Build lp_orig from an occluder-free canvas extrapolated from clean outside pixels so
-    # bright blue/black occluder RGB inside mask_bool can NEVER leak into coarse pyramid levels L1/L2/G3!
-    orig_safe = cv2.inpaint(rgb, mask_u8, 5, cv2.INPAINT_TELEA).astype(np.float32) / np.float32(255.0)
+    # bright blue/white/black occluder RGB or non-skin edges can NEVER leak into coarse pyramid levels!
+    telea_mask = mask_u8.copy()
+    if low_vis_fringe.any():
+        fringe_rim = (cv2.dilate(mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0) & (~mask_bool) & low_vis_fringe
+        telea_mask = np.where(fringe_rim, 1, telea_mask).astype(np.uint8)
+    orig_safe = cv2.inpaint(rgb, telea_mask, 5, cv2.INPAINT_TELEA).astype(np.float32) / np.float32(255.0)
     orig_safe[~mask_bool] = orig_f[~mask_bool]
 
     alpha_high = np.clip((dist - np.float32(0.5)) / np.float32(1.5), 0.0, 1.0)
     alpha_mid = np.clip((dist - np.float32(0.5)) / np.float32(5.0), 0.0, 1.0)
     alpha_low = np.clip((dist - np.float32(0.5)) / np.float32(11.5), 0.0, 1.0)
     alpha_high = np.where(bleed_guard, np.float32(1.0), alpha_high)
-    alpha_mid = np.where(bleed_guard & (dist <= 2.5), np.float32(1.0), alpha_mid)
-    alpha_low = np.where(bleed_guard & (dist <= 2.5), np.float32(1.0), alpha_low)
+    alpha_mid = np.where(bleed_guard & (dist <= 6.0), np.float32(1.0), alpha_mid)
+    alpha_low = np.where(bleed_guard & (dist <= 6.0), np.float32(1.0), alpha_low)
 
     def _build_laplacian_pyr(img_f: np.ndarray, levels: int = 4) -> list[np.ndarray]:
         gp = [img_f]
@@ -894,7 +1053,8 @@ def _run_completion_candidate(
 
     if use_mat is not None:
         import cv2
-        vis_f = (eff_mask == 0).astype(np.float32)
+        vis_obs = (eff_mask == 0) & observed
+        vis_f = vis_obs.astype(np.float32)
         warped_vis = cv2.warpAffine(
             vis_f, use_mat, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
         )
@@ -907,8 +1067,8 @@ def _run_completion_candidate(
             borderValue=(0.0, 0.0, 0.0),
         )
         vis_mean = (
-            source_rgb_f[eff_mask == 0].mean(axis=0).astype(np.float32)
-            if (eff_mask == 0).any()
+            source_rgb_f[vis_obs].mean(axis=0).astype(np.float32)
+            if vis_obs.any()
             else np.full(3, 0.5, dtype=np.float32)
         )
         warped_rgb = np.where(
@@ -928,7 +1088,11 @@ def _run_completion_candidate(
             )
             > 0.5
         ).astype(np.float32)
-        if warped_mask.any() and float(warped_mask.mean()) < 0.85:
+        # Abort alignment if warping clips > 2% of mask pixels off-canvas.
+        scale_est = float(np.hypot(float(use_mat[0, 0]), float(use_mat[0, 1])))
+        expected_warped_area = float(eff_mask.sum()) * max(0.5, scale_est * scale_est)
+        no_mask_clip = float(warped_mask.sum()) >= 0.90 * min(expected_warped_area, float(eff_mask.sum()))
+        if warped_mask.any() and float(warped_mask.mean()) < 0.85 and no_mask_clip:
             image = torch.from_numpy(warped_rgb.copy()).permute(2, 0, 1)[None].float()
             tensor_mask = torch.from_numpy(warped_mask.copy())[None, None].float()
             result = adapter(image, tensor_mask, forward_event=counted_event, hook_cfg=active_hook)
@@ -1040,10 +1204,11 @@ def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=
             best_so_far = max(q1, q2 if q2 is not None else -1)
             if max_passes >= 3 and best_so_far < q_threshold:
                 mask_pct = 100.0 * float(int(removal.sum())) / float(max(1, int(observed.sum())))
+                face_roi_pct = float(visibility.get("face_roi_occlusion_pct", mask_pct))
                 c1_clr = int(((q1_info or {}).get("factors") or {}).get("occluder_clear", 100))
                 c2_clr = int(((q2_info or {}).get("factors") or {}).get("occluder_clear", 100))
                 c3 = None
-                if mask_pct >= 15.0 and min(c1_clr, c2_clr) < 65:
+                if face_roi_pct >= 20.0 and min(c1_clr, c2_clr) < 65:
                     import cv2
                     k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
                     dil_mask = ((cv2.dilate(removal.astype(np.uint8), k7) > 0) & observed).astype(np.uint8)
@@ -1053,33 +1218,47 @@ def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=
                         c2_f = c2["output_rgb"].astype(np.float32) / np.float32(255.0)
                         c3 = _run_completion_candidate(
                             adapter, rgb, c2_f, removal, inner_core, observed, align_mat,
-                            HookConfig("prog_from_c2"), counted_event, calls,
+                            HookConfig(
+                                "prog_from_c2",
+                                w_in_32=0.85,
+                                w_in_64=0.70,
+                                w_in_128=0.55,
+                                adain_alpha=0.25,
+                            ),
+                            counted_event, calls,
                             inner_blend_rgb=c2["output_rgb"],
                         )
-                    if c3 is None:
+                if c3 is None:
+                    # Enable spatial-w attenuation + Masked-AdaIN across all <65% moderate/large masks
+                    # so R2 reconstructs nose/mouth features instead of collapsing to a blank skin mound.
+                    if mask_pct >= 18.0:
                         c3 = _run_completion_candidate(
                             adapter, rgb, orig_f, removal, removal, observed, align_mat,
-                            HookConfig("d6_w1", dilate_infer_px=6), counted_event, calls,
+                            HookConfig(
+                                "d6_w1",
+                                w_in_32=0.85,
+                                w_in_64=0.70,
+                                w_in_128=0.55,
+                                adain_alpha=0.25,
+                                dilate_infer_px=6,
+                            ),
+                            counted_event,
+                            calls,
                         )
-                elif mask_pct >= 18.0:
-                    c3 = _run_completion_candidate(
-                        adapter, rgb, orig_f, removal, removal, observed, align_mat,
-                        HookConfig("d6_w1", dilate_infer_px=6), counted_event, calls,
-                    )
-                else:
-                    c3 = _run_completion_candidate(
-                        adapter, rgb, orig_f, removal, removal, observed, align_mat,
-                        HookConfig(
-                            "mild_sw07_d3",
-                            w_in_32=0.85,
-                            w_in_64=0.70,
-                            w_in_128=0.55,
-                            adain_alpha=0.25,
-                            dilate_infer_px=3,
-                        ),
-                        counted_event,
-                        calls,
-                    )
+                    else:
+                        c3 = _run_completion_candidate(
+                            adapter, rgb, orig_f, removal, removal, observed, align_mat,
+                            HookConfig(
+                                "mild_sw07_d3",
+                                w_in_32=0.85,
+                                w_in_64=0.70,
+                                w_in_128=0.55,
+                                adain_alpha=0.25,
+                                dilate_infer_px=3,
+                            ),
+                            counted_event,
+                            calls,
+                        )
                 q3, q3_info, fiqa3 = _score_completion_candidate(rgb, c3["output_rgb"], removal, observed)
                 c3["Q"], c3["q_info"], c3["fiqa"] = q3, q3_info, fiqa3
                 cands.append(c3)

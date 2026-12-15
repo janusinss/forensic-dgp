@@ -1160,12 +1160,12 @@ def _condition_degraded_face_patch(
         if has_top_skin_ref and top_dCr <= -2.0:
             dCr_corr = -0.95 * top_dCr
             dCb_corr = -0.95 * top_dCb
-        elif med_warmth < 32.0 and p85_warmth >= 18.0 and p85_cr >= 132.0:
-            target_warmth = max(38.5, min(43.0, p85_warmth + 3.5))
-            need_w = target_warmth - med_warmth
+        elif med_warmth < 22.0 and p85_warmth >= 18.0 and p85_cr >= 132.0:
+            target_warmth = min(30.0, p85_warmth + 2.5)
+            need_w = min(6.0, max(0.0, target_warmth - med_warmth))
             if need_w > 0.0:
-                dCr_corr = 0.52 * need_w
-                dCb_corr = -0.48 * need_w
+                dCr_corr = 0.40 * need_w
+                dCb_corr = -0.35 * need_w
 
         if dCr_corr != 0.0 or dCb_corr != 0.0:
             Cr_blur = np.clip(Cr_blur + dCr_corr, 90.0, 175.0)

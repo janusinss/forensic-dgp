@@ -147,14 +147,16 @@ class CompletionRuntimeTests(unittest.TestCase):
         self.assertFalse(vis["rejected"])
         self.assertGreaterEqual(vis["observed_face_fraction"], 0.45)
 
-        # Sunglasses + surgical mask with visible forehead/cheeks (<65% total face covered) passes.
+        # Simultaneous sunglasses + surgical mask covering all 4 core features (eyes + nose + mouth)
+        # must be hard-blocked under the calibrated face-ROI / core-feature gate.
         full_obs = np.ones((256, 256), dtype=bool)
         combo = np.zeros((256, 256), dtype=np.uint8)
         combo[84:133, 60:196] = 255  # eyes band
         combo[119:208, 82:174] = 255  # nose + mouth band
         vis_combo = runtime.visibility_check256(combo, observed=full_obs)
-        self.assertLess(vis_combo["face_covered_fraction"], 0.65)
-        self.assertFalse(vis_combo["rejected"])
+        self.assertGreaterEqual(len(vis_combo["obliterated_features"]), 3)
+        self.assertTrue(vis_combo["rejected"])
+        self.assertEqual(vis_combo["coverage_tier"], "blocked")
 
     def test_blend_inside_mask_preserves_outside_bytes_and_matches_seam_tone(self):
         # Clean skin canvas with slightly darker generated interior.

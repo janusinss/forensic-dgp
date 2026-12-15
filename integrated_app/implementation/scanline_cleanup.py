@@ -263,3 +263,102 @@ def detect_and_clean_spatial_comb(
         'full_image_sha256': sha(out_png),
     }
     return out, report, {'spatial-comb-cleaned.png': out_png}
+
+
+def detect_vertical_moire(source: np.ndarray) -> dict | None:
+    """Detect strong periodic vertical LCD/monitor-recapture moire stripes along horizontal axis."""
+    if not isinstance(source, np.ndarray) or source.ndim != 3 or source.shape[2] != 3 or source.dtype != np.uint8:
+        return None
+    gray = _bt601_luma(source)
+    height, width = gray.shape
+    if min(height, width) < 64:
+        return None
+    fx, rows = _spectrum(gray[::max(1, height // 192), :], axis=1)
+    fy, columns = _spectrum(gray[:, ::max(1, width // 192)], axis=0)
+    horizontal = rows.mean(axis=0)
+    vertical = columns.mean(axis=1)
+    band = (fx >= 0.07) & (fx <= 0.46)
+    if not np.any(band):
+        return None
+    band_idx = np.flatnonzero(band)
+    peak_index = int(band_idx[int(np.argmax(horizontal[band]))])
+    frequency = float(fx[peak_index])
+    peak_val = float(horizontal[peak_index])
+    if peak_val < 1.5:
+        return None
+    med_h = max(0.001, float(np.median(horizontal[band])))
+    peak_ratio = peak_val / med_h
+    peak_band = np.abs(fx - frequency) <= 0.020
+    perp_band = np.abs(fy - frequency) <= 0.020
+    concentration = float(horizontal[peak_band & band].sum()) / max(0.001, float(horizontal[band].sum()))
+    perp_mean = float(vertical[perp_band].mean()) if np.any(perp_band) else 0.001
+    directional_ratio = float(horizontal[peak_band].mean()) / max(0.001, perp_mean)
+    high_power_lcd = (peak_val >= 450.0 and peak_ratio >= 7.5 and concentration >= 0.22 and directional_ratio >= 2.2)
+    strong_periodic = (peak_ratio >= 16.0 and concentration >= 0.22 and directional_ratio >= 4.0)
+    if not (high_power_lcd or strong_periodic):
+        return None
+    support = 0
+    for strip in np.array_split(rows, 6, axis=0):
+        profile = strip.mean(axis=0)
+        if (
+            profile[peak_index] >= 6.0 * max(0.001, float(np.median(profile[band])))
+            and float(profile[peak_band & band].sum()) >= 0.16 * max(0.001, float(profile[band].sum()))
+        ):
+            support += 1
+    if support < 3:
+        return None
+    centers = [frequency]
+    harmonic = 2.0 * frequency
+    if harmonic <= 0.48:
+        near = np.flatnonzero(np.abs(fx - harmonic) <= 0.014)
+        if near.size:
+            best = int(near[int(np.argmax(horizontal[near]))])
+            if float(horizontal[best]) >= max(0.8, 8.0 * med_h):
+                centers.append(float(fx[best]))
+    return {
+        'frequencies_cycles_per_pixel': [round(c, 5) for c in centers],
+        'spacing_native_pixels': round(float(1.0 / frequency), 2),
+        'peak_ratio': round(float(peak_ratio), 2),
+        'band_energy_fraction': round(float(concentration), 4),
+        'directional_ratio': round(float(directional_ratio), 2),
+        'supporting_strips': int(support),
+    }
+
+
+def prepare_vertical_moire(source: np.ndarray) -> tuple[np.ndarray | None, dict | None]:
+    """Suppress periodic vertical monitor-recapture moire via narrow horizontal rFFT notches."""
+    report = detect_vertical_moire(source)
+    if report is None:
+        return None, None
+    height, width = source.shape[:2]
+    pad = min(64, width - 1)
+    frequencies = fft.rfftfreq(width + 2 * pad)
+    bandwidth = 0.016
+    response = np.ones(frequencies.shape, np.float32)
+    for center in report['frequencies_cycles_per_pixel']:
+        response *= np.float32(1.0) - np.float32(0.95) * np.exp(
+            np.float32(-0.5) * ((frequencies - np.float32(center)) / np.float32(bandwidth)) ** 2
+        )
+    ycrcb = cv2.cvtColor(source, cv2.COLOR_RGB2YCrCb).astype(np.float32)
+    chroma_response = np.float32(0.35) + np.float32(0.65) * response
+    for top in range(0, height, 128):
+        block = ycrcb[top : top + 128]
+        padded = np.pad(block, ((0, 0), (pad, pad), (0, 0)), mode='reflect')
+        spec = fft.rfft(padded, axis=1)
+        spec[..., 0] *= response[None, :]
+        spec[..., 1] *= chroma_response[None, :]
+        spec[..., 2] *= chroma_response[None, :]
+        filtered = fft.irfft(spec, n=padded.shape[1], axis=1)
+        ycrcb[top : top + 128] = filtered[:, pad : pad + width, :]
+    out = cv2.cvtColor(np.clip(np.rint(ycrcb), 0, 255).astype(np.uint8), cv2.COLOR_YCrCb2RGB)
+    changed = int(np.any(out != source, axis=2).sum())
+    if not changed:
+        return None, None
+    report.update(
+        policy='vertical-moire-notch-v1',
+        classification_is_approximate=True,
+        native_size=[width, height],
+        notch_sigma_cycles_per_pixel=bandwidth,
+        changed_native_pixels=changed,
+    )
+    return out, report

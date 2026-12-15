@@ -156,12 +156,31 @@ def _damped_shades_of_gray(
     """Minkowski p=6 Shades-of-Gray white balance damped by ``alpha`` for skin-tone safety."""
     eps = 1e-4
     p = 6.0
-    pixels = img_f[mask] if (mask is not None and bool(mask.any())) else img_f.reshape(-1, 3)
+    # Exclude skin pixels when estimating the scene illuminant so warm/morena skin
+    # tones on close-up face crops are not desaturated toward neutral gray.
+    u8 = np.clip(np.rint(img_f * 255.0), 0, 255).astype(np.uint8)
+    ycrcb = cv2.cvtColor(u8, cv2.COLOR_RGB2YCrCb)
+    skin_mask = (
+        (ycrcb[..., 0] >= 32)
+        & (ycrcb[..., 1] >= 133)
+        & (ycrcb[..., 1] <= 173)
+        & (ycrcb[..., 2] >= 77)
+        & (ycrcb[..., 2] <= 127)
+    )
+    base_mask = mask if (mask is not None and bool(mask.any())) else np.ones(img_f.shape[:2], dtype=bool)
+    non_skin_mask = base_mask & (~skin_mask)
+    non_skin_frac = float(non_skin_mask.sum()) / float(max(1, int(base_mask.sum())))
+    eff_alpha = float(alpha)
+    if non_skin_frac >= 0.15:
+        pixels = img_f[non_skin_mask]
+    else:
+        pixels = img_f[base_mask]
+        eff_alpha = min(eff_alpha, 0.20)
     norm_c = np.power(np.mean(np.power(np.maximum(pixels, eps), p), axis=0), 1.0 / p)
     mean_norm = float(norm_c.mean())
     gains = np.clip(mean_norm / np.maximum(norm_c, eps), 0.65, 1.50)
     balanced = img_f * gains[None, None, :]
-    out = img_f * (1.0 - alpha) + balanced * alpha
+    out = img_f * (1.0 - eff_alpha) + balanced * eff_alpha
     return np.clip(out, 0.0, 1.0)
 
 
@@ -490,6 +509,7 @@ def detect_low_light_glare(
         and 28.0 <= st["p5_all"] <= 54.0
         and 38.0 <= st["p10_all"] <= 68.0
         and st["p95_all"] >= 188.0
+        and (st["clip_high_pct"] >= 2.0 or st["p95_all"] >= 210.0)
         and st["p90_all"] <= 208.0
         and st["luma_std_core"] >= 32.0
         and (st["p90_core"] - st["p10_core"]) <= 145.0
@@ -649,3 +669,64 @@ def prepare_low_light_glare(
         "ms": round(_finite_float((time.perf_counter() - t0) * 1000.0), 2),
     }
     return out, edited.astype(np.uint8) * 255, route, report
+
+
+def detect_extreme_blur_dark_sockets(
+    rgb: np.ndarray,
+    *,
+    blur_variance: float | None = None,
+    v34_probe: dict | None = None,
+) -> dict | None:
+    """Strictly gated check for severely blurred crops with collapsed dark eye-socket shadows."""
+    src = _validate_rgb(rgb)
+    h, w = src.shape[:2]
+    if min(h, w) < 48:
+        return None
+    v34_clean = float(v34_probe["p_clean"]) if isinstance(v34_probe, dict) and v34_probe.get("p_clean") is not None else None
+    v34_blur = float(v34_probe["blur"]) if isinstance(v34_probe, dict) and v34_probe.get("blur") is not None else None
+    if v34_clean is not None and v34_clean >= 0.15:
+        return None
+    is_extreme_blur = (
+        (blur_variance is not None and float(blur_variance) < 10.0)
+        or (v34_blur is not None and v34_blur >= 0.72)
+    )
+    if not is_extreme_blur:
+        return None
+    gray = cv2.cvtColor(src, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # Upper-mid face band corresponding to eye sockets in typical face crops.
+    y0, y1 = int(h * 0.28), int(h * 0.56)
+    x0, x1 = int(w * 0.22), int(w * 0.78)
+    eye_band = gray[y0:y1, x0:x1]
+    if eye_band.size < 64:
+        return None
+    p10_eye = float(np.percentile(eye_band, 10))
+    p50_eye = float(np.percentile(eye_band, 50))
+    dark_frac = float((eye_band < 38.0).mean())
+    if p10_eye >= 32.0 or dark_frac < 0.08 or p50_eye < 35.0:
+        return None
+    return {
+        "policy": "extreme-blur-dark-socket-lift-v1",
+        "p10_eye": round(p10_eye, 2),
+        "p50_eye": round(p50_eye, 2),
+        "dark_frac": round(dark_frac, 4),
+    }
+
+
+def apply_extreme_blur_dark_socket_lift(
+    rgb: np.ndarray,
+    report: dict | None = None,
+) -> np.ndarray:
+    """Mild LAB L* shadow lift restricted strictly to deep shadows (L* < 65) on severe-blur faces."""
+    src = _validate_rgb(rgb)
+    lab = cv2.cvtColor(src, cv2.COLOR_RGB2LAB).astype(np.float32)
+    L = lab[..., 0]
+    # Smooth shadow weight: 1.0 for deep shadows (L <= 25), tapering to 0.0 at L >= 72.
+    w_shadow = np.clip((72.0 - L) / 47.0, 0.0, 1.0)
+    w_shadow = w_shadow * w_shadow * (3.0 - 2.0 * w_shadow)
+    l_norm = np.clip(L / 255.0, 0.0, 1.0)
+    l_lifted = np.power(np.maximum(l_norm, 1e-4), 0.72) * 255.0
+    l_u8 = np.clip(np.rint(L), 0, 255).astype(np.uint8)
+    l_clahe = cv2.createCLAHE(clipLimit=1.4, tileGridSize=(4, 4)).apply(l_u8).astype(np.float32)
+    target_l = 0.65 * l_lifted + 0.35 * l_clahe
+    lab[..., 0] = np.clip(L + 0.55 * w_shadow * np.maximum(0.0, target_l - L), 0.0, 255.0)
+    return cv2.cvtColor(np.clip(np.rint(lab), 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)

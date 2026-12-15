@@ -65,6 +65,8 @@
         if (decision?.route === 'scanline_cleanup') return 'Auto reduced repeating horizontal scanlines and cleaned residual comb edges before restoration.';
         const stageLabels = {
             scanline_cleanup: 'scanline cleanup',
+            vertical_moire: 'vertical monitor moire suppression',
+            dark_socket_lift: 'dark-shadow eye-region lift',
             noise_denoise: 'noise denoising',
             motion_deblur: 'motion-blur conditioning',
             cast_dehaze: 'color cast and haze correction',
@@ -175,8 +177,27 @@
         byId('brush-radius').disabled = busy || (matchBlur() && protectCount > 0 && applyCount === 0);
     };
     const preparationConfirmed = () => Boolean(previewId && masks && confirmedPreviewId === previewId);
+    const renderInputAdvisories = advisories => {
+        const box = byId('brush-input-advisories');
+        if (!box) return;
+        box.replaceChildren();
+        const items = Array.isArray(advisories) ? advisories.filter(item => item && typeof item.message === 'string') : [];
+        if (!items.length) {
+            box.classList.add('hidden');
+            return;
+        }
+        for (const item of items) {
+            const p = document.createElement('p');
+            p.className = item.severity === 'info' ? 'advisory-item is-info' : 'advisory-item is-warning';
+            const title = typeof item.title === 'string' && item.title.trim() ? `${item.title.trim()}: ` : '';
+            p.textContent = `${title}${item.message}`;
+            box.append(p);
+        }
+        box.classList.remove('hidden');
+    };
     const clearResults = () => {
         byId('brush-results').classList.add('hidden');
+        renderInputAdvisories([]);
         byId('picture-result-metrics').replaceChildren();
         const resultSelector = byId('result-video-face-selector');
         if (resultSelector) {
@@ -846,6 +867,7 @@
         else fullPictureDownload.removeAttribute('href');
         byId('brush-results').classList.remove('hidden');
         byId('brush-standby').classList.add('hidden');
+        renderInputAdvisories(metadata.input_advisories);
         const seconds = Number.isFinite(metadata.seconds) ? `${metadata.seconds.toFixed(1)} seconds. ` : '';
         const summary = `${seconds}${preparationSummary(metadata)}`;
         const summaryPrefix = (metadata.picture_crop || metadata.capture_crop) ? 'Before and After show the selected face crop. ' : '';
