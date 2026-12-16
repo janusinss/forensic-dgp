@@ -6,16 +6,97 @@
     const { makeView, pointerToSource, isValidCropRect } = window.captureGeometry;
     let videoBatch, videoRunMode, videoToken, pictureMode, selectedVideoId;
     let videoRetryBlocked = false;
+    const liveQueue = typeof window.createLiveRestorationQueue === 'function' ? window.createLiveRestorationQueue(24) : null;
+    let basketBatchActive = false, livePollTimer = null, livePollInFlight = false;
+    let selectedLiveItemId = null, compareSideBySideOpen = false;
+    let basketCollapsed = false, liveQueueDrawerOpen = false, liveQueueFilter = 'all';
+    let lastMissingFeatures = [];
+    const fetchingLiveItems = new Set();
+
+    const dataUrlToPngFile = (dataUrl, filename = 'queued-face.png') => {
+        if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/png;base64,')) return undefined;
+        try {
+            const b64 = dataUrl.split(',')[1] || '';
+            const bin = typeof atob === 'function' ? atob(b64) : '';
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            if (typeof File !== 'undefined') return new File([bytes], filename, { type: 'image/png' });
+            if (typeof Blob !== 'undefined') return new Blob([bytes], { type: 'image/png' });
+        } catch {
+            return undefined;
+        }
+        return undefined;
+    };
+
+    const drawFeatureCalloutsOnCanvas = (canvasEl, features, show) => {
+        if (!canvasEl) return;
+        const ctx = typeof canvasEl.getContext === 'function' ? canvasEl.getContext('2d') : null;
+        if (ctx && typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, canvasEl.width || 256, canvasEl.height || 256);
+        if (!show || !Array.isArray(features) || !features.length) {
+            canvasEl.classList.add('hidden');
+            return;
+        }
+        canvasEl.classList.remove('hidden');
+        if (!ctx) return;
+        const cw = canvasEl.width || 256;
+        const ch = canvasEl.height || 256;
+        for (const mf of features) {
+            const box = Array.isArray(mf?.bbox_norm) && mf.bbox_norm.length === 4 ? mf.bbox_norm : null;
+            if (!box) continue;
+            const x = Math.round(box[0] * cw);
+            const y = Math.round(box[1] * ch);
+            const w = Math.max(12, Math.round(box[2] * cw));
+            const h = Math.max(12, Math.round(box[3] * ch));
+            const isMissing = mf.status === 'missing';
+            const strokeColor = isMissing ? '#ef4444' : '#f59e0b';
+            ctx.save();
+            if (typeof ctx.setLineDash === 'function') ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = strokeColor;
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x, y, w, h);
+            if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+            const tag = `${isMissing ? 'Missing' : 'Unreliable'}: ${mf.label || mf.feature}`;
+            ctx.font = 'bold 10px sans-serif';
+            const tw = typeof ctx.measureText === 'function' ? Math.ceil(ctx.measureText(tag).width) : tag.length * 6;
+            const lx = Math.max(2, Math.min(cw - tw - 8, x));
+            const ly = y >= 15 ? y - 14 : Math.min(ch - 15, y + h + 2);
+            ctx.fillStyle = isMissing ? 'rgba(127, 29, 29, 0.90)' : 'rgba(120, 53, 15, 0.90)';
+            ctx.fillRect(lx, ly, tw + 6, 13);
+            ctx.fillStyle = '#fef3c7';
+            if (typeof ctx.fillText === 'function') ctx.fillText(tag, lx + 3, ly + 10);
+            ctx.restore();
+        }
+    };
+
+    const renderMissingFeaturesOverlay = features => {
+        const list = Array.isArray(features) ? features.filter(f => f && typeof f === 'object') : [];
+        lastMissingFeatures = list;
+        const bar = byId('missing-features-bar');
+        const toggle = byId('toggle-missing-features');
+        const summaryEl = byId('missing-features-summary');
+        const hasAny = list.length > 0;
+        if (bar) bar.classList.toggle('hidden', !hasAny);
+        if (summaryEl) {
+            summaryEl.textContent = hasAny
+                ? list.map(f => `${f.status === 'missing' ? 'Missing' : 'Unreliable'}: ${f.label || f.feature}`).join(' · ')
+                : '';
+        }
+        const show = hasAny && (!toggle || toggle.checked);
+        drawFeatureCalloutsOnCanvas(byId('brush-result-input-overlay'), list, show);
+        drawFeatureCalloutsOnCanvas(byId('brush-result-output-overlay'), list, show);
+    };
     const canvas = byId('brush-editor'), context = canvas.getContext('2d');
     const cropCanvas = byId('picture-crop-canvas'), cropCtx = cropCanvas.getContext('2d');
     const protectColor = [45, 185, 90], applyColor = [55, 125, 220];
     let sourceFile, captureId, originalPixels, width = 0, height = 0, planes, undo = [];
-    let pictureImage, pictureCrops = [], pictureCrop, pictureLabel;
+    let pictureImage, pictureCrops = [], pictureBoxes = [], pictureLandmarks = [], pictureCrop, pictureLabel;
     let manualCropRect, manualDraftRect, manualCropMode = false, manualDrawing = false, manualGesture;
     let available = false, busy = false, revision = 0, operation = 0;
     let previewId, confirmedPreviewId, masks, drawing = false, previous, cursorX = 0, cursorY = 0;
     let overlayPixels, dirty, renderFrame = 0, protectCount = 0, applyCount = 0;
     let lastReferenceFile = null;
+    let prefilterState = null, prefilterSeq = 0;
+    let prepPreviewState = null, prepPreviewSeq = 0, prepDebounceTimer = null;
     const error = message => {
         byId('brush-error').textContent = message;
         byId('brush-error').classList.toggle('hidden', !message);
@@ -23,6 +104,12 @@
     const progress = message => { byId('brush-progress').textContent = message; };
     const preparationSummary = metadata => {
         const decision = metadata.automatic_preparation;
+        if (decision?.route === 'operator_prep_preset') {
+            const summaryText = typeof decision.summary === 'string' && decision.summary.trim()
+                ? decision.summary.trim()
+                : (decision.preset_label || 'Custom preparation filter');
+            return `Prepared with ${summaryText} before face restoration.`;
+        }
         if (decision?.route === 'jpeg_mosaic_coordinated') {
             return decision.uniform_crop_smoothing
                 ? 'Auto reduced JPEG seams and applied uniform whole-crop smoothing for the detected mosaic before face restoration.'
@@ -82,6 +169,8 @@
             gradient_debanding: 'gradient debanding',
             tangent_antialiasing: 'tangent anti-aliasing',
             chroma_debleeding: 'chroma debleeding',
+            vertical_moire: 'vertical monitor moiré suppression',
+            lcd_grid_notch: 'diagonal LCD grid notch suppression',
             protect_auto: 'Protect + Auto-match',
         };
         if (decision?.route === 'compound_artifact_preparation') {
@@ -198,11 +287,19 @@
     const clearResults = () => {
         byId('brush-results').classList.add('hidden');
         renderInputAdvisories([]);
+        renderMissingFeaturesOverlay([]);
         byId('picture-result-metrics').replaceChildren();
         const resultSelector = byId('result-video-face-selector');
         if (resultSelector) {
             resultSelector.replaceChildren();
             resultSelector.classList.add('hidden');
+        }
+        if (!liveQueue || (!liveQueue.active && !selectedLiveItemId)) {
+            byId('result-queue-toolbar')?.classList.add('hidden');
+            byId('result-side-by-side')?.classList.add('hidden');
+            byId('result-side-by-side')?.replaceChildren();
+            byId('brush-result-multi-bundle')?.classList.add('hidden');
+            byId('brush-result-multi-bundle')?.removeAttribute('href');
         }
         byId('brush-result-summary').classList.add('hidden');
         byId('brush-result-downloads').classList.add('hidden');
@@ -239,21 +336,33 @@
         byId('picture-manual-crop').disabled = busy || !pictureActive || manualCropMode;
         byId('picture-manual-apply').disabled = busy || !valid;
         byId('picture-manual-cancel').disabled = busy || !pictureActive || !manualCropMode;
+        const picAddBtn = byId('picture-add-queue');
+        if (picAddBtn) {
+            picAddBtn.classList.toggle('hidden', !pictureActive || manualCropMode || !liveQueue);
+            picAddBtn.disabled = busy || !pictureActive || manualCropMode || !liveQueue;
+        }
         updateManualCropSize();
     };
     const update = () => {
         document.querySelectorAll('#brush-form input, #brush-form select, #brush-form button').forEach(item => {
-            if (!item.closest('[data-capture-controls], .capture-visual, #video-face-selector') && !item.matches('.video-comparison [data-zoom], .reference-comparison [data-zoom]')) item.disabled = busy;
+            if (!item.closest('[data-capture-controls], .capture-visual, #video-face-selector, #staged-faces-basket') && !item.matches('.video-comparison [data-zoom], .reference-comparison [data-zoom]')) item.disabled = busy;
         });
         byId('brush-continue').disabled = busy || !sourceFile || !planes;
         byId('brush-preview').disabled = busy || !available || !planes || !manual();
         byId('brush-preview-continue').disabled = busy || !previewId || !masks;
         updateBlurStrength();
-        byId('brush-run').disabled = busy || !available || (videoBatch ? videoRetryBlocked || !videoBatch.items.some(item => item.status !== 'completed') && videoRunMode === byId('brush-restoration').value
+        const basketReady = Boolean(basketBatchActive && liveQueue && liveQueue.staged.length > 0);
+        byId('brush-run').disabled = busy || !available || (basketReady ? false : videoBatch ? videoRetryBlocked || !videoBatch.items.some(item => item.status !== 'completed') && videoRunMode === byId('brush-restoration').value
             : !sourceFile || !planes || (manual() && !off() && !automatic() && !preparationConfirmed()));
         byId('picture-preparation').classList.add('hidden');
         byId('picture-preparation-details').classList.add('hidden');
         updateManualCropUI();
+        if (byId('basket-continue') && liveQueue) {
+            byId('basket-continue').disabled = busy || !available || liveQueue.staged.length === 0;
+        }
+        if (byId('picture-batch-add')) {
+            byId('picture-batch-add').disabled = busy || !liveQueue;
+        }
         byId('brush-undo').disabled = busy || !undo.length;
         byId('brush-edit-section').classList.add('hidden');
         canvas.setAttribute('aria-disabled', String(busy));
@@ -268,15 +377,102 @@
     const begin = () => { busy = true; const token = ++operation; update(); return token; };
     const finish = token => { if (token === operation) { busy = false; update(); } };
     const current = (token, version) => token === operation && version === revision;
-    const restorationLoading = active => {
+    let restorationProgressTimer = null;
+    let restorationProgressState = { startedAt: 0, shownPct: 0, serverPct: 0, serverLabel: '', batchIndex: 0, batchTotal: 1 };
+    const setRestorationProgressUI = (pct, stageText, detailText) => {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        const bar = byId('restoration-progress-bar');
+        const stage = byId('restoration-progress-stage');
+        const pctEl = byId('restoration-progress-pct');
+        const detail = byId('restoration-progress-detail');
+        if (bar) {
+            bar.value = clamped;
+            bar.setAttribute('value', String(clamped));
+        }
+        if (stage && typeof stageText === 'string' && stageText) stage.textContent = stageText;
+        if (pctEl) pctEl.textContent = `${clamped}%`;
+        if (detail && typeof detailText === 'string') detail.textContent = detailText;
+    };
+    const updateRestorationBatchProgress = (completedCount, totalCount) => {
+        restorationProgressState.batchIndex = Math.max(0, completedCount);
+        restorationProgressState.batchTotal = Math.max(1, totalCount);
+        restorationProgressState.serverPct = 0;
+    };
+    const stopRestorationProgress = (completed = false) => {
+        if (restorationProgressTimer !== null && typeof clearInterval === 'function') {
+            clearInterval(restorationProgressTimer);
+            restorationProgressTimer = null;
+        }
+        if (completed) setRestorationProgressUI(100, 'Restoration complete', 'Ready to review');
+    };
+    const startRestorationProgress = (initialStage, totalCount = 1) => {
+        stopRestorationProgress(false);
+        const now = Date.now();
+        restorationProgressState = {
+            startedAt: now,
+            shownPct: 6,
+            serverPct: 6,
+            serverLabel: initialStage || 'Preparing restoration…',
+            batchIndex: 0,
+            batchTotal: Math.max(1, totalCount),
+        };
+        const prefix = totalCount > 1 ? `Face 1 of ${totalCount} · ` : '';
+        setRestorationProgressUI(6, prefix + restorationProgressState.serverLabel, 'Local offline CPU · 0.0 s');
+        if (typeof setInterval !== 'function') return;
+        const canPollServer = typeof window !== 'undefined' && /^https?:$/.test(String(window.location?.protocol || ''));
+        restorationProgressTimer = setInterval(() => {
+            const elapsedSec = Math.max(0, (Date.now() - restorationProgressState.startedAt) / 1000);
+            if (canPollServer && typeof fetch === 'function') {
+                fetch(api + '/progress')
+                    .then(r => (r && r.ok ? r.json() : null))
+                    .then(info => {
+                        if (!info || !info.active) return;
+                        if (Number.isFinite(info.percent) && info.percent >= restorationProgressState.serverPct) {
+                            restorationProgressState.serverPct = Math.min(96, info.percent);
+                        }
+                        if (typeof info.label === 'string' && info.label.trim()) {
+                            restorationProgressState.serverLabel = info.label.trim();
+                        }
+                    })
+                    .catch(() => {});
+            }
+            // Smooth forward glide between server milestones so CPU inference visibly progresses.
+            const floorPct = Math.max(6, restorationProgressState.serverPct);
+            const ceilingPct = floorPct >= 86 ? 96 : floorPct >= 52 ? 85 : floorPct >= 18 ? 50 : 28;
+            const targetItemPct = Math.min(
+                ceilingPct,
+                Math.max(floorPct, floorPct + (ceilingPct - floorPct) * (1 - Math.exp(-elapsedSec / 3.8))),
+            );
+            const total = restorationProgressState.batchTotal;
+            const overallPct = total > 1
+                ? ((restorationProgressState.batchIndex + targetItemPct / 100) / total) * 100
+                : targetItemPct;
+            restorationProgressState.shownPct = Math.max(restorationProgressState.shownPct, Math.min(97, overallPct));
+            const facePrefix = total > 1
+                ? `Face ${Math.min(total, restorationProgressState.batchIndex + 1)} of ${total} · `
+                : '';
+            setRestorationProgressUI(
+                restorationProgressState.shownPct,
+                facePrefix + restorationProgressState.serverLabel,
+                `Local offline CPU · ${elapsedSec.toFixed(1)} s`,
+            );
+        }, 250);
+    };
+    const restorationLoading = (active, options = {}) => {
         if (videoBatch) {
             byId('restoration-idle').classList.add('hidden');
             byId('video-restore-gallery')?.classList.toggle('hidden', active);
         } else {
             byId('restoration-idle').classList.toggle('hidden', active);
         }
-        byId('restoration-loading').classList.toggle('hidden', !active);
-        byId('restoration-loading').closest('.work-screen').classList.toggle('is-loading', active);
+        const box = byId('restoration-loading');
+        box.classList.toggle('hidden', !active);
+        box.closest('.work-screen').classList.toggle('is-loading', active);
+        if (active) {
+            startRestorationProgress(options.stage, options.total || 1);
+        } else {
+            stopRestorationProgress(Boolean(options.completed));
+        }
     };
     const validPNG = value => {
         if (typeof value !== 'string' || !value.startsWith('data:image/png;base64,')) throw new Error('The service returned an invalid image.');
@@ -647,12 +843,344 @@
             update();
         }
     });
+    const currentPrepPreset = () => {
+        const el = byId('step2-prep-preset');
+        return el && typeof el.value === 'string' && el.value ? el.value : 'auto';
+    };
+    const currentPrepStrength = () => {
+        const el = byId('step2-prep-strength');
+        const val = el ? Number(el.value) : 3.0;
+        return Number.isFinite(val) ? Math.max(0.5, Math.min(8.0, val)) : 3.0;
+    };
+    const syncStep2PrepControlUI = () => {
+        const box = byId('step2-prep-controls');
+        const strengthRow = byId('step2-prep-strength-row');
+        const strengthVal = byId('step2-prep-strength-value');
+        const preset = currentPrepPreset();
+        const showControls = automatic();
+        if (box) box.classList.toggle('hidden', !showControls);
+        const needsStrength = showControls && preset !== 'auto' && preset !== 'none';
+        if (strengthRow) strengthRow.classList.toggle('hidden', !needsStrength);
+        if (strengthVal) strengthVal.textContent = currentPrepStrength().toFixed(1);
+    };
+    const resetStep2PrepPreview = ({ resetSelection = false } = {}) => {
+        prepPreviewSeq++;
+        prepPreviewState = null;
+        if (prepDebounceTimer !== null && typeof clearTimeout === 'function') {
+            clearTimeout(prepDebounceTimer);
+            prepDebounceTimer = null;
+        }
+        if (resetSelection) {
+            const sel = byId('step2-prep-preset');
+            const rng = byId('step2-prep-strength');
+            if (sel) sel.value = 'auto';
+            if (rng) rng.value = '3.0';
+        }
+        const compare = byId('options-prep-compare');
+        const origImg = byId('options-prep-original');
+        const prepImg = byId('options-prep-prepared');
+        const sumEl = byId('step2-prep-summary');
+        if (compare) compare.classList.add('hidden');
+        if (origImg) origImg.removeAttribute('src');
+        if (prepImg) prepImg.removeAttribute('src');
+        if (sumEl) {
+            sumEl.textContent = '';
+            sumEl.classList.add('hidden');
+        }
+        syncStep2PrepControlUI();
+    };
+    const resetStep2Prefilter = () => {
+        prefilterSeq++;
+        prefilterState = null;
+        resetStep2PrepPreview({ resetSelection: true });
+        const card = byId('step2-prefilter-card');
+        const compare = byId('options-prefilter-compare');
+        const origImg = byId('options-prefilter-original');
+        const filtImg = byId('options-prefilter-filtered');
+        const filtFig = byId('options-prefilter-filtered-fig');
+        const toggle = byId('step2-apply-periodic-filter');
+        if (card) card.classList.add('hidden');
+        if (compare) compare.classList.add('hidden');
+        if (origImg) origImg.removeAttribute('src');
+        if (filtImg) filtImg.removeAttribute('src');
+        if (filtFig) filtFig.classList.remove('is-bypassed');
+        if (toggle) toggle.checked = true;
+        if (!videoBatch && !basketBatchActive) {
+            byId('options-preview')?.classList.remove('hidden');
+            byId('options-preview-caption')?.classList.remove('hidden');
+        }
+    };
+    const renderStep2Prefilter = () => {
+        syncStep2PrepControlUI();
+        const preset = currentPrepPreset();
+        const card = byId('step2-prefilter-card');
+        const badge = byId('step2-prefilter-badge');
+        const toggle = byId('step2-apply-periodic-filter');
+        const compare = byId('options-prefilter-compare');
+        const origImg = byId('options-prefilter-original');
+        const filtImg = byId('options-prefilter-filtered');
+        const filtFig = byId('options-prefilter-filtered-fig');
+        const caption = byId('options-prefilter-caption');
+        const prepCompare = byId('options-prep-compare');
+        const prepOrig = byId('options-prep-original');
+        const prepImg = byId('options-prep-prepared');
+        const prepCap = byId('options-prep-caption');
+        const prepSum = byId('step2-prep-summary');
+
+        const showPrefilterCard = Boolean(prefilterState && automatic() && preset === 'auto');
+        if (card) card.classList.toggle('hidden', !showPrefilterCard);
+        const showPrepSummary = Boolean(prepPreviewState && automatic());
+        if (prepSum) {
+            if (showPrepSummary) {
+                const bv = prepPreviewState.beforeSharpness;
+                const pv = prepPreviewState.preparedSharpness;
+                const sharpNote = Number.isFinite(bv) && Number.isFinite(pv)
+                    ? ` · Sharpness: ${bv.toFixed(1)} → ${pv.toFixed(1)} px²`
+                    : '';
+                prepSum.textContent = `${prepPreviewState.summaryText}${sharpNote}`;
+                prepSum.classList.remove('hidden');
+            } else {
+                prepSum.textContent = '';
+                prepSum.classList.add('hidden');
+            }
+        }
+
+        if (videoBatch || basketBatchActive) {
+            if (compare) compare.classList.add('hidden');
+            if (prepCompare) prepCompare.classList.add('hidden');
+            return;
+        }
+
+        if (showPrefilterCard && compare && origImg && filtImg) {
+            if (badge) badge.textContent = prefilterState.badgeText;
+            if (toggle) toggle.checked = Boolean(prefilterState.apply);
+            const origSrc = byId('upload-preview')?.getAttribute('src') || '';
+            if (origSrc) origImg.src = origSrc;
+            filtImg.src = prefilterState.filteredPreview;
+            if (filtFig) filtFig.classList.toggle('is-bypassed', !prefilterState.apply);
+            if (caption) {
+                caption.textContent = prefilterState.apply
+                    ? 'Filtered Preview (Lines Removed)'
+                    : 'Filter bypassed (Original will be used)';
+            }
+            if (prepCompare) prepCompare.classList.add('hidden');
+            byId('options-preview')?.classList.add('hidden');
+            byId('options-preview-caption')?.classList.add('hidden');
+            compare.classList.remove('hidden');
+            return;
+        }
+
+        if (compare) compare.classList.add('hidden');
+        const showPrepCompare = Boolean(
+            prepPreviewState && automatic() && prepPreviewState.preparedPreview && prepCompare && prepOrig && prepImg
+        );
+        if (showPrepCompare) {
+            prepOrig.src = prepPreviewState.originalPreview || byId('upload-preview')?.getAttribute('src') || '';
+            prepImg.src = prepPreviewState.preparedPreview;
+            if (prepCap) {
+                prepCap.textContent = prepPreviewState.preset === 'auto'
+                    ? 'Auto output preview'
+                    : `${prepPreviewState.presetLabel || 'Filtered'} preview`;
+            }
+            byId('options-preview')?.classList.add('hidden');
+            byId('options-preview-caption')?.classList.add('hidden');
+            prepCompare.classList.remove('hidden');
+            return;
+        }
+
+        if (prepCompare) prepCompare.classList.add('hidden');
+        byId('options-preview')?.classList.remove('hidden');
+        byId('options-preview-caption')?.classList.remove('hidden');
+    };
+    const runStep2PrepPreview = async ({ force = false } = {}) => {
+        syncStep2PrepControlUI();
+        if (!automatic() || !available || busy || videoBatch || basketBatchActive) {
+            renderStep2Prefilter();
+            return;
+        }
+        if (typeof fetch !== 'function' || !sourceFile) {
+            prepPreviewState = null;
+            renderStep2Prefilter();
+            return;
+        }
+        const preset = currentPrepPreset();
+        const strength = currentPrepStrength();
+        const applyPeriodic = prefilterState ? Boolean(prefilterState.apply) : true;
+        const cacheKey = `${sourceFile.name || ''}:${sourceFile.size || 0}:${JSON.stringify(pictureCrop || null)}:${preset}:${strength.toFixed(1)}:${applyPeriodic}`;
+        if (!force && prepPreviewState && prepPreviewState.cacheKey === cacheKey) {
+            renderStep2Prefilter();
+            return;
+        }
+        const seq = ++prepPreviewSeq;
+        const sumEl = byId('step2-prep-summary');
+        if (sumEl && preset !== 'auto') {
+            sumEl.textContent = 'Updating prepared preview…';
+            sumEl.classList.remove('hidden');
+        }
+        try {
+            const data = new FormData();
+            data.append('file', sourceFile);
+            const headers = {};
+            if (captureId) {
+                data.append('capture_id', captureId);
+                if (videoToken) headers['X-Capture-Token'] = videoToken;
+            } else if (pictureCrop) {
+                data.append('picture_crop', JSON.stringify(pictureCrop));
+            }
+            data.append('prep_preset', preset);
+            data.append('prep_strength', strength.toFixed(1));
+            data.append('apply_periodic_filter', applyPeriodic ? 'true' : 'false');
+            const response = await fetch(api + '/prep-preview', { method: 'POST', body: data, headers });
+            if (!response || !response.ok) return;
+            const payload = await response.json().catch(() => null);
+            if (seq !== prepPreviewSeq || !automatic()) return;
+            if (payload && typeof payload.prepared_preview === 'string' && payload.prepared_preview.startsWith('data:image/png;base64,')) {
+                prepPreviewState = {
+                    cacheKey,
+                    preset: typeof payload.preset === 'string' ? payload.preset : preset,
+                    presetLabel: typeof payload.preset_label === 'string' ? payload.preset_label : preset,
+                    strength: Number.isFinite(Number(payload.strength)) ? Number(payload.strength) : strength,
+                    originalPreview: typeof payload.original_preview === 'string' && payload.original_preview.startsWith('data:image/png;base64,')
+                        ? payload.original_preview
+                        : '',
+                    preparedPreview: validPNG(payload.prepared_preview),
+                    beforeSharpness: Number.isFinite(Number(payload.before_sharpness)) ? Number(payload.before_sharpness) : null,
+                    preparedSharpness: Number.isFinite(Number(payload.prepared_sharpness)) ? Number(payload.prepared_sharpness) : null,
+                    summaryText: typeof payload.summary_text === 'string' && payload.summary_text.trim()
+                        ? payload.summary_text.trim()
+                        : 'Prepared preview ready',
+                };
+            } else {
+                prepPreviewState = null;
+            }
+            renderStep2Prefilter();
+        } catch {
+            // Graceful fallback: leave existing preview untouched if /prep-preview is unavailable.
+        }
+    };
+    const runStep2PrefilterCheck = async () => {
+        syncStep2PrepControlUI();
+        if (!automatic() || !available || busy) {
+            renderStep2Prefilter();
+            return;
+        }
+        if (typeof fetch !== 'function') return;
+        const targetFile = videoBatch ? videoBatch.items[0]?.file : sourceFile;
+        if (!targetFile) {
+            resetStep2Prefilter();
+            return;
+        }
+        const cacheKey = videoBatch
+            ? `v:${videoBatch.items[0]?.captureId || ''}:${targetFile.size || 0}`
+            : `p:${targetFile.name || ''}:${targetFile.size || 0}:${JSON.stringify(pictureCrop || null)}`;
+        if (prefilterState && prefilterState.cacheKey === cacheKey) {
+            renderStep2Prefilter();
+            void runStep2PrepPreview();
+            return;
+        }
+        const seq = ++prefilterSeq;
+        try {
+            const data = new FormData();
+            data.append('file', targetFile);
+            const headers = {};
+            if (videoBatch && videoBatch.items[0]?.captureId) {
+                data.append('capture_id', videoBatch.items[0].captureId);
+                if (videoToken) headers['X-Capture-Token'] = videoToken;
+            } else if (!captureId && pictureCrop) {
+                data.append('picture_crop', JSON.stringify(pictureCrop));
+            }
+            const response = await fetch(api + '/prefilter-preview', { method: 'POST', body: data, headers });
+            if (!response || !response.ok) return;
+            const payload = await response.json().catch(() => null);
+            if (seq !== prefilterSeq || !automatic()) return;
+            if (payload && payload.detected === true && typeof payload.filtered_preview === 'string') {
+                prefilterState = {
+                    cacheKey,
+                    token: typeof payload.preview_token === 'string' ? payload.preview_token : '',
+                    filterType: typeof payload.filter_type === 'string' ? payload.filter_type : '',
+                    badgeText: typeof payload.badge_text === 'string' && payload.badge_text.trim()
+                        ? payload.badge_text.trim()
+                        : 'Periodic lines removed via Adaptive 2D-FFT Wedge Notch',
+                    filteredPreview: validPNG(payload.filtered_preview),
+                    apply: true,
+                };
+            } else {
+                prefilterState = null;
+            }
+            renderStep2Prefilter();
+            void runStep2PrepPreview();
+        } catch {
+            // Silent graceful degradation: leave Step 2 UI unchanged if pre-check is unavailable.
+        }
+    };
+    const prefilterToggleEl = byId('step2-apply-periodic-filter');
+    if (prefilterToggleEl) {
+        prefilterToggleEl.addEventListener('change', () => {
+            if (!prefilterState) return;
+            prefilterState.apply = Boolean(prefilterToggleEl.checked);
+            renderStep2Prefilter();
+            if (activeScreen === 'options') void runStep2PrepPreview({ force: true });
+        });
+    }
+    const prepPresetEl = byId('step2-prep-preset');
+    if (prepPresetEl) {
+        prepPresetEl.addEventListener('change', () => {
+            syncStep2PrepControlUI();
+            if (activeScreen === 'options' && automatic()) {
+                void runStep2PrepPreview({ force: true });
+            } else {
+                renderStep2Prefilter();
+            }
+        });
+    }
+    const prepStrengthEl = byId('step2-prep-strength');
+    if (prepStrengthEl) {
+        const onStrengthUpdate = () => {
+            syncStep2PrepControlUI();
+            if (activeScreen !== 'options' || !automatic()) return;
+            if (prepDebounceTimer !== null && typeof clearTimeout === 'function') clearTimeout(prepDebounceTimer);
+            if (typeof setTimeout === 'function') {
+                prepDebounceTimer = setTimeout(() => {
+                    prepDebounceTimer = null;
+                    void runStep2PrepPreview({ force: true });
+                }, 160);
+            } else {
+                void runStep2PrepPreview({ force: true });
+            }
+        };
+        prepStrengthEl.addEventListener('input', onStrengthUpdate);
+        prepStrengthEl.addEventListener('change', () => {
+            if (prepDebounceTimer !== null && typeof clearTimeout === 'function') {
+                clearTimeout(prepDebounceTimer);
+                prepDebounceTimer = null;
+            }
+            syncStep2PrepControlUI();
+            if (activeScreen === 'options' && automatic()) void runStep2PrepPreview({ force: true });
+        });
+    }
+    let activeScreen = 'inspect';
+    byId('brush-restoration').addEventListener('change', () => {
+        if (!automatic()) {
+            renderStep2Prefilter();
+        } else if (activeScreen === 'options') {
+            runStep2PrefilterCheck();
+        }
+    });
+    window.addEventListener('workbench:screen', event => {
+        activeScreen = event?.detail?.screen || activeScreen;
+        if (activeScreen === 'options') {
+            runStep2PrefilterCheck();
+        }
+        renderLiveQueueBar();
+    });
+
     const resetInput = () => {
+        resetStep2Prefilter();
         lastReferenceFile = null;
         if (renderFrame) cancelAnimationFrame(renderFrame);
         renderFrame = 0; overlayPixels = undefined; dirty = undefined; protectCount = 0; applyCount = 0;
         sourceFile = undefined; captureId = undefined; originalPixels = undefined; planes = undefined; undo = []; width = 0; height = 0; drawing = false;
-        pictureImage = pictureCrop = undefined; pictureCrops = [];
+        pictureImage = pictureCrop = undefined; pictureCrops = []; pictureBoxes = []; pictureLandmarks = [];
         manualCropRect = undefined;
         exitManualCrop();
         byId('picture-face').replaceChildren();
@@ -670,6 +1198,7 @@
         invalidate();
     };
     function selectPictureCrop(rectangle, label) {
+        resetStep2Prefilter();
         pictureCrop = rectangle;
         const [x, y, w, h] = rectangle || [0, 0, pictureImage.naturalWidth, pictureImage.naturalHeight];
         width = canvas.width = w;
@@ -738,6 +1267,8 @@
             sourceFile = file; captureId = options.captureId; pictureImage = image;
             pictureLabel = options.label || 'Full uploaded picture';
             pictureCrops = Array.isArray(result.face_crops) ? result.face_crops : [];
+            pictureBoxes = Array.isArray(result.face_boxes) ? result.face_boxes : [];
+            pictureLandmarks = Array.isArray(result.face_landmarks) ? result.face_landmarks : [];
             const recommendedIndex = Number.isInteger(result.recommended_index) && result.recommended_index >= 0 && result.recommended_index < pictureCrops.length ? result.recommended_index : 0;
             const initialCrop = pictureCrops[recommendedIndex];
             selectPictureCrop(initialCrop, initialCrop ? `Face ${recommendedIndex + 1} crop` : pictureLabel);
@@ -761,13 +1292,947 @@
         } catch (problem) { if (current(token, version)) { resetInput(); error(problem.message); progress('The picture could not be checked. Choose a clear face picture.'); } }
         finally { finish(token); }
     };
+    const currentSubjectGroup = () => String(byId('basket-subject-group')?.value || '').trim().slice(0, 48);
+
+    const pillClassForTone = tone => (
+        tone === 'danger' ? 'precheck-pill is-danger'
+            : tone === 'warning' ? 'precheck-pill is-warning'
+                : 'precheck-pill is-optimal'
+    );
+
+    const stageCropOnServer = async (file, opts = {}) => {
+        const data = new FormData();
+        data.append('file', file);
+        data.append('source_type', opts.sourceType || 'picture');
+        if (Number.isInteger(opts.frameIndex)) data.append('frame_index', String(opts.frameIndex));
+        if (typeof opts.timestampSec === 'number' && Number.isFinite(opts.timestampSec)) {
+            data.append('timestamp_sec', String(opts.timestampSec));
+        }
+        if (opts.faceLabel) data.append('face_label', String(opts.faceLabel));
+        if (Number.isInteger(opts.faceNumber)) data.append('face_number', String(opts.faceNumber));
+        if (Array.isArray(opts.bbox) && opts.bbox.length === 4) data.append('bbox', JSON.stringify(opts.bbox));
+        if (Array.isArray(opts.pictureCrop) && opts.pictureCrop.length === 4) {
+            data.append('picture_crop', JSON.stringify(opts.pictureCrop));
+        }
+        if (Array.isArray(opts.landmarks5pt) && opts.landmarks5pt.length === 5) {
+            data.append('landmarks_5pt', JSON.stringify(opts.landmarks5pt));
+        }
+        const subjectGroup = opts.subjectGroup !== undefined ? opts.subjectGroup : currentSubjectGroup();
+        if (subjectGroup) data.append('subject_group', subjectGroup);
+        const headers = {};
+        if (opts.captureId) {
+            data.append('capture_id', opts.captureId);
+            if (opts.token) headers['X-Capture-Token'] = opts.token;
+        }
+        return post('/queue/stage', data, headers);
+    };
+
+    const enqueueToBackend = async (stagedEntries, { runId = null } = {}) => {
+        const mode = byId('brush-restoration').value || 'auto';
+        const prepMode = mode === 'auto' ? 'automatic' : 'bypass';
+        const includeBundle = Boolean(byId('brush-include-bundle')?.checked);
+        const applyPeriodic = prefilterState ? Boolean(prefilterState.apply) : true;
+        const body = {
+            run_id: runId || null,
+            items: stagedEntries.map(entry => ({
+                crop_token: entry.crop_token,
+                face_label: entry.face_label || null,
+                subject_group: entry.subject_group || '',
+            })),
+            model: byId('brush-model').value || 'v3',
+            restoration: mode,
+            preparation_mode: prepMode,
+            include_bundle: includeBundle,
+            apply_periodic_filter: applyPeriodic,
+            prep_preset: mode === 'auto' ? currentPrepPreset() : 'auto',
+            prep_strength: currentPrepStrength(),
+        };
+        const response = await fetch(api + '/queue/enqueue', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Could not enqueue selected faces.');
+        }
+        return payload;
+    };
+
+    const renderStagedBasket = () => {
+        if (!liveQueue) return;
+        const basket = byId('staged-faces-basket');
+        const body = byId('staged-basket-body');
+        const collapseBtn = byId('basket-toggle-collapse');
+        const strip = byId('staged-faces-strip');
+        const countEl = byId('staged-basket-count');
+        const continueBtn = byId('basket-continue');
+        if (!basket || !strip) return;
+        const entries = liveQueue.staged;
+        basket.classList.toggle('hidden', entries.length === 0);
+        if (countEl) countEl.textContent = String(entries.length);
+        if (body) body.classList.toggle('hidden', basketCollapsed);
+        if (collapseBtn) {
+            collapseBtn.setAttribute('aria-expanded', String(!basketCollapsed));
+            collapseBtn.textContent = basketCollapsed ? 'Expand' : 'Collapse';
+        }
+        strip.replaceChildren();
+        for (const entry of entries) {
+            const card = document.createElement('div');
+            card.className = 'staged-face-card';
+            card.setAttribute('role', 'listitem');
+            card.dataset.itemId = entry.item_id;
+            const img = document.createElement('img');
+            img.className = 'staged-face-thumb';
+            img.src = entry.thumbnail || '';
+            img.alt = `${entry.face_label || 'Staged face'} thumbnail`;
+            const info = document.createElement('div');
+            info.className = 'staged-face-info';
+            const labelEl = document.createElement('span');
+            labelEl.className = 'staged-face-label';
+            labelEl.textContent = entry.face_label || 'Face';
+            labelEl.title = entry.face_label || 'Face';
+            info.append(labelEl);
+            if (entry.subject_group) {
+                const grp = document.createElement('span');
+                grp.className = 'staged-face-group';
+                grp.textContent = entry.subject_group;
+                grp.title = entry.subject_group;
+                info.append(grp);
+            }
+            const pill = document.createElement('span');
+            const pillInfo = entry.precheck_pill || { label: 'Optimal', tone: 'optimal', reasons: [] };
+            pill.className = pillClassForTone(pillInfo.tone);
+            pill.textContent = pillInfo.label || 'Optimal';
+            if (Array.isArray(pillInfo.reasons) && pillInfo.reasons.length) {
+                pill.title = pillInfo.reasons.join(' · ');
+            }
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'staged-face-remove';
+            removeBtn.textContent = '×';
+            removeBtn.setAttribute('aria-label', `Remove ${entry.face_label || 'face'} from basket`);
+            removeBtn.addEventListener('click', () => {
+                liveQueue.unstage(entry.item_id);
+                renderStagedBasket();
+                if (basketBatchActive) syncBasketGallery();
+                update();
+            });
+            card.append(img, info, pill, removeBtn);
+            strip.append(card);
+        }
+        if (continueBtn) {
+            continueBtn.disabled = busy || !available || entries.length === 0;
+            continueBtn.textContent = liveQueue.active
+                ? `Append ${entries.length} to Running Queue →`
+                : `Restore Basket (${entries.length}) →`;
+        }
+    };
+
+    const syncBasketGallery = () => {
+        if (!liveQueue) return;
+        const gallery = byId('video-settings-gallery');
+        if (!gallery) return;
+        gallery.replaceChildren();
+        const entries = liveQueue.staged;
+        if (!entries.length) {
+            exitBasketBatch();
+            window.dispatchEvent(new CustomEvent('queue:open-inspect'));
+            return;
+        }
+        for (const entry of entries) {
+            const card = document.createElement('article');
+            card.className = 'video-face-card';
+            const title = document.createElement('h2');
+            title.textContent = entry.subject_group
+                ? `${entry.face_label} (${entry.subject_group})`
+                : (entry.face_label || 'Staged face');
+            const images = document.createElement('div');
+            images.className = 'video-face-images';
+            const img = new Image();
+            img.src = entry.thumbnail || '';
+            img.alt = `${entry.face_label || 'Staged face'} preview`;
+            images.append(img);
+            const pill = document.createElement('span');
+            const pillInfo = entry.precheck_pill || { label: 'Optimal', tone: 'optimal' };
+            pill.className = pillClassForTone(pillInfo.tone);
+            pill.textContent = pillInfo.label;
+            card.append(title, pill, images);
+            gallery.append(card);
+        }
+        byId('brush-run').textContent = entries.length === 1 ? 'Restore face' : `Restore ${entries.length} faces`;
+    };
+
+    const exitBasketBatch = () => {
+        if (!basketBatchActive) return;
+        basketBatchActive = false;
+        byId('video-settings-gallery')?.replaceChildren();
+        videoVisibility(false);
+        byId('brush-run').textContent = 'Restore selected input';
+        update();
+    };
+
+    const stopLiveQueuePolling = () => {
+        if (livePollTimer !== null && typeof clearInterval === 'function') {
+            clearInterval(livePollTimer);
+            livePollTimer = null;
+        }
+        livePollInFlight = false;
+    };
+
+    const renderLiveQueueBar = () => {
+        if (!liveQueue) return;
+        const bar = byId('live-queue-bar');
+        const summary = byId('live-queue-summary');
+        const prog = byId('live-queue-progress');
+        const drawerToggle = byId('live-queue-toggle-drawer');
+        const drawer = byId('live-queue-drawer');
+        const viewBtn = byId('live-queue-view-results');
+        const cancelBtn = byId('live-queue-cancel-pending');
+        const addMoreResultBtn = byId('result-add-more-face');
+        if (!bar) return;
+        const snap = liveQueue.snapshot;
+        const hasRun = Boolean(snap.runId && snap.items.length > 0);
+        const showBar = hasRun && snap.active;
+        bar.classList.toggle('hidden', !showBar);
+        if (addMoreResultBtn) {
+            addMoreResultBtn.classList.toggle('hidden', !hasRun);
+        }
+        if (!showBar) {
+            liveQueueDrawerOpen = false;
+            if (drawer) {
+                drawer.classList.add('hidden');
+                drawer.replaceChildren();
+            }
+            return;
+        }
+        const activeIdx = Math.min(snap.totalCount, snap.completedCount + 1);
+        const activeItem = snap.items.find(it => it.item_id === snap.activeItemId);
+        const itemLabel = activeItem?.face_label ? ` • Current: ${activeItem.face_label}` : '';
+        if (summary) {
+            summary.textContent = `Restoring ${activeIdx} of ${Math.max(1, snap.totalCount)}${itemLabel} • ${snap.completedCount} done, ${snap.queuedCount} queued`;
+        }
+        const itemPct = Number.isFinite(snap.activeProgress?.percent) ? snap.activeProgress.percent : 0;
+        const overallPct = snap.totalCount > 0
+            ? Math.min(99, Math.round(((snap.completedCount + itemPct / 100) / snap.totalCount) * 100))
+            : itemPct;
+        if (prog) {
+            prog.value = overallPct;
+            prog.setAttribute('value', String(overallPct));
+        }
+        if (drawerToggle) {
+            drawerToggle.textContent = liveQueueDrawerOpen ? `Hide Queue (${snap.totalCount})` : `View Queue (${snap.totalCount})`;
+            drawerToggle.setAttribute('aria-expanded', String(liveQueueDrawerOpen));
+        }
+        if (drawer) {
+            drawer.classList.toggle('hidden', !liveQueueDrawerOpen);
+            drawer.replaceChildren();
+            if (liveQueueDrawerOpen) {
+                for (const item of snap.items) {
+                    if (item.status === 'cancelled') continue;
+                    const row = document.createElement('div');
+                    row.className = 'live-queue-row';
+                    if (item.status === 'running') row.classList.add('is-active');
+                    row.setAttribute('role', 'listitem');
+                    if (item.thumbnail) {
+                        const th = document.createElement('img');
+                        th.className = 'live-queue-row-thumb';
+                        th.src = item.thumbnail;
+                        th.alt = '';
+                        row.append(th);
+                    }
+                    const lbl = document.createElement('span');
+                    lbl.className = 'live-queue-row-label';
+                    lbl.textContent = item.face_label || item.item_id;
+                    const st = document.createElement('span');
+                    st.className = 'live-queue-row-status';
+                    st.textContent = item.status === 'done' ? 'Done ✓'
+                        : item.status === 'running' ? 'Running ⏳'
+                            : item.status === 'queued' ? 'Queued'
+                                : 'Error';
+                    row.append(lbl, st);
+                    if (item.status === 'queued') {
+                        const rm = document.createElement('button');
+                        rm.type = 'button';
+                        rm.className = 'queue-tab-remove';
+                        rm.textContent = '×';
+                        rm.setAttribute('aria-label', `Remove queued ${item.face_label || item.item_id}`);
+                        rm.addEventListener('click', async () => {
+                            try {
+                                const resp = await fetch(`${api}/queue/${snap.runId}/items/${item.item_id}`, { method: 'DELETE' });
+                                const updated = await resp.json().catch(() => null);
+                                if (resp.ok && updated) {
+                                    liveQueue.syncFromServer(updated);
+                                    renderLiveQueueBar();
+                                    renderLiveQueueResultUI();
+                                }
+                            } catch (err) {
+                                error(err?.message || 'Could not remove queued item.');
+                            }
+                        });
+                        row.append(rm);
+                    }
+                    drawer.append(row);
+                }
+            }
+        }
+        if (viewBtn) {
+            viewBtn.classList.toggle('hidden', snap.completedCount < 1 || activeScreen === 'result');
+            viewBtn.textContent = `View Results (${snap.completedCount} ready)`;
+        }
+        if (cancelBtn) {
+            cancelBtn.classList.toggle('hidden', snap.queuedCount < 1);
+            cancelBtn.textContent = `Cancel Queued (${snap.queuedCount})`;
+        }
+    };
+
+    const renderSideBySideComparison = snap => {
+        const box = byId('result-side-by-side');
+        const toggleBtn = byId('result-compare-toggle');
+        if (!box || !toggleBtn) return;
+        const doneItems = snap.items.filter(it => it.status === 'done' && it.result);
+        const canCompare = doneItems.length >= 2;
+        toggleBtn.classList.toggle('hidden', !canCompare);
+        if (!canCompare) {
+            compareSideBySideOpen = false;
+            toggleBtn.setAttribute('aria-pressed', 'false');
+            box.classList.add('hidden');
+            box.replaceChildren();
+            return;
+        }
+        toggleBtn.setAttribute('aria-pressed', String(compareSideBySideOpen));
+        toggleBtn.textContent = compareSideBySideOpen ? 'Hide Side-by-Side' : 'Compare Side-by-Side';
+        box.classList.toggle('hidden', !compareSideBySideOpen);
+        if (!compareSideBySideOpen) {
+            box.replaceChildren();
+            return;
+        }
+        box.replaceChildren();
+        for (const item of doneItems) {
+            const card = document.createElement('article');
+            card.className = 'sbs-card';
+            if (item.is_best_frame) card.classList.add('is-best');
+            const head = document.createElement('div');
+            head.className = 'sbs-card-head';
+            const title = document.createElement('h3');
+            title.className = 'sbs-card-title';
+            title.textContent = item.subject_group
+                ? `${item.face_label} · ${item.subject_group}`
+                : (item.face_label || item.item_id);
+            head.append(title);
+            if (item.is_best_frame) {
+                const badge = document.createElement('span');
+                badge.className = 'best-frame-badge';
+                badge.textContent = 'Best Frame';
+                head.append(badge);
+            }
+            const imgs = document.createElement('div');
+            imgs.className = 'sbs-card-images';
+            const figBefore = document.createElement('figure');
+            const imgB = document.createElement('img');
+            imgB.src = item.result.original_input;
+            imgB.alt = `${item.face_label} before`;
+            const capB = document.createElement('figcaption');
+            capB.textContent = 'Before';
+            figBefore.append(imgB, capB);
+
+            const figAfter = document.createElement('figure');
+            const imgA = document.createElement('img');
+            imgA.src = item.result.result;
+            imgA.alt = `${item.face_label} restored`;
+            const capA = document.createElement('figcaption');
+            capA.textContent = 'Restored';
+            figAfter.append(imgA, capA);
+            imgs.append(figBefore, figAfter);
+
+            const metaP = document.createElement('p');
+            metaP.className = 'sbs-card-meta';
+            const tier = item.operating_tier || item.result.metadata?.operating_condition?.tier || 'optimal';
+            const route = item.alignment_route || item.result.metadata?.r1_ffhq_alignment?.route || 'direct';
+            const bv = item.before_blur_variance ?? item.result.metadata?.output_diagnostics?.before?.blur_variance;
+            const bvText = Number.isFinite(bv) ? `${bv.toFixed(1)} px²` : '—';
+            metaP.textContent = `Condition: ${tier} · Align: ${route} · Sharpness: ${bvText}`;
+
+            const focusBtn = document.createElement('button');
+            focusBtn.type = 'button';
+            focusBtn.className = 'tool-btn';
+            focusBtn.textContent = item.item_id === selectedLiveItemId ? 'Viewing' : 'Inspect Full View';
+            focusBtn.disabled = item.item_id === selectedLiveItemId;
+            focusBtn.addEventListener('click', () => selectLiveQueueItem(item.item_id));
+
+            card.append(head, imgs, metaP, focusBtn);
+            box.append(card);
+        }
+    };
+
+    const renderLiveQueueResultUI = () => {
+        if (!liveQueue) return;
+        const snap = liveQueue.snapshot;
+        const toolbar = byId('result-queue-toolbar');
+        const tabs = byId('result-queue-tabs');
+        const jumpSelect = byId('result-queue-select');
+        const multiZip = byId('brush-result-multi-bundle');
+        if (!toolbar || !tabs) return;
+        const hasQueueRun = Boolean(snap.runId && snap.items.length > 0);
+        toolbar.classList.toggle('hidden', !hasQueueRun);
+        if (!hasQueueRun) {
+            tabs.replaceChildren();
+            if (jumpSelect) jumpSelect.replaceChildren();
+            if (multiZip) {
+                multiZip.classList.add('hidden');
+                multiZip.removeAttribute('href');
+            }
+            renderSideBySideComparison(snap);
+            return;
+        }
+
+        const itemTier = it => it.operating_tier || it.result?.metadata?.operating_condition?.tier || it.precheck_pill?.tier || 'optimal';
+        const filteredItems = snap.items.filter(it => {
+            if (liveQueueFilter === 'optimal') return itemTier(it) === 'optimal';
+            if (liveQueueFilter === 'warnings') return itemTier(it) !== 'optimal';
+            return true;
+        });
+
+        for (const [id, key] of [
+            ['result-filter-all', 'all'],
+            ['result-filter-optimal', 'optimal'],
+            ['result-filter-warnings', 'warnings'],
+        ]) {
+            const pillBtn = byId(id);
+            if (!pillBtn) continue;
+            const active = liveQueueFilter === key;
+            pillBtn.classList.toggle('is-active', active);
+            pillBtn.setAttribute('aria-pressed', String(active));
+        }
+
+        if (jumpSelect) {
+            jumpSelect.replaceChildren();
+            const totalItems = snap.items.length;
+            snap.items.forEach((it, idx) => {
+                const opt = document.createElement('option');
+                opt.value = it.item_id;
+                const bestSuffix = it.is_best_frame ? ' [BEST]' : '';
+                const stSuffix = it.status === 'done' ? '' : ` (${it.status})`;
+                opt.textContent = `Item ${idx + 1} / ${totalItems} — ${it.face_label || it.item_id}${bestSuffix}${stSuffix}`;
+                opt.disabled = it.status !== 'done' || !it.result;
+                jumpSelect.append(opt);
+            });
+            if (selectedLiveItemId) jumpSelect.value = selectedLiveItemId;
+        }
+
+        tabs.replaceChildren();
+        for (const item of filteredItems) {
+            const wrap = document.createElement('div');
+            wrap.className = 'queue-tab-wrap';
+            if (item.item_id === selectedLiveItemId) wrap.classList.add('is-selected');
+            if (item.status === 'cancelled') wrap.classList.add('is-cancelled');
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'queue-tab-btn';
+            btn.setAttribute('role', 'tab');
+            btn.dataset.itemId = item.item_id;
+            btn.setAttribute('aria-selected', String(item.item_id === selectedLiveItemId));
+            const icon = item.status === 'done' ? '✓'
+                : item.status === 'running' ? '⏳'
+                    : item.status === 'queued' ? 'Queued'
+                        : item.status === 'cancelled' ? 'Cancelled'
+                            : 'Error';
+            const labelSpan = document.createElement('span');
+            labelSpan.textContent = `${item.face_label} ${icon}`;
+            btn.append(labelSpan);
+            if (item.is_best_frame) {
+                const badge = document.createElement('span');
+                badge.className = 'best-frame-badge';
+                badge.textContent = 'Best Frame';
+                btn.append(badge);
+            }
+            btn.disabled = item.status !== 'done' || !item.result;
+            btn.addEventListener('click', () => selectLiveQueueItem(item.item_id));
+            wrap.append(btn);
+
+            if (item.status === 'queued') {
+                const rmBtn = document.createElement('button');
+                rmBtn.type = 'button';
+                rmBtn.className = 'queue-tab-remove';
+                rmBtn.textContent = '×';
+                rmBtn.setAttribute('aria-label', `Remove queued ${item.face_label}`);
+                rmBtn.addEventListener('click', async () => {
+                    try {
+                        const resp = await fetch(`${api}/queue/${snap.runId}/items/${item.item_id}`, { method: 'DELETE' });
+                        const updated = await resp.json().catch(() => null);
+                        if (resp.ok && updated) {
+                            liveQueue.syncFromServer(updated);
+                            renderLiveQueueBar();
+                            renderLiveQueueResultUI();
+                            await fetchCompletedLiveItems(liveQueue.snapshot);
+                            renderLiveQueueBar();
+                            renderLiveQueueResultUI();
+                        }
+                    } catch (err) {
+                        error(err?.message || 'Could not remove queued item.');
+                    }
+                });
+                wrap.append(rmBtn);
+            }
+            tabs.append(wrap);
+        }
+
+        if (multiZip) {
+            const showMulti = Boolean(snap.bundleUrl && snap.completedCount >= 2);
+            multiZip.classList.toggle('hidden', !showMulti);
+            if (showMulti) {
+                multiZip.href = snap.bundleUrl;
+                byId('brush-result-downloads')?.classList.remove('hidden');
+            } else {
+                multiZip.removeAttribute('href');
+            }
+        }
+        renderSideBySideComparison(snap);
+    };
+
+    const selectLiveQueueItem = itemId => {
+        if (!liveQueue) return;
+        const item = liveQueue.items.find(it => it.item_id === itemId && it.status === 'done' && it.result);
+        if (!item) return;
+        selectedLiveItemId = item.item_id;
+        const queueOrigFile = dataUrlToPngFile(item.result.original_input, `${item.item_id}-original.png`);
+        displayResult(item.result, queueOrigFile);
+        renderLiveQueueResultUI();
+    };
+
+    const fetchCompletedLiveItems = async snap => {
+        if (!liveQueue || !snap?.runId) return;
+        const toFetch = snap.items.filter(
+            it => it.status === 'done' && it.has_result && !it.result && !fetchingLiveItems.has(it.item_id)
+        );
+        for (const item of toFetch) {
+            fetchingLiveItems.add(item.item_id);
+            try {
+                const resp = await fetch(`${api}/queue/${snap.runId}/items/${item.item_id}`, { cache: 'no-store' });
+                if (!resp.ok) continue;
+                const payload = await resp.json().catch(() => null);
+                if (payload && payload.result) {
+                    liveQueue.setItemResult(item.item_id, payload.result);
+                    const queueOrigFile = dataUrlToPngFile(payload.result.original_input, `${item.item_id}-original.png`);
+                    if (!selectedLiveItemId) {
+                        selectedLiveItemId = item.item_id;
+                        displayResult(payload.result, queueOrigFile);
+                        if (activeScreen === 'run') {
+                            window.dispatchEvent(new CustomEvent('queue:open-result'));
+                        }
+                    } else if (selectedLiveItemId === item.item_id) {
+                        displayResult(payload.result, queueOrigFile);
+                    }
+                    renderLiveQueueBar();
+                    renderLiveQueueResultUI();
+                }
+            } finally {
+                fetchingLiveItems.delete(item.item_id);
+            }
+        }
+    };
+
+    const pollLiveQueueOnce = async () => {
+        if (!liveQueue || !liveQueue.runId || livePollInFlight) return;
+        livePollInFlight = true;
+        try {
+            const resp = await fetch(`${api}/queue/${liveQueue.runId}/status`, { cache: 'no-store' });
+            if (!resp.ok) return;
+            const serverSnap = await resp.json().catch(() => null);
+            if (!serverSnap) return;
+            liveQueue.syncFromServer(serverSnap);
+            const snap = liveQueue.snapshot;
+            renderLiveQueueBar();
+            renderLiveQueueResultUI();
+            if (activeScreen === 'run') {
+                const pct = snap.totalCount > 0
+                    ? Math.min(99, Math.round(((snap.completedCount + (snap.activeProgress?.percent || 0) / 100) / snap.totalCount) * 100))
+                    : (snap.activeProgress?.percent || 0);
+                const activeItem = snap.items.find(it => it.item_id === snap.activeItemId);
+                setRestorationProgressUI(
+                    pct,
+                    `Face ${Math.min(snap.totalCount, snap.completedCount + 1)} of ${Math.max(1, snap.totalCount)} · ${activeItem?.face_label || snap.activeProgress?.label || 'Restoring…'}`,
+                    'Single-worker sequential CPU queue'
+                );
+            }
+            await fetchCompletedLiveItems(liveQueue.snapshot);
+            if (!liveQueue.active) {
+                stopLiveQueuePolling();
+                restorationLoading(false, { completed: liveQueue.snapshot.completedCount > 0 });
+                renderLiveQueueBar();
+                renderLiveQueueResultUI();
+                renderStagedBasket();
+                update();
+                const finalSnap = liveQueue.snapshot;
+                if (finalSnap.completedCount > 0) {
+                    progress(`Queue finished (${finalSnap.completedCount} completed).`);
+                    if (!selectedLiveItemId) {
+                        const firstDone = finalSnap.items.find(it => it.status === 'done' && it.result);
+                        if (firstDone) selectLiveQueueItem(firstDone.item_id);
+                    }
+                    if (activeScreen === 'run') {
+                        window.dispatchEvent(new CustomEvent('queue:open-result'));
+                    }
+                } else if (finalSnap.errorCount > 0) {
+                    const errItem = finalSnap.items.find(it => it.status === 'error');
+                    error(errItem?.error || 'Queued restoration failed.');
+                }
+            }
+        } catch {
+            // Keep polling gracefully on transient hiccups.
+        } finally {
+            livePollInFlight = false;
+        }
+    };
+
+    const startLiveQueuePolling = () => {
+        stopLiveQueuePolling();
+        if (typeof setInterval === 'function') {
+            livePollTimer = setInterval(pollLiveQueueOnce, 350);
+        }
+        pollLiveQueueOnce();
+    };
+
+    const startLiveQueueFromBasket = async () => {
+        if (!liveQueue || !available || liveQueue.staged.length === 0) return;
+        error('');
+        const stagedCopy = liveQueue.staged;
+        const appendRunId = liveQueue.active ? liveQueue.runId : null;
+        try {
+            const resp = await enqueueToBackend(stagedCopy, { runId: appendRunId });
+            liveQueue.clearStaged();
+            basketBatchActive = false;
+            videoVisibility(false);
+            byId('brush-run').textContent = 'Restore selected input';
+            if (!appendRunId) {
+                selectedLiveItemId = null;
+                compareSideBySideOpen = false;
+                clearResults();
+            }
+            liveQueue.syncFromServer(resp);
+            renderStagedBasket();
+            renderLiveQueueBar();
+            renderLiveQueueResultUI();
+            if (!appendRunId) {
+                restorationLoading(true, {
+                    stage: `Queued ${stagedCopy.length} ${stagedCopy.length === 1 ? 'face' : 'faces'} (sequential CPU)…`,
+                    total: stagedCopy.length,
+                });
+            }
+            startLiveQueuePolling();
+            update();
+        } catch (problem) {
+            error(problem?.message || 'Could not start queued restoration.');
+        }
+    };
+
+    async function stageVideoCrops(crops, options = {}) {
+        if (!liveQueue || !options.isCurrent?.() || !options.token || !Array.isArray(crops) || !crops.length) {
+            return { ok: false, error: 'Unable to stage the selected video face.' };
+        }
+        error('');
+        const stagedNow = [];
+        try {
+            for (const crop of crops) {
+                const resp = await stageCropOnServer(crop.file, {
+                    sourceType: 'video_frame',
+                    captureId: crop.captureId,
+                    token: options.token,
+                    frameIndex: crop.frameIndex,
+                    timestampSec: crop.timestampSec,
+                    faceNumber: crop.faceNumber,
+                    bbox: crop.bbox,
+                    landmarks5pt: crop.landmarks_5pt,
+                });
+                if (!options.isCurrent?.()) return { ok: false };
+                stagedNow.push(resp);
+            }
+            if (liveQueue.active && liveQueue.runId) {
+                const updated = await enqueueToBackend(stagedNow, { runId: liveQueue.runId });
+                liveQueue.syncFromServer(updated);
+                renderLiveQueueBar();
+                renderLiveQueueResultUI();
+                startLiveQueuePolling();
+                return { ok: true, enqueuedLive: true, basketCount: liveQueue.staged.length };
+            }
+            for (const rec of stagedNow) {
+                liveQueue.stage(rec);
+            }
+            renderStagedBasket();
+            update();
+            return { ok: true, enqueuedLive: false, basketCount: liveQueue.staged.length };
+        } catch (problem) {
+            error(problem?.message || 'Could not stage the selected face.');
+            return { ok: false, error: problem?.message || 'Could not stage the selected face.' };
+        }
+    }
+
+    async function stageCurrentPictureCrop() {
+        if (!liveQueue || busy || !sourceFile || !pictureImage || captureId) return false;
+        error('');
+        const selectVal = byId('picture-face')?.value;
+        const idx = Number(selectVal);
+        const isDetected = selectVal !== 'manual' && Number.isInteger(idx) && idx >= 0 && idx < pictureCrops.length;
+        const bbox = isDetected && Array.isArray(pictureBoxes[idx])
+            ? pictureBoxes[idx]
+            : (Array.isArray(pictureCrop) ? pictureCrop : [0, 0, pictureImage.naturalWidth, pictureImage.naturalHeight]);
+        const landmarks5pt = isDetected && Array.isArray(pictureLandmarks[idx]) ? pictureLandmarks[idx] : null;
+        const faceNumber = isDetected ? idx + 1 : 1;
+        const faceLabel = selectVal === 'manual'
+            ? 'Picture • Manual crop'
+            : (isDetected ? `Picture • Face ${idx + 1}` : 'Picture • Full');
+        try {
+            const rec = await stageCropOnServer(sourceFile, {
+                sourceType: 'picture',
+                pictureCrop: Array.isArray(pictureCrop) ? pictureCrop : null,
+                bbox,
+                landmarks5pt,
+                faceNumber,
+                faceLabel,
+            });
+            if (liveQueue.active && liveQueue.runId) {
+                const updated = await enqueueToBackend([rec], { runId: liveQueue.runId });
+                liveQueue.syncFromServer(updated);
+                renderLiveQueueBar();
+                renderLiveQueueResultUI();
+                startLiveQueuePolling();
+                progress(`Added ${rec.face_label} directly to the running queue.`);
+            } else {
+                liveQueue.stage(rec);
+                renderStagedBasket();
+                progress(`Added ${rec.face_label} to Selected Faces Basket (${liveQueue.staged.length} total).`);
+            }
+            update();
+            return true;
+        } catch (problem) {
+            error(problem?.message || 'Could not add this picture crop to the queue.');
+            return false;
+        }
+    }
+
+    if (byId('picture-add-queue')) {
+        byId('picture-add-queue').addEventListener('click', stageCurrentPictureCrop);
+    }
+
+    async function stageBatchPhotoFiles(fileList) {
+        if (!liveQueue || busy) return { ok: false, stagedCount: 0, errors: [] };
+        const rawFiles = Array.from(fileList || []).filter(Boolean);
+        if (!rawFiles.length) return { ok: false, stagedCount: 0, errors: [] };
+        error('');
+        const validFiles = [];
+        const skipped = [];
+        for (const f of rawFiles) {
+            const typeOk = ['image/png', 'image/jpeg'].includes(f.type) || /\.(png|jpe?g)$/i.test(f.name || '');
+            if (!typeOk || f.size === 0 || f.size > 10 * 1024 ** 2) {
+                skipped.push(`${f.name || 'photo'} (must be PNG/JPEG under 10 MB)`);
+                continue;
+            }
+            validFiles.push(f);
+        }
+        if (!validFiles.length) {
+            const msg = skipped.length ? `Skipped invalid photo(s): ${skipped.join('; ')}` : 'Choose PNG or JPEG photos smaller than 10 MB.';
+            error(msg);
+            return { ok: false, stagedCount: 0, errors: skipped };
+        }
+        const token = begin();
+        progress(`Scanning ${validFiles.length} ${validFiles.length === 1 ? 'photo' : 'photos'} for faces…`);
+        try {
+            const data = new FormData();
+            for (const f of validFiles) data.append('files', f, f.name || 'photo.png');
+            const subjectGroup = currentSubjectGroup();
+            if (subjectGroup) data.append('subject_group', subjectGroup);
+            const resp = await post('/queue/stage-batch', data);
+            const staged = Array.isArray(resp.staged) ? resp.staged : [];
+            const serverErrors = Array.isArray(resp.errors)
+                ? resp.errors.map(e => `${e.filename || 'photo'}: ${e.error || 'failed'}`)
+                : [];
+            const allErrors = [...skipped, ...serverErrors];
+
+            if (staged.length > 0) {
+                if (liveQueue.active && liveQueue.runId) {
+                    const updated = await enqueueToBackend(staged, { runId: liveQueue.runId });
+                    liveQueue.syncFromServer(updated);
+                    renderLiveQueueBar();
+                    renderLiveQueueResultUI();
+                    startLiveQueuePolling();
+                    progress(`Added ${staged.length} ${staged.length === 1 ? 'face' : 'faces'} from ${validFiles.length} ${validFiles.length === 1 ? 'photo' : 'photos'} directly to the running queue.`);
+                } else {
+                    for (const rec of staged) liveQueue.stage(rec);
+                    renderStagedBasket();
+                    progress(`Staged ${staged.length} ${staged.length === 1 ? 'face' : 'faces'} from ${validFiles.length} ${validFiles.length === 1 ? 'photo' : 'photos'} (${liveQueue.staged.length} in basket).`);
+                }
+            }
+            if (allErrors.length) {
+                error(`Some photos could not be staged: ${allErrors.join('; ')}`);
+            } else if (!staged.length) {
+                error('No usable faces could be staged from the selected photos.');
+            }
+            update();
+            return { ok: staged.length > 0, stagedCount: staged.length, errors: allErrors };
+        } catch (problem) {
+            error(problem?.message || 'Could not batch-stage the selected photos.');
+            return { ok: false, stagedCount: 0, errors: [problem?.message || 'Batch staging failed.'] };
+        } finally {
+            const batchInput = byId('picture-batch-files');
+            if (batchInput) batchInput.value = '';
+            finish(token);
+        }
+    }
+
+    if (byId('picture-batch-add') && byId('picture-batch-files')) {
+        byId('picture-batch-add').addEventListener('click', () => {
+            if (busy || !liveQueue) return;
+            byId('picture-batch-files').click();
+        });
+        byId('picture-batch-files').addEventListener('change', event => {
+            const picked = event?.target?.files || byId('picture-batch-files').files;
+            if (picked && picked.length) stageBatchPhotoFiles(picked);
+        });
+    }
+    if (byId('basket-clear')) {
+        byId('basket-clear').addEventListener('click', () => {
+            if (!liveQueue) return;
+            liveQueue.clearStaged();
+            exitBasketBatch();
+            renderStagedBasket();
+            update();
+        });
+    }
+    if (byId('basket-continue')) {
+        byId('basket-continue').addEventListener('click', async () => {
+            if (!liveQueue || !liveQueue.staged.length) return;
+            if (liveQueue.active) {
+                await startLiveQueueFromBasket();
+                return;
+            }
+            clearVideoBatch();
+            basketBatchActive = true;
+            syncBasketGallery();
+            byId('brush-restoration').value = 'auto';
+            byId('brush-restoration').dispatchEvent(new Event('change', { bubbles: true }));
+            videoVisibility(true);
+            progress('Choose one restoration setting for the staged faces.');
+            update();
+            window.dispatchEvent(new CustomEvent('queue:open-options'));
+        });
+    }
+    if (byId('live-queue-add-more')) {
+        byId('live-queue-add-more').addEventListener('click', () => {
+            window.dispatchEvent(new CustomEvent('queue:open-inspect'));
+        });
+    }
+    if (byId('result-add-more-face')) {
+        byId('result-add-more-face').addEventListener('click', () => {
+            window.dispatchEvent(new CustomEvent('queue:open-inspect'));
+        });
+    }
+    if (byId('live-queue-view-results')) {
+        byId('live-queue-view-results').addEventListener('click', () => {
+            if (!liveQueue) return;
+            const firstDone = liveQueue.items.find(it => it.item_id === selectedLiveItemId && it.result)
+                || liveQueue.items.find(it => it.status === 'done' && it.result);
+            if (firstDone) selectLiveQueueItem(firstDone.item_id);
+            window.dispatchEvent(new CustomEvent('queue:open-result'));
+        });
+    }
+    if (byId('live-queue-cancel-pending')) {
+        byId('live-queue-cancel-pending').addEventListener('click', async () => {
+            if (!liveQueue || !liveQueue.runId) return;
+            try {
+                const resp = await fetch(`${api}/queue/${liveQueue.runId}/cancel-pending`, { method: 'POST' });
+                const updated = await resp.json().catch(() => null);
+                if (resp.ok && updated) {
+                    liveQueue.syncFromServer(updated);
+                    renderLiveQueueBar();
+                    renderLiveQueueResultUI();
+                    await fetchCompletedLiveItems(liveQueue.snapshot);
+                    renderLiveQueueBar();
+                    renderLiveQueueResultUI();
+                    progress('Cancelled queued items. Active job and completed results are preserved.');
+                }
+            } catch (err) {
+                error(err?.message || 'Could not cancel queued items.');
+            }
+        });
+    }
+    if (byId('basket-toggle-collapse')) {
+        byId('basket-toggle-collapse').addEventListener('click', () => {
+            basketCollapsed = !basketCollapsed;
+            renderStagedBasket();
+        });
+    }
+    if (byId('live-queue-toggle-drawer')) {
+        byId('live-queue-toggle-drawer').addEventListener('click', () => {
+            liveQueueDrawerOpen = !liveQueueDrawerOpen;
+            renderLiveQueueBar();
+        });
+    }
+    if (byId('result-queue-select')) {
+        byId('result-queue-select').addEventListener('change', event => {
+            const targetId = event?.target?.value;
+            if (targetId) selectLiveQueueItem(targetId);
+        });
+    }
+    for (const [btnId, filterKey] of [
+        ['result-filter-all', 'all'],
+        ['result-filter-optimal', 'optimal'],
+        ['result-filter-warnings', 'warnings'],
+    ]) {
+        if (byId(btnId)) {
+            byId(btnId).addEventListener('click', () => {
+                liveQueueFilter = filterKey;
+                renderLiveQueueResultUI();
+            });
+        }
+    }
+    if (byId('result-tabs-prev')) {
+        byId('result-tabs-prev').addEventListener('click', () => {
+            const el = byId('result-queue-tabs');
+            if (el && typeof el.scrollBy === 'function') el.scrollBy({ left: -240, behavior: 'smooth' });
+        });
+    }
+    if (byId('result-tabs-next')) {
+        byId('result-tabs-next').addEventListener('click', () => {
+            const el = byId('result-queue-tabs');
+            if (el && typeof el.scrollBy === 'function') el.scrollBy({ left: 240, behavior: 'smooth' });
+        });
+    }
+    if (byId('toggle-missing-features')) {
+        byId('toggle-missing-features').addEventListener('change', () => {
+            renderMissingFeaturesOverlay(lastMissingFeatures);
+        });
+    }
+    if (byId('result-compare-toggle')) {
+        byId('result-compare-toggle').addEventListener('click', () => {
+            compareSideBySideOpen = !compareSideBySideOpen;
+            if (liveQueue) renderSideBySideComparison(liveQueue.snapshot);
+        });
+    }
+
     function confirmPreparation() {
         if (busy || !previewId || !masks || !manual() || off()) return false;
         confirmedPreviewId = previewId;
         update();
         return true;
     }
-    window.restorationInput = {use:usePicture, useVideo, clearVideoBatch, confirmPreparation, get video() {return Boolean(videoBatch);}, get busy() {return busy;}};
+    window.restorationInput = {
+        use: usePicture,
+        useVideo,
+        clearVideoBatch,
+        confirmPreparation,
+        stageVideoCrops,
+        stageCurrentPictureCrop,
+        stageBatchPhotoFiles,
+        exitBasketBatch,
+        get liveQueue() { return liveQueue; },
+        get liveQueueActive() { return Boolean(liveQueue && liveQueue.active); },
+        get hasQueueRun() { return Boolean(liveQueue && liveQueue.runId && liveQueue.items.length > 0); },
+        get basketBatchActive() { return Boolean(basketBatchActive); },
+        get hasBasketItems() { return Boolean(liveQueue && liveQueue.staged.length > 0); },
+        get video() { return Boolean(videoBatch); },
+        get busy() { return busy; },
+    };
     window.appendResultMetrics = appendResultMetrics;
     window.getLastReferenceFile = () => lastReferenceFile;
     byId('brush-file').addEventListener('change', () => usePicture(byId('brush-file').files[0]));
@@ -868,6 +2333,8 @@
         byId('brush-results').classList.remove('hidden');
         byId('brush-standby').classList.add('hidden');
         renderInputAdvisories(metadata.input_advisories);
+        if (byId('toggle-missing-features')) byId('toggle-missing-features').checked = true;
+        renderMissingFeaturesOverlay(metadata.operating_condition?.missing_features || []);
         const seconds = Number.isFinite(metadata.seconds) ? `${metadata.seconds.toFixed(1)} seconds. ` : '';
         const summary = `${seconds}${preparationSummary(metadata)}`;
         const summaryPrefix = (metadata.picture_crop || metadata.capture_crop) ? 'Before and After show the selected face crop. ' : '';
@@ -916,6 +2383,7 @@
     }
     byId('brush-form').addEventListener('submit', async event => {
         event.preventDefault();
+        if (basketBatchActive && liveQueue && liveQueue.staged.length > 0) { await startLiveQueueFromBasket(); return; }
         if (videoBatch) { await restoreVideo(); return; }
         if (busy || !sourceFile || !planes || !available) return;
         const restoration = byId('brush-restoration').value;
@@ -924,16 +2392,30 @@
         const data = pictureForm(mode === 'manual' ? maskedForm(sourceFile, masks, byId('brush-radius').value) : form(sourceFile));
         data.append('restoration', restoration); data.append('preparation_mode', mode);
         data.append('model', byId('brush-model').value);
+        if (mode === 'automatic') {
+            const preset = currentPrepPreset();
+            data.append('prep_preset', preset);
+            data.append('prep_strength', currentPrepStrength().toFixed(1));
+            if (prefilterState && preset === 'auto') {
+                data.append('apply_periodic_filter', prefilterState.apply ? 'true' : 'false');
+                if (prefilterState.apply && prefilterState.token) {
+                    data.append('prefilter_token', prefilterState.token);
+                }
+            }
+        }
         if (captureId) data.append('capture_id', captureId);
         const includeBundle = byId('brush-include-bundle').checked;
         data.append('include_bundle', includeBundle ? 'true' : 'false');
         if (mode === 'manual') { data.append('preview_id', previewId); data.append('confirmed', 'true'); }
         error(''); clearResults(); const token = begin(), version = revision;
-        restorationLoading(true);
+        restorationLoading(true, {
+            stage: restoration === 'off' ? 'Resizing original crop (Off mode)…' : 'Decoding input & measuring quality…',
+        });
         progress(restoration === 'off' ? 'Keeping your original picture and resizing it.' : 'Restoring your picture.');
         try {
             const result = await restoreRequest(data);
             if (!current(token, version)) return;
+            restorationLoading(false, { completed: true });
             displayResult(result, sourceFile);
         } catch (problem) { if (current(token, version)) { restorationLoading(false); clearResults(); error(problem.message); progress('The request stopped. Read the message before trying again.'); } }
         finally { if (token === operation) restorationLoading(false); finish(token); }
@@ -943,12 +2425,17 @@
         for (const id of ['options-preview', 'options-preview-caption', 'restoration-idle', 'picture-restore-note']) {
             byId(id).classList.toggle('hidden', active);
         }
+        if (active) {
+            byId('options-prefilter-compare')?.classList.add('hidden');
+            byId('options-prep-compare')?.classList.add('hidden');
+        }
         byId('picture-preparation').classList.add('hidden');
         byId('picture-preparation-details').classList.add('hidden');
         byId('brush-form').classList.toggle('video-batch', active);
     }
     function clearVideoBatch() {
         if (!videoBatch || busy) return;
+        resetStep2Prefilter();
         lastReferenceFile = null;
         for (const item of videoBatch.items) URL.revokeObjectURL(item.url);
         videoBatch = videoRunMode = videoToken = selectedVideoId = undefined;
@@ -1346,6 +2833,14 @@
             data.append('restoration', mode);
             data.append('preparation_mode', mode === 'auto' ? 'automatic' : 'bypass');
             data.append('model', byId('brush-model').value);
+            if (mode === 'auto') {
+                const preset = currentPrepPreset();
+                data.append('prep_preset', preset);
+                data.append('prep_strength', currentPrepStrength().toFixed(1));
+                if (prefilterState && preset === 'auto') {
+                    data.append('apply_periodic_filter', prefilterState.apply ? 'true' : 'false');
+                }
+            }
             data.append('include_bundle', String(includeBundle));
             videoBatch.approve(item.id, data);
             showVideoResult({ ...item, status: 'pending' });
@@ -1354,13 +2849,18 @@
         let activeId;
         error('');
         progress('Processing the selected faces one at a time.');
-        restorationLoading(true);
+        const pendingTotal = videoBatch.items.filter(i => i.status !== 'completed').length || 1;
+        let completedBatchCount = 0;
+        restorationLoading(true, { stage: 'Decoding video face crop…', total: pendingTotal });
         try {
             await videoBatch.run(async (request, item) => {
                 activeId = item.id;
+                updateRestorationBatchProgress(completedBatchCount, pendingTotal);
                 showVideoResult(item);
                 request.set('include_smoothed_frame', String(!byId('video-download-smoothed-frame').hasAttribute('href')));
                 const result = await restoreRequest(request, { 'X-Capture-Token': videoToken });
+                completedBatchCount += 1;
+                updateRestorationBatchProgress(completedBatchCount, pendingTotal);
                 const fullFrame = result.scanline_cleaned_full_image || result.smoothed_full_frame;
                 if (fullFrame) {
                     const scanlines = Boolean(result.scanline_cleaned_full_image);
@@ -1420,8 +2920,13 @@
             events: '/app/update/events',
             cancel: '/app/update/cancel',
         },
-        isBusy: () => Boolean(busy),
-        hasActiveInput: () => Boolean(sourceFile || (videoBatch && Array.isArray(videoBatch.items) && videoBatch.items.length > 0) || (Array.isArray(videoBatch) && videoBatch.length > 0)),
+        isBusy: () => Boolean(busy || (liveQueue && liveQueue.active)),
+        hasActiveInput: () => Boolean(
+            sourceFile
+            || (videoBatch && Array.isArray(videoBatch.items) && videoBatch.items.length > 0)
+            || (Array.isArray(videoBatch) && videoBatch.length > 0)
+            || (liveQueue && (liveQueue.staged.length > 0 || liveQueue.items.length > 0))
+        ),
     };
 
     const appMenuContainer = byId('app-menu-container');

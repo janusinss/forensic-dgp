@@ -746,16 +746,59 @@ def _hf_deficit_stats(source, face, *, exclude_mask=None):
     abs_lap = np.abs(lap)
     local_hf = np.sqrt(gaussian_filter(lap * lap, sigma=2.0))
 
+    # Guard against crisp digital CCTV OSD timestamps (e.g. '4:15 AM') pinned to the
+    # top/bottom 18% border: if extreme high-contrast edges concentrate solely in a top or
+    # bottom margin band while the middle exterior band is much softer, exclude that OSD band
+    # so timestamp text cannot falsely inflate ext_lap_var on readable CCTV footage.
+    ext_eval = ext_ring
+    top_band = ext_ring & (yy < 0.18 * h256)
+    bot_band = ext_ring & (yy >= 0.82 * h256)
+    mid_band = ext_ring & (yy >= 0.18 * h256) & (yy < 0.82 * h256)
+    if int(mid_band.sum()) >= 48:
+        mid_var = float(np.var(lap[mid_band]))
+        osd_mask = np.zeros_like(ext_ring)
+        for margin_band in (top_band, bot_band):
+            if int(margin_band.sum()) >= 24:
+                m_var = float(np.var(lap[margin_band]))
+                m_p95 = float(np.percentile(abs_lap[margin_band], 95))
+                if m_var > max(45.0, 3.5 * max(2.0, mid_var)) and m_p95 >= 22.0:
+                    osd_mask |= margin_band
+        if np.any(osd_mask) and int((ext_ring & ~osd_mask).sum()) >= 48:
+            ext_eval = ext_ring & ~osd_mask
+
     core_lap_var = float(np.var(lap[face_core]))
-    ext_lap_var = float(np.var(lap[ext_ring]))
+    ext_lap_var = float(np.var(lap[ext_eval]))
     core_p90_hf = float(np.percentile(abs_lap[face_features], 90))
-    ext_p90_hf = float(np.percentile(abs_lap[ext_ring], 90))
-    ext_p75_hf = float(np.percentile(local_hf[ext_ring], 75))
+    ext_p90_hf = float(np.percentile(abs_lap[ext_eval], 90))
+    ext_p75_hf = float(np.percentile(local_hf[ext_eval], 75))
     core_p50_hf = float(np.percentile(local_hf[face_features], 50))
     core_p85_hf = float(np.percentile(local_hf[face_features], 85))
 
+    # Evaluate upper eye/brow band sharpness alongside full face_core so a smooth
+    # lower-face covering (e.g. KN95/surgical mask) never tricks localized face-blur
+    # detection into over-smoothing genuinely crisp eyes. Using a sigma=1.0 smoothed
+    # Laplacian distinguishes coherent eye/brow/glasses structure from 1px sensor grain.
+    eye_lap_var = None
+    eye_p85_hf = None
+    eye_p90_hf = None
+    eye_s1_lap_var = None
+    eye_s1_p90 = None
+    sharp_eye_band = False
+    if int(eye_band.sum()) >= 12:
+        eye_lap_var = float(np.var(lap[eye_band]))
+        eye_p85_hf = float(np.percentile(local_hf[eye_band], 85))
+        eye_p90_hf = float(np.percentile(abs_lap[eye_band], 90))
+        lap_s1 = laplace(gaussian_filter(luma, sigma=1.0))
+        eye_s1_lap_var = float(np.var(lap_s1[eye_band]))
+        eye_s1_p90 = float(np.percentile(np.abs(lap_s1[eye_band]), 90))
+        sharp_eye_band = (
+            eye_lap_var >= 25.0
+            and eye_s1_lap_var >= 10.0
+            and eye_s1_p90 >= 4.5
+        )
+
     ratio = ext_lap_var / max(0.5, core_lap_var)
-    heavy_full_clear = (
+    heavy_full_clear = (not sharp_eye_band) and (
         (
             ext_lap_var >= 14.0
             and core_lap_var <= 18.0
@@ -781,9 +824,7 @@ def _hf_deficit_stats(source, face, *, exclude_mask=None):
     )
 
     partial_clear = False
-    eye_p85_hf = None
-    if not heavy_full_clear and ext_lap_var >= 18.0 and ext_p75_hf >= 5.0 and int(eye_band.sum()) >= 12:
-        eye_p85_hf = float(np.percentile(local_hf[eye_band], 85))
+    if not sharp_eye_band and not heavy_full_clear and ext_lap_var >= 18.0 and ext_p75_hf >= 5.0 and int(eye_band.sum()) >= 12:
         low_thresh = max(1.8, 0.22 * ext_p75_hf)
         low_eye = (local_hf <= low_thresh) & eye_band
         if eye_p85_hf <= 5.5 and eye_p85_hf <= 0.48 * ext_p75_hf:
@@ -802,7 +843,12 @@ def _hf_deficit_stats(source, face, *, exclude_mask=None):
         'lap_var_ratio': round(ratio, 2),
         'core_p90_hf': round(core_p90_hf, 2),
         'ext_p90_hf': round(ext_p90_hf, 2),
+        'eye_lap_var': round(eye_lap_var, 2) if eye_lap_var is not None else None,
         'eye_p85_hf': round(eye_p85_hf, 2) if eye_p85_hf is not None else None,
+        'eye_p90_hf': round(eye_p90_hf, 2) if eye_p90_hf is not None else None,
+        'eye_s1_lap_var': round(eye_s1_lap_var, 2) if eye_s1_lap_var is not None else None,
+        'eye_s1_p90': round(eye_s1_p90, 2) if eye_s1_p90 is not None else None,
+        'sharp_eye_band': bool(sharp_eye_band),
     }
 
 
@@ -1909,9 +1955,23 @@ def _decide_on_canvas(source, face, *, exclude_mask=None):
             in_n, out_n, face_blur, background_blur = in_256, out_256, face_256, bg_256
 
     hf = _hf_deficit_stats(image, face, exclude_mask=exclude_mask)
-    if clear and hf is not None and hf['ext_lap_var'] < 10.0:
-        # Uniformly blurry image (exterior is also low-HF) -> never trigger Auto Blur.
-        clear = False
+    if clear and hf is not None:
+        if hf['ext_lap_var'] < 10.0:
+            # Uniformly blurry image (exterior is also low-HF) -> never trigger Auto Blur.
+            clear = False
+        elif hf.get('sharp_eye_band'):
+            # Upper eye/brow band is structurally sharp (e.g. crisp masked portrait whose
+            # lower-face KN95/surgical mask lowered tile sharpness) -> never trigger Auto Blur.
+            clear = False
+        elif (
+            not hf['clear']
+            and hf['core_lap_var'] >= 28.0
+            and hf['lap_var_ratio'] < 2.0
+            and hf['core_p90_hf'] >= 0.90 * max(1.0, hf['ext_p90_hf'])
+        ):
+            # Face core already carries high-frequency detail matching or exceeding surroundings
+            # (e.g. readable CCTV face next to rotated OSD text) -> never trigger Auto Blur.
+            clear = False
     return in_n, out_n, face_blur, background_blur, clear, hf
 
 
@@ -1978,16 +2038,30 @@ def decide(source, face, rectangle=None, *, v34_probe=None, exclude_mask=None):
         report.update(route='protect_auto', reason='face_blur_exceeds_surroundings')
         return report
     # Closed-loop V3.4 privacy-blur fallback (catches heavy face blur in soft/anime/textured
-    # surroundings such as blur_04_oval_head_blur while staying 0-FP on clean controls & defaults).
+    # surroundings such as blur_04_oval_head_blur while staying 0-FP on clean controls, defaults,
+    # and readable CCTV faces with OSD timestamps like '4:15 AM').
     if isinstance(v34_probe, dict) and float(v34_probe.get('blur', 0.0)) >= 0.85 and float(v34_probe.get('p_clean', 0.0)) < 0.15:
         if hf is not None:
+            core_lv = float(hf.get('core_lap_var', 999.0))
             ext_lv = float(hf.get('ext_lap_var', 0.0))
             ratio_lv = float(hf.get('lap_var_ratio', 0.0))
             core_p90 = float(hf.get('core_p90_hf', 999.0))
             ext_p90 = float(hf.get('ext_p90_hf', 0.0))
+            tiles_deny_blur = (
+                face_blur is not None
+                and background_blur is not None
+                and in_n >= 4
+                and (face_blur < 1.8 or (face_blur - background_blur) < 0.55)
+            )
+            sharp_eye_band = bool(hf.get('sharp_eye_band', False))
+            readable_face_without_gap = sharp_eye_band or (core_lv >= 28.0 and ratio_lv < 3.0)
             localized_blur = (
-                (ext_lv >= 20.0 and ratio_lv >= 2.2 and core_p90 <= 0.65 * max(1.0, ext_p90))
-                or (in_n <= 2 and out_n >= 6 and ext_lv >= 18.0 and ratio_lv >= 1.8)
+                not readable_face_without_gap
+                and not tiles_deny_blur
+                and (
+                    (ext_lv >= 20.0 and ratio_lv >= 2.2 and core_p90 <= 0.65 * max(1.0, ext_p90))
+                    or (in_n <= 2 and out_n >= 6 and ext_lv >= 18.0 and ratio_lv >= 1.8)
+                )
             )
             if localized_blur:
                 report.update(
@@ -2141,6 +2215,23 @@ def prepare(native, source, face, rectangle, *, v34_probe=None, exclude_mask=Non
                 hmask = hole_labels[sl] == hid
                 if int(hmask.sum()) <= max_hole_area and float(np.median(detail[sl][hmask])) < hole_cap:
                     protected[sl] |= hmask
+    # Safety check: refuse a protect_auto mask that captured only a smooth lower-face mask
+    # while leaving a structurally crisp upper eye/brow band exposed to surround blurring.
+    hf_dec = decision.get('hf_deficit')
+    if isinstance(hf_dec, dict) and hf_dec.get('sharp_eye_band'):
+        decision.update(route='direct', reason='sharp_eye_band_blocks_protect_auto')
+        return None, None, {}, decision
+    eye_zone_scope = (
+        (xx >= fx_s + width * 0.12) & (xx < fx_s + width * 0.88) &
+        (yy >= fy_s + height * 0.18) & (yy < fy_s + height * 0.52)
+    )
+    if int(eye_zone_scope.sum()) >= 32:
+        eye_prot_cov = float(protected[eye_zone_scope].mean())
+        if eye_prot_cov < 0.20:
+            hf_scope = _hf_deficit_stats(scope_rgb, [fx_s, fy_s, width, height])
+            if isinstance(hf_scope, dict) and hf_scope.get('sharp_eye_band'):
+                decision.update(route='direct', reason='sharp_eyes_outside_protection_region')
+                return None, None, {}, decision
     mask = protected[crop_off_y:crop_off_y + native.shape[0], crop_off_x:crop_off_x + native.shape[1]].astype(np.uint8) * 255
     decision['protection_shape'] = 'blur-supported-component-v1'
     decision['protection_search_bounds'] = [rx0 + (offset_x if use_local_scope else 0),

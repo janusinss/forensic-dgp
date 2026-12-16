@@ -59,6 +59,24 @@
       <p id="app-update-status" class="app-update-status hidden" role="status" aria-live="polite"></p>
     </div>
   </div>
+  <aside id="live-queue-bar" class="live-queue-bar hidden" role="region" aria-label="Active restoration queue">
+    <div class="live-queue-top-row">
+      <div class="live-queue-lead">
+        <span id="live-queue-badge" class="live-queue-badge">Queue</span>
+        <div class="live-queue-main">
+          <span id="live-queue-summary" class="live-queue-summary" role="status" aria-live="polite">Restoring 1 of 1&#8230;</span>
+          <progress id="live-queue-progress" class="live-queue-progress" max="100" value="0" aria-label="Queue restoration progress"></progress>
+        </div>
+      </div>
+      <div class="live-queue-actions">
+        <button id="live-queue-toggle-drawer" class="tool-btn" type="button" aria-expanded="false" aria-controls="live-queue-drawer">View Queue (0)</button>
+        <button id="live-queue-add-more" class="tool-btn" type="button">+ Add Another Face / Frame</button>
+        <button id="live-queue-view-results" class="tool-btn hidden" type="button">View Results</button>
+        <button id="live-queue-cancel-pending" class="tool-btn hidden" type="button">Cancel Queued</button>
+      </div>
+    </div>
+    <div id="live-queue-drawer" class="live-queue-drawer hidden" role="list" aria-label="Live queue items"></div>
+  </aside>
   <form id="brush-form" class="work-form">
     <section class="work-screen is-active input-split" data-screen="inspect" data-input-mode="picture" data-input-phase="review" data-capture-state="idle" aria-labelledby="brush-upload-heading">
       <div class="work-controls input-controls">
@@ -80,22 +98,49 @@
             <h2 id="capture-selection-heading">Choose a face</h2>
             <p id="capture-detected-count" class="work-note hidden"></p>
             <div id="capture-selection" class="capture-selection hidden"><button id="capture-queue-all" type="button" class="hidden" aria-pressed="false" aria-describedby="capture-detected-count" disabled>Add all</button><div id="capture-faces" class="capture-faces" aria-label="Detected faces"></div><div class="capture-edit-actions"><button id="capture-full-frame" type="button" title="Show the full frame for crop adjustment. The selected crop stays unchanged." aria-pressed="true"><svg class="capture-icon " width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5"/></svg><span>Full frame crop</span></button></div></div>
-            <div id="capture-crop-controls" class="hidden"><p id="capture-crop-size">Select an area.</p><button id="capture-precise" type="button" data-dialog="capture-precise-dialog">Adjust crop precisely</button></div><button id="capture-use" type="button" class="hidden" disabled><span id="capture-use-label">Use this face</span><svg class="capture-icon " width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+            <div id="capture-crop-controls" class="hidden"><p id="capture-crop-size">Select an area.</p><button id="capture-precise" type="button" data-dialog="capture-precise-dialog">Adjust crop precisely</button></div><div class="capture-use-row"><button id="capture-use" type="button" class="hidden" disabled><span id="capture-use-label">Use this face</span><svg class="capture-icon " width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button><button id="capture-add-queue" type="button" class="hidden" disabled>+ Add to Queue</button></div>
           </section>
           <div class="capture-feedback"><p id="capture-status" role="status" aria-live="polite">Choose a video file. It opens automatically.</p><p id="capture-error" class="capture-error hidden" role="alert"></p></div>
         </section>
-        <div id="picture-upload-field" class="field"><label for="brush-file">Choose a PNG or JPEG image (up to 10 MB)</label><input id="brush-file" type="file" accept="image/png,image/jpeg"></div>
+        <div id="picture-upload-field" class="field">
+          <label for="brush-file">Choose a PNG or JPEG image (up to 10 MB)</label>
+          <input id="brush-file" type="file" accept="image/png,image/jpeg">
+          <div class="picture-batch-row">
+            <input id="picture-batch-files" class="hidden" type="file" accept="image/png,image/jpeg" multiple>
+            <button id="picture-batch-add" class="tool-btn" type="button">+ Batch Add Photos to Queue</button>
+            <span class="field-hint">Select multiple sample photos at once for sequential CPU restoration &amp; collective diagnostic ZIP.</span>
+          </div>
+        </div>
         <div id="brush-standby" class="hidden"></div>
         <figure id="input-picture" class="input-picture hidden"><img id="upload-preview" class="hidden" width="160" height="160" alt="Current Picture input"><figcaption id="input-picture-label">Uploaded picture</figcaption></figure>
         <div class="review-input-actions"><button id="capture-restore-upload" class="text-btn hidden" type="button">Use uploaded picture</button></div>
         <div class="input-review">
         <div id="picture-face-field" class="field hidden"><label for="picture-face">Picture crop</label><select id="picture-face" aria-describedby="picture-face-status"></select></div>
         <p id="picture-face-status" class="field-hint hidden" role="status"></p>
-        <div id="picture-manual-bar" class="picture-manual-bar hidden"><button id="picture-manual-crop" class="tool-btn" type="button" disabled>Manual crop</button></div>
+        <div id="picture-manual-bar" class="picture-manual-bar hidden"><button id="picture-manual-crop" class="tool-btn" type="button" disabled>Manual crop</button><button id="picture-add-queue" class="tool-btn hidden" type="button" disabled>+ Add to Queue</button></div>
         <div id="picture-manual-controls" class="picture-manual-controls hidden"><p id="picture-manual-size" class="field-hint">Drag on the picture to select an area, or press Enter.</p><div class="picture-manual-buttons"><button id="picture-manual-apply" class="tool-btn" type="button" disabled>Apply crop</button><button id="picture-manual-cancel" class="text-btn" type="button">Cancel</button></div></div>
         <p class="work-note">If the face is hard to see, use a clearer picture. A sharper image does not prove who someone is.</p>
         <div class="work-actions"><button id="brush-continue" class="execute-btn" type="button" data-nav="options" disabled>Continue <span aria-hidden="true">→</span></button><button id="capture-back" class="text-btn hidden" type="button">Back to capture</button></div>
         </div>
+        <section id="staged-faces-basket" class="staged-faces-basket hidden" aria-labelledby="staged-basket-heading">
+          <div class="staged-basket-header">
+            <h2 id="staged-basket-heading">Queued Faces (<span id="staged-basket-count">0</span>)</h2>
+            <div class="staged-basket-header-actions">
+              <button id="basket-toggle-collapse" class="text-btn" type="button" aria-expanded="true" aria-controls="staged-basket-body">Collapse</button>
+              <button id="basket-clear" class="text-btn" type="button">Clear</button>
+            </div>
+          </div>
+          <div id="staged-basket-body" class="staged-basket-body">
+            <div class="staged-basket-group-row">
+              <label class="sr-only" for="basket-subject-group">Optional subject group tag</label>
+              <input id="basket-subject-group" class="basket-subject-input" type="text" maxlength="48" placeholder="Subject tag (optional, e.g. Subject A)" autocomplete="off">
+            </div>
+            <div id="staged-faces-strip" class="staged-faces-strip" role="list" aria-label="Staged faces for restoration"></div>
+            <div class="staged-basket-actions">
+              <button id="basket-continue" class="execute-btn" type="button" disabled>Restore Basket <span aria-hidden="true">&#8594;</span></button>
+            </div>
+          </div>
+        </section>
         <div class="picture-feedback"><div class="status-block quiet-status"><span class="status-indicator" id="brush-status-indicator" aria-hidden="true"></span><span id="brush-service-status" class="mono-label" role="status">CHECKING LOCAL SERVICE</span></div><div class="feedback-slot"></div></div>
       </div>
       <aside class="work-visual capture-visual" aria-label="Picture or video preview">
@@ -118,11 +163,42 @@
         <div class="work-heading"><span class="work-kicker">RESTORATION / 02</span><h1 id="restoration-mode-heading">Choose restoration</h1><p>Choose whether to improve the picture and prepare it first.</p></div>
         <input id="brush-model" type="hidden" value="v3">
         <fieldset class="choice-group"><legend>Improve the face</legend><select id="brush-restoration" hidden><option value="auto" selected>Auto</option><option value="on">Manual</option><option value="off">Off</option></select><div class="choice-list two"><label class="choice-option"><input class="choice-input" type="radio" name="brush-restoration-choice" value="auto" data-select="brush-restoration" checked><span class="choice-content">Auto</span></label><label class="choice-option"><input class="choice-input" type="radio" name="brush-restoration-choice" value="off" data-select="brush-restoration"><span class="choice-content">Off</span></label></div><p class="field-hint">Auto checks for scanlines, privacy mosaics, macroblocking, ringing, banding, aliasing, color bleeding, and localized blur before restoring. Off keeps the resized original.</p></fieldset>
+        <div id="step2-prep-controls" class="step2-prep-controls" role="region" aria-label="Preparation filter options">
+          <div class="field">
+            <label for="step2-prep-preset">Preparation filter (before restoration)</label>
+            <select id="step2-prep-preset">
+              <option value="auto" selected>Auto (Recommended)</option>
+              <option value="none">None (Direct / Unfiltered)</option>
+              <option value="pixelate_degrid">Pixelate + Smooth (LCD De-Grid)</option>
+              <option value="gaussian_blur">Gaussian Blur Conditioning</option>
+              <option value="mosaic_pixelation">Privacy Mosaic / Pixelation Cleanup</option>
+              <option value="lcd_moire_scanlines">LCD Display Stripes / Scanlines</option>
+              <option value="macroblock_deblocking">Compression Macroblocking (JPEG / HEVC)</option>
+              <option value="noise_denoise">Sensor Noise Denoising</option>
+              <option value="motion_blur">Motion Blur Conditioning</option>
+              <option value="edge_deringing">Edge Ringing Cleanup</option>
+              <option value="gradient_debanding">Gradient Banding Cleanup</option>
+              <option value="tangent_antialiasing">Staircase Aliasing Cleanup</option>
+              <option value="chroma_debleeding">Color Bleeding Cleanup</option>
+              <option value="low_light_haze_glare">Low-Light / Haze / Glare / Cast</option>
+            </select>
+            <p class="field-hint">Preview the prepared image on the right before restoring. Try Pixelate + Smooth or Gaussian Blur if LCD stripes or coarse blocks look over- or under-smoothed.</p>
+          </div>
+          <div id="step2-prep-strength-row" class="step2-prep-strength-row hidden">
+            <label class="brush-size-label" for="step2-prep-strength">Filter strength <output id="step2-prep-strength-value" for="step2-prep-strength">3.0</output></label>
+            <input id="step2-prep-strength" type="range" min="0.5" max="8.0" step="0.5" value="3.0">
+          </div>
+          <p id="step2-prep-summary" class="step2-prep-summary hidden" role="status" aria-live="polite"></p>
+        </div>
+        <div id="step2-prefilter-card" class="step2-prefilter-card hidden" role="region" aria-label="Detected periodic line filter">
+          <span id="step2-prefilter-badge" class="prefilter-badge" role="status" aria-live="polite"></span>
+          <label class="prefilter-toggle" for="step2-apply-periodic-filter"><input id="step2-apply-periodic-filter" type="checkbox" switch checked><span>Apply line filter before restoring</span></label>
+        </div>
         <fieldset id="picture-preparation" class="choice-group hidden"><legend>Prepare the picture</legend><select id="brush-preparation" hidden><option value="bypass">Bypass</option><option value="manual">Choose areas to protect or blur</option></select><div class="choice-list two"><label class="choice-option"><input class="choice-input" type="radio" name="brush-preparation-choice" value="bypass" data-select="brush-preparation" checked><span class="choice-content">Bypass</span></label><label class="choice-option"><input class="choice-input" type="radio" name="brush-preparation-choice" value="manual" data-select="brush-preparation"><span class="choice-content">Choose areas to protect or blur</span></label></div><p class="field-hint">Bypass uses the original picture. Choose areas to protect or blur when improving it. If Off is selected, preparation is skipped.</p></fieldset>
         <div class="feedback-slot"></div>
         <div class="work-actions"><button class="tool-btn" type="button" data-nav="inspect">Back</button><button class="execute-btn" type="button" data-nav="options-next">Continue <span aria-hidden="true">→</span></button><button id="picture-preparation-details" class="text-btn hidden" type="button" data-dialog="preparation-dialog">Preparation details</button></div>
       </div>
-      <aside class="work-visual options-visual" aria-label="Original input preview"><img id="options-preview" alt="Original uploaded picture"><p id="options-preview-caption" class="visual-caption">Original input</p><div id="video-settings-gallery" class="video-face-gallery hidden" aria-label="Selected video faces"></div></aside>
+      <aside class="work-visual options-visual" aria-label="Original input preview"><img id="options-preview" alt="Original uploaded picture"><p id="options-preview-caption" class="visual-caption">Original input</p><div id="options-prep-compare" class="options-prefilter-compare hidden" aria-label="Original input versus prepared preview"><figure class="prefilter-figure"><img id="options-prep-original" alt="Original input before preparation"><figcaption>Original Input</figcaption></figure><figure class="prefilter-figure"><img id="options-prep-prepared" alt="Prepared output entering restoration"><figcaption id="options-prep-caption">Auto output preview</figcaption></figure></div><div id="options-prefilter-compare" class="options-prefilter-compare hidden" aria-label="Original input versus filtered preview"><figure class="prefilter-figure"><img id="options-prefilter-original" alt="Original input before line removal"><figcaption>Original Input</figcaption></figure><figure id="options-prefilter-filtered-fig" class="prefilter-figure"><img id="options-prefilter-filtered" alt="Filtered preview with periodic lines removed"><figcaption id="options-prefilter-caption">Filtered Preview (Lines Removed)</figcaption></figure></div><div id="video-settings-gallery" class="video-face-gallery hidden" aria-label="Selected video faces"></div></aside>
     </section>
     <div id="brush-edit-section" class="hidden">
       <section class="work-screen" data-screen="brush-paint" aria-labelledby="brush-edit-heading">
@@ -163,8 +239,16 @@
           <div class="video-image-actions hidden"><a id="video-download-smoothed-frame" class="tool-btn" download="frozen-frame-smoothed.png">Download smoothed full frame (PNG)</a></div>
           <div id="video-face-panels"></div>
         </div>
-        <div id="restoration-loading" class="restoration-loading hidden" aria-hidden="true">
-          <div class="loading-orb"><span class="orb-label"><span>G</span><span>e</span><span>n</span><span>e</span><span>r</span><span>a</span><span>t</span><span>i</span><span>n</span><span>g</span></span><div class="orb-sheen"></div></div>
+        <div id="restoration-loading" class="restoration-loading hidden">
+          <div class="loading-orb" aria-hidden="true"><span class="orb-label"><span>G</span><span>e</span><span>n</span><span>e</span><span>r</span><span>a</span><span>t</span><span>i</span><span>n</span><span>g</span></span><div class="orb-sheen"></div></div>
+          <div class="loading-progress-panel">
+            <div class="loading-progress-header">
+              <span id="restoration-progress-stage" class="loading-progress-stage" role="status" aria-live="polite">Preparing restoration&#8230;</span>
+              <span id="restoration-progress-pct" class="loading-progress-pct">0%</span>
+            </div>
+            <progress id="restoration-progress-bar" class="loading-progress-bar" max="100" value="0" aria-labelledby="restoration-progress-stage"></progress>
+            <span id="restoration-progress-detail" class="loading-progress-detail">Local offline CPU inference</span>
+          </div>
         </div>
       </aside>
     </section>
@@ -175,19 +259,43 @@
       <div class="work-heading"><span class="work-kicker">RESTORATION / REVIEW</span><h1 id="restoration-results-heading">Review the result</h1><p>Compare the picture before and after restoration.</p></div>
       <p id="brush-result-summary" class="work-note hidden"></p>
       <p class="field-hint">Image diagnostics describe changes in appearance. A paired benchmark requires a clean reference.</p>
-      <div id="brush-result-downloads" class="hidden"><a id="brush-result-bundle" class="tool-btn" download="restoration-review-files.zip">Download review files (ZIP)</a></div>
+      <div id="brush-result-downloads" class="hidden"><a id="brush-result-bundle" class="tool-btn" download="restoration-review-files.zip">Download review files (ZIP)</a><a id="brush-result-multi-bundle" class="tool-btn hidden" download="restoration-multi-frame-audit.zip">Download All Review Files (ZIP)</a></div>
       <div id="brush-full-picture-result" class="hidden"><a id="brush-download-full-picture" class="tool-btn" download="full-image-smoothed.png">Download smoothed full picture (PNG)</a><p id="brush-full-picture-note" class="field-hint">Original framing with Gaussian smoothing in the regions Auto flagged.</p></div>
       <p class="field-hint">Results are experimental. A clearer face does not prove identity.</p>
       <div class="feedback-slot"></div>
-      <div class="work-actions"><button class="tool-btn" type="button" data-nav="options">Change input settings</button><button id="completion-start" class="execute-btn" type="button" disabled>Remove covering</button></div>
+      <div class="work-actions"><button id="result-back-inspect" class="tool-btn" type="button" data-nav="inspect">Back to Step 1</button><button class="tool-btn" type="button" data-nav="options">Change input settings</button><button id="result-add-more-face" class="tool-btn hidden" type="button">+ Add Another Face / Frame</button><button id="completion-start" class="execute-btn" type="button" disabled>Remove covering</button></div>
     </div>
     <div class="work-visual gallery-visual picture-result-visual"><div id="brush-results" class="picture-results hidden">
       <div id="brush-input-advisories" class="input-advisories hidden" role="status" aria-live="polite"></div>
+      <div id="missing-features-bar" class="missing-features-bar hidden" role="region" aria-label="Missing facial feature markers">
+        <label class="missing-features-toggle" for="toggle-missing-features">
+          <input id="toggle-missing-features" type="checkbox" checked>
+          <span>Show missing-feature markers</span>
+        </label>
+        <span id="missing-features-summary" class="field-hint"></span>
+      </div>
+      <div id="result-queue-toolbar" class="result-queue-toolbar hidden">
+        <div class="result-queue-controls-row">
+          <div class="result-queue-filters" role="group" aria-label="Filter queued results">
+            <button id="result-filter-all" class="queue-filter-pill is-active" type="button" aria-pressed="true">All</button>
+            <button id="result-filter-optimal" class="queue-filter-pill" type="button" aria-pressed="false">Optimal</button>
+            <button id="result-filter-warnings" class="queue-filter-pill" type="button" aria-pressed="false">Warnings</button>
+          </div>
+          <select id="result-queue-select" class="queue-jump-select" aria-label="Jump to queued item"></select>
+          <button id="result-compare-toggle" class="tool-btn hidden" type="button" aria-pressed="false">Compare Side-by-Side</button>
+        </div>
+        <div class="result-queue-strip-row">
+          <button id="result-tabs-prev" class="queue-scroll-btn" type="button" aria-label="Scroll queued items left">&#9664;</button>
+          <div id="result-queue-tabs" class="result-queue-tabs" role="tablist" aria-label="Queued restoration items"></div>
+          <button id="result-tabs-next" class="queue-scroll-btn" type="button" aria-label="Scroll queued items right">&#9654;</button>
+        </div>
+      </div>
+      <div id="result-side-by-side" class="result-side-by-side hidden" aria-label="Side-by-side multi-frame comparison"></div>
       <div id="result-video-face-selector" class="hidden" role="group" aria-label="Choose a restored face"></div>
       <div class="visual-gallery picture-before-after" aria-label="Before, Auto output, and Restored">
-        <figure><img id="brush-result-input" width="256" height="256" alt="Original picture, resized"><figcaption>Before</figcaption><div class="video-image-actions"><a id="brush-download-input" class="tool-btn" download="original-256.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-input" aria-label="Enlarge before image">Enlarge</button></div></figure>
+        <figure><div class="result-panel-stage"><img id="brush-result-input" width="256" height="256" alt="Original picture, resized"><canvas id="brush-result-input-overlay" class="feature-callout-canvas hidden" width="256" height="256" aria-hidden="true"></canvas></div><figcaption>Before</figcaption><div class="video-image-actions"><a id="brush-download-input" class="tool-btn" download="original-256.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-input" aria-label="Enlarge before image">Enlarge</button></div></figure>
         <figure id="brush-prepared-figure"><img id="brush-result-prepared" width="256" height="256" alt="Picture after Auto preparation"><figcaption id="brush-prepared-heading">Auto output</figcaption><div class="video-image-actions"><a id="brush-download-prepared" class="tool-btn" download="auto-output-256.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-prepared" aria-label="Enlarge Auto output image">Enlarge</button></div></figure>
-        <figure><img id="brush-result-output" width="256" height="256" alt="Picture after processing"><figcaption id="brush-output-heading">Restored</figcaption><div class="video-image-actions"><a id="brush-download-output" class="tool-btn" download="restored-picture.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-output" aria-label="Enlarge restored image">Enlarge</button></div></figure>
+        <figure><div class="result-panel-stage"><img id="brush-result-output" width="256" height="256" alt="Picture after processing"><canvas id="brush-result-output-overlay" class="feature-callout-canvas hidden" width="256" height="256" aria-hidden="true"></canvas></div><figcaption id="brush-output-heading">Restored</figcaption><div class="video-image-actions"><a id="brush-download-output" class="tool-btn" download="restored-picture.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-output" aria-label="Enlarge restored image">Enlarge</button></div></figure>
       </div>
       <div id="picture-result-metrics" class="video-face-details"></div>
       <details id="brush-prepared-details" class="hidden"></details>
@@ -225,8 +333,16 @@
           <div class="work-actions"><button class="tool-btn" type="button" data-nav="completion-paint" data-wizard-nav>Back to editor</button><button id="completion-generate" class="execute-btn" type="button" disabled>Generate result</button></div>
         </div><aside class="work-visual completion-confirm-visual" aria-label="Restoration result preview">
           <img id="completion-confirm-preview" alt="Restored picture before covering removal">
-          <div id="completion-loading" class="restoration-loading hidden" aria-hidden="true">
-            <div class="loading-orb"><span class="orb-label"><span>G</span><span>e</span><span>n</span><span>e</span><span>r</span><span>a</span><span>t</span><span>i</span><span>n</span><span>g</span></span><div class="orb-sheen"></div></div>
+          <div id="completion-loading" class="restoration-loading hidden">
+            <div class="loading-orb" aria-hidden="true"><span class="orb-label"><span>G</span><span>e</span><span>n</span><span>e</span><span>r</span><span>a</span><span>t</span><span>i</span><span>n</span><span>g</span></span><div class="orb-sheen"></div></div>
+            <div class="loading-progress-panel">
+              <div class="loading-progress-header">
+                <span id="completion-progress-stage" class="loading-progress-stage" role="status" aria-live="polite">Preparing covering removal&#8230;</span>
+                <span id="completion-progress-pct" class="loading-progress-pct">0%</span>
+              </div>
+              <progress id="completion-progress-bar" class="loading-progress-bar" max="100" value="0" aria-labelledby="completion-progress-stage"></progress>
+              <span id="completion-progress-detail" class="loading-progress-detail">Local offline Completion-R2 (CPU)</span>
+            </div>
           </div>
         </aside>
       </section>
@@ -336,13 +452,13 @@
     <button id="app-dialog-close" class="tool-btn" type="button" data-close-dialog>Close</button>
   </div>
 </dialog>
-<script src="/static/restoration_queue.js?v=3"></script>
+<script src="/static/restoration_queue.js?v=4"></script>
 <script src="/static/capture_geometry.js?v=2"></script>
-<script src="/static/implementation.js?v=52"></script>
+<script src="/static/implementation.js?v=53"></script>
 <script src="/static/completion.js?v=17"></script>
-<script src="/static/viewport-workbench.js?v=24"></script>
+<script src="/static/viewport-workbench.js?v=25"></script>
 <script src="/static/capture_playback.js?v=3"></script>
-<script src="/static/capture.js?v=21"></script>
+<script src="/static/capture.js?v=22"></script>
 <script src="/static/restoration_reference.js?v=9"></script>
 <script src="/static/shader-background.js?v=16"></script>
 <script src="/static/updater.js?v=1"></script>

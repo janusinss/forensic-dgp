@@ -45,6 +45,13 @@
       const item = document.createElement('li');
       item.className = index === currentStep ? 'is-current' : index < currentStep ? 'is-complete' : 'is-upcoming';
       if (index === currentStep) item.setAttribute('aria-current', 'step');
+      if (index < currentStep && (index === 0 || index === 1)) {
+        item.dataset.nav = step.names[0];
+        item.setAttribute('data-nav', step.names[0]);
+        item.setAttribute('role', 'button');
+        item.tabIndex = 0;
+        item.classList.add('is-navigable');
+      }
       const marker = document.createElement('span');
       marker.className = 'journey-marker';
       marker.setAttribute('aria-hidden', 'true');
@@ -93,7 +100,7 @@
     pendingFits.forEach(visual => {
       if (!visual.getClientRects().length) return;
       const image = previewByVisual.get(visual);
-      const canvas = visual.querySelector('canvas:not(.ambient-shader)');
+      const canvas = visual.querySelector('canvas:not(.ambient-shader):not(.feature-callout-canvas)');
       const element = image && !image.classList.contains('hidden') ? image : canvas;
       const width = element === image ? image.naturalWidth : canvas?.width;
       const height = element === image ? image.naturalHeight : canvas?.height;
@@ -154,16 +161,29 @@
   function show(name, focus = true, revealResult = false) {
     const screen = screens.find(item => item.dataset.screen === name);
     if (!screen || screen.closest('.hidden')) return false;
-    if (name === 'options' && !window.restorationInput.video) {
+    if (name === 'options' && !window.restorationInput.video && !window.restorationInput.basketBatchActive) {
       const original = byId('upload-preview').getAttribute('src');
       setPreviewSource(byId('options-preview'), original);
     }
-    if (name === 'run' && !window.restorationInput.video) {
+    if (name === 'run' && !window.restorationInput.video && !window.restorationInput.basketBatchActive) {
       const manual = byId('brush-preparation').value === 'manual' && byId('brush-restoration').value === 'on';
-      const image = byId(manual ? 'brush-derived' : 'upload-preview');
+      const prepActive = byId('brush-restoration').value === 'auto'
+        && byId('options-prep-compare') && !byId('options-prep-compare').classList.contains('hidden')
+        && Boolean(byId('options-prep-prepared')?.getAttribute('src'));
+      const prefilterActive = byId('brush-restoration').value === 'auto'
+        && byId('options-prefilter-compare') && !byId('options-prefilter-compare').classList.contains('hidden')
+        && byId('step2-apply-periodic-filter')?.checked
+        && Boolean(byId('options-prefilter-filtered')?.getAttribute('src'));
+      const image = byId(manual ? 'brush-derived' : prepActive ? 'options-prep-prepared' : prefilterActive ? 'options-prefilter-filtered' : 'upload-preview');
       const source = image.getAttribute('src');
       setPreviewSource(byId('restoration-idle'), source);
-      byId('restoration-idle').alt = manual ? 'Reviewed prepared input before restoration' : 'Original input before restoration';
+      byId('restoration-idle').alt = manual
+        ? 'Reviewed prepared input before restoration'
+        : prepActive
+          ? 'Prepared input preview before restoration'
+          : prefilterActive
+            ? 'Filtered preview (lines removed) before restoration'
+            : 'Original input before restoration';
     }
     if (name === 'completion-confirm') {
       const source = byId('brush-result-output').getAttribute('src');
@@ -189,19 +209,32 @@
     return true;
   }
   function go(name) {
-    if (window.restorationInput.video) {
-      if (name === 'inspect') window.restorationInput.clearVideoBatch();
+    if (window.restorationInput.video || window.restorationInput.basketBatchActive) {
+      if (name === 'inspect') {
+        if (window.restorationInput.basketBatchActive && typeof window.restorationInput.exitBasketBatch === 'function') {
+          window.restorationInput.exitBasketBatch();
+        } else if (window.restorationInput.video && !window.restorationInput.liveQueueActive) {
+          window.restorationInput.clearVideoBatch();
+        }
+      }
       if (name === 'options') return show('options');
       if (name === 'options-next') return show('run');
       if (name === 'run-back') return show('options');
     }
+    const hasSingleUpload = !byId('upload-preview').classList.contains('hidden');
     if (name === 'options') {
-      if (byId('upload-preview').classList.contains('hidden')) return showNotice('Choose a picture before continuing.');
+      if (!hasSingleUpload && !window.restorationInput.hasBasketItems) {
+        if (window.restorationInput.hasQueueRun) return show('inspect');
+        return showNotice('Choose a picture before continuing.');
+      }
     }
     if (name === 'options-next') {
       name = byId('brush-preparation').value === 'manual' && byId('brush-restoration').value === 'on' ? 'brush-paint' : 'run';
     }
     if (name === 'run-back') {
+      if (!hasSingleUpload && !window.restorationInput.hasBasketItems && window.restorationInput.hasQueueRun) {
+        return show('inspect');
+      }
       name = byId('brush-preparation').value === 'manual' && byId('brush-restoration').value === 'on' ? 'brush-preview' : 'options';
     }
     if (name === 'run' && byId('brush-preparation').value === 'manual' && byId('brush-restoration').value === 'on') {
@@ -210,13 +243,17 @@
     show(name);
   }
   document.addEventListener('click', event => {
-    const nav = event.target.closest('[data-nav]');
-    if (nav) { go(nav.dataset.nav); return; }
-    const opener = event.target.closest('[data-dialog]');
+    const nav = event.target?.closest?.('[data-nav]');
+    if (nav) {
+      if (nav.closest?.('.journey-progress') && window.restorationInput?.busy) return;
+      go(nav.dataset.nav);
+      return;
+    }
+    const opener = event.target?.closest?.('[data-dialog]');
     if (opener) { byId(opener.dataset.dialog).showModal(); return; }
-    const closer = event.target.closest('[data-close-dialog]');
+    const closer = event.target?.closest?.('[data-close-dialog]');
     if (closer) { closer.closest('dialog').close(); return; }
-    const zoom = event.target.closest('[data-zoom]');
+    const zoom = event.target?.closest?.('[data-zoom]');
     if (zoom) {
       const image = byId(zoom.dataset.zoom);
       if (!image.getAttribute('src')) return;
@@ -225,6 +262,14 @@
       byId('image-dialog-title').textContent = image.alt;
       byId('image-dialog').showModal();
     }
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const nav = event.target?.closest?.('.journey-progress [data-nav]');
+    if (!nav) return;
+    event.preventDefault?.();
+    if (window.restorationInput?.busy) return;
+    go(nav.dataset.nav);
   });
   form.addEventListener('submit', event => {
     if (current !== 'run') { event.preventDefault(); event.stopImmediatePropagation(); }
@@ -247,5 +292,9 @@
   observe('completion-result-section', () => { if (pendingEstimate) { pendingEstimate = false; show('completion-result', true, true); } });
   window.addEventListener('restoration:completed', () => show('result', current !== 'result', current !== 'result'));
   window.addEventListener('video:settings', () => show('options'));
+  window.addEventListener('queue:open-inspect', () => show('inspect'));
+  window.addEventListener('queue:open-options', () => show('options'));
+  window.addEventListener('queue:open-run', () => show('run'));
+  window.addEventListener('queue:open-result', () => show('result', current !== 'result', current !== 'result'));
   show('inspect', false);
 })();

@@ -937,6 +937,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(set(direct_meta['output_diagnostics'].keys()), {'before', 'after'})
         self.assertTrue(direct_meta['Auto_assessed_original_canvas_before_preparation'])
 
+        # Use a genuinely blurred face eye-band inside [20, 12, 50, 60] with sharp surroundings
+        # so the Step 2 eye-band sharpness guard permits protect_auto legitimately.
+        blurred_face_rgb = self.rgb.copy()
+        blurred_patch = np.asarray(
+            Image.fromarray(blurred_face_rgb[12:72, 20:70]).filter(ImageFilter.GaussianBlur(radius=6))
+        )
+        blurred_face_rgb[12:72, 20:70] = blurred_patch
+        blurred_face_png = png(blurred_face_rgb)
+
         with (
             patch.object(automatic_preparation, 'prepare_source', return_value=(None, None, {})),
             patch.object(capture_api, 'detect_faces', return_value=[[20, 12, 50, 60]]),
@@ -946,7 +955,12 @@ class ControllerTests(unittest.TestCase):
                       np.where(effective[..., None], np.uint8(0), rgb), effective, {'status': 'estimated'})),
             patch.object(controller, 'one_forward', return_value=(None, worker_out, {'fake': True})),
         ):
-            auto_prep_res = self.restore(restoration='auto', preparation_mode='automatic', input_review='picture_upload')
+            auto_prep_res = self.restore(
+                file=self.upload(blurred_face_png),
+                restoration='auto',
+                preparation_mode='automatic',
+                input_review='picture_upload',
+            )
         auto_prep_meta = auto_prep_res['metadata']
         self.assertTrue(auto_prep_meta['preparation_applied'])
         self.assertEqual(set(auto_prep_meta['output_diagnostics'].keys()), {'before', 'prepared', 'after'})
@@ -1287,6 +1301,8 @@ class ControllerTests(unittest.TestCase):
             raise unittest.SkipTest('test_images fixture directory is not present in this checkout')
         b1_path = test_images_dir / '851128671_1090321427166748_3093066005956191228_n.png'
         b2_path = test_images_dir / '851128671_1090321427166748_3093066005956191228_n - Copy.png'
+        if not (b1_path.is_file() and b2_path.is_file()):
+            raise unittest.SkipTest('test_images reference alignment fixtures are not present in this checkout')
         b1_bytes = b1_path.read_bytes()
         b2_bytes = b2_path.read_bytes()
         b1_rgb = np.asarray(Image.open(io.BytesIO(b1_bytes)).convert('RGB'))

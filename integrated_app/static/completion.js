@@ -9,11 +9,49 @@
     let overlayPixels, selectedCount = 0, dirty, renderFrame = 0;
     const error = message => { byId('completion-error').textContent = message; byId('completion-error').classList.toggle('hidden', !message); };
     const progress = message => { byId('completion-progress').textContent = message; };
+    let completionProgressTimer = null;
+    const setCompletionProgressUI = (pct, stageText, detailText) => {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        const bar = byId('completion-progress-bar');
+        const stage = byId('completion-progress-stage');
+        const pctEl = byId('completion-progress-pct');
+        const detail = byId('completion-progress-detail');
+        if (bar) {
+            bar.value = clamped;
+            bar.setAttribute('value', String(clamped));
+        }
+        if (stage && typeof stageText === 'string') stage.textContent = stageText;
+        if (pctEl) pctEl.textContent = `${clamped}%`;
+        if (detail && typeof detailText === 'string') detail.textContent = detailText;
+    };
+    const stopCompletionProgress = () => {
+        if (completionProgressTimer !== null && typeof clearInterval === 'function') {
+            clearInterval(completionProgressTimer);
+            completionProgressTimer = null;
+        }
+    };
     const setGenerating = active => {
         byId('completion-confirm-preview').classList.toggle('hidden', active);
         byId('completion-loading').classList.toggle('hidden', !active);
-        byId('completion-loading').setAttribute('aria-hidden', String(!active));
         byId('completion-loading').closest('.work-screen').classList.toggle('is-loading', active);
+        stopCompletionProgress();
+        if (!active) {
+            setCompletionProgressUI(100, 'Covering removal complete', 'Ready to review');
+            return;
+        }
+        const startedAt = Date.now();
+        setCompletionProgressUI(8, 'Validating reviewed removal mask…', 'Local offline Completion-R2 · 0.0 s');
+        if (typeof setInterval !== 'function') return;
+        completionProgressTimer = setInterval(() => {
+            const elapsed = Math.max(0, (Date.now() - startedAt) / 1000);
+            const pct = Math.min(95, 8 + 87 * (1 - Math.exp(-elapsed / 6.5)));
+            const label = pct < 25
+                ? 'Aligning face & checking mask coverage…'
+                : pct < 72
+                    ? 'Running Completion-R2 passes (CPU)…'
+                    : 'Multi-band blending & packaging Audit ZIP…';
+            setCompletionProgressUI(pct, label, `Local offline Completion-R2 · ${elapsed.toFixed(1)} s`);
+        }, 250);
     };
     const pngURL = value => {
         if (typeof value !== 'string' || !value.startsWith('data:image/png;base64,')) throw new Error('The image could not be read. Please try again.');

@@ -264,9 +264,11 @@ def _umeyama_similarity(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:
     cov = (dst_c.T @ src_c) / float(src_f.shape[0])
     u, s, vt = np.linalg.svd(cov)
     d = np.ones(2, dtype=np.float64)
-    if np.linalg.det(cov) < 0.0:
+    if float(np.linalg.det(u) * np.linalg.det(vt)) < 0.0:
         d[1] = -1.0
     rot = u @ np.diag(d) @ vt
+    if float(np.linalg.det(rot)) < 0.5:
+        return None
     scale = float((s * d).sum() / src_var)
     if not np.isfinite(scale) or scale <= 1e-4:
         return None
@@ -562,15 +564,14 @@ def _blend_inside_mask(rgb, generated, removal, observed):
     low_vis_fringe = np.zeros((256, 256), dtype=bool)
     if "onnxruntime" in sys.modules:
         try:
-            from .automatic_covering import _load_onnx_sessions, _run_bisenet_parse, _run_ofiq_occlusion
+            from .automatic_covering import _load_onnx_sessions, _run_onnx_models
 
             if _load_onnx_sessions() is not None:
-                bprob = _run_bisenet_parse(rgb)
-                if bprob is not None:
+                res_onnx = _run_onnx_models(rgb)
+                if res_onnx is not None:
+                    bprob, px_b = res_onnx
                     seg_b = np.argmax(bprob, axis=0)
                     non_skin_ext = np.isin(seg_b, (0, 7, 8, 9, 14, 15, 16, 17, 18))
-                px_b = _run_ofiq_occlusion(rgb)
-                if px_b is not None:
                     low_vis_fringe = px_b < 0.55
         except Exception:
             pass
@@ -633,13 +634,16 @@ def _blend_inside_mask(rgb, generated, removal, observed):
         w_out_blur = cv2.GaussianBlur(w_out, (0, 0), sigmaX=4.5, sigmaY=4.5)
         w_in_blur = cv2.GaussianBlur(w_in, (0, 0), sigmaX=4.5, sigmaY=4.5)
         in_med_lab = np.array([np.median(gen_lab_roi[..., c][eff_inner]) for c in range(3)], dtype=np.float32)
+        # Only enforce Lab shift along boundary segments actually adjacent to clean outer skin;
+        # borders touching hair, collar, or background paper smoothly decay to zero shift.
+        local_conf = np.clip(w_out_blur / np.float32(0.12), np.float32(0.0), np.float32(1.0))
         bnd_delta = np.zeros_like(orig_lab_roi)
         for c in range(3):
             out_num = cv2.GaussianBlur(orig_lab_roi[..., c] * w_out, (0, 0), sigmaX=4.5, sigmaY=4.5)
             in_num = cv2.GaussianBlur(gen_lab_roi[..., c] * w_in, (0, 0), sigmaX=4.5, sigmaY=4.5)
             out_local = np.where(w_out_blur > 1e-4, out_num / np.maximum(w_out_blur, np.float32(1e-4)), med_lab[c])
             in_local = np.where(w_in_blur > 1e-4, in_num / np.maximum(w_in_blur, np.float32(1e-4)), in_med_lab[c])
-            bnd_delta[..., c] = out_local - in_local
+            bnd_delta[..., c] = (out_local - in_local) * local_conf
 
         # Smooth tanh safety bounds (+-28 L, +-14 a/b) handle harsh CCTV casts without overshoot.
         bnd_delta[..., 0] = np.float32(28.0) * np.tanh(bnd_delta[..., 0] / np.float32(28.0))
@@ -657,13 +661,13 @@ def _blend_inside_mask(rgb, generated, removal, observed):
     shifted_u8 = np.rint(shifted_lab).clip(0, 255).astype(np.uint8)
     gen_adj_f = cv2.cvtColor(shifted_u8, cv2.COLOR_LAB2RGB).astype(np.float32) / np.float32(255.0)
 
-    # 2. Covering-bleed guard: suppress edge feathering where original edge pixels are covering/non-skin (de > 18).
+    # 2. Covering-bleed guard: suppress coarse-band feathering only where original pixels are
+    # high-contrast covering material (de > 18), while preserving smooth sub-2px edge anti-aliasing.
     bleed_guard = np.zeros((256, 256), dtype=bool)
     edge_band = mask_bool & (dist <= 6.0) & has_out_med
     if edge_band.any():
         de_orig = np.linalg.norm(orig_lab - out_med_map, axis=2)
-        outer_non_skin_near = (cv2.dilate((non_skin_ext | low_vis_fringe).astype(np.uint8), ring_kernel) > 0)
-        bleed_guard = edge_band & ((de_orig > 18.0) | ((dist <= 4.0) & outer_non_skin_near))
+        bleed_guard = edge_band & (de_orig > 18.0)
 
     # 3. 4-level Multi-Band Laplacian Pyramid blending strictly inside removal_mask.
     # Build lp_orig from an occluder-free canvas extrapolated from clean outside pixels so
@@ -1033,6 +1037,15 @@ def _run_completion_candidate(
             (2 * hook_cfg.dilate_infer_px + 1, 2 * hook_cfg.dilate_infer_px + 1),
         )
         dil = (cv2.dilate(infer_mask.astype(np.uint8), k) > 0) & observed
+        if "onnxruntime" in sys.modules:
+            try:
+                from .automatic_covering import _eye_exclusion_mask_from_106, _run_landmarks_106
+
+                eye_poly = _eye_exclusion_mask_from_106(_run_landmarks_106(rgb), dilate_px=3)
+                if eye_poly.any() and not (orig_removal.astype(bool) & eye_poly).any():
+                    dil &= ~eye_poly
+            except Exception:
+                pass
         if float(dil.mean()) < 0.80:
             eff_mask = dil.astype(np.uint8)
 

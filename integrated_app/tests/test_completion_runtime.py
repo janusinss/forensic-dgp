@@ -889,6 +889,36 @@ class Phase3AdaptiveCompletionTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_umeyama_2pt_eye_alignment_never_reflects_upside_down(self):
+        """Rank-1 2-point eye-only Umeyama must always return a proper SO(2) rotation (det > 0)."""
+        dst_2pt = runtime._FFHQ_5PT_256[:2].copy()
+        eye_mid_dst = dst_2pt.mean(axis=0)
+        for deg in (-30, -18, -11.5, -6, 0, 6, 11.5, 18, 30):
+            rad = np.radians(deg)
+            c, s = float(np.cos(rad)), float(np.sin(rad))
+            rot_in = np.array([[c, -s], [s, c]], dtype=np.float32)
+            for scale in (0.85, 1.0, 1.135, 1.25):
+                for shift in ((-18.0, 12.0), (0.0, 0.0), (14.0, -20.0)):
+                    shift_v = np.array(shift, dtype=np.float32)
+                    src_2pt = ((dst_2pt - eye_mid_dst) / scale) @ rot_in.T + eye_mid_dst + shift_v
+                    mat = runtime._umeyama_similarity(src_2pt, dst_2pt)
+                    self.assertIsNotNone(mat)
+                    det = float(np.linalg.det(mat[:, :2]))
+                    self.assertGreater(det, 0.0, f"Reflection detected (det={det}) at deg={deg}, scale={scale}")
+                    # Endpoint reprojection must be exact.
+                    ones = np.ones((2, 1), dtype=np.float32)
+                    proj = np.hstack([src_2pt, ones]) @ mat.T
+                    err = float(np.linalg.norm(proj - dst_2pt, axis=1).max())
+                    self.assertLess(err, 1e-3, f"Reprojection error {err} too high")
+                    # A chin/mouth point located anatomically below the eyes must remain BELOW eyes after warp!
+                    src_chin = (np.array([[0.0, 65.0]], dtype=np.float32) / scale) @ rot_in.T + eye_mid_dst + shift_v
+                    mapped_chin = np.hstack([src_chin, np.ones((1, 1), dtype=np.float32)]) @ mat.T
+                    self.assertGreater(
+                        float(mapped_chin[0, 1]),
+                        float(eye_mid_dst[1]) + 40.0,
+                        f"Face flipped upside down at deg={deg}, scale={scale}: chin y={mapped_chin[0, 1]}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -181,7 +181,7 @@ class MockNode {
   toDataURL() { return PNG_1X1; }
 }
 
-function createImplementationHarness({ inspectResponse, restoreResponse, referenceScorer } = {}) {
+function createImplementationHarness({ inspectResponse, restoreResponse, prefilterResponse = { detected: false, neural_calls: 0 }, referenceScorer } = {}) {
   const elements = new Map();
   const findInTree = (node, id) => {
     if (node.id === id) return node;
@@ -217,6 +217,8 @@ function createImplementationHarness({ inspectResponse, restoreResponse, referen
 
   let currentInspect = inspectResponse;
   let currentRestore = restoreResponse;
+  let currentPrefilter = prefilterResponse;
+  let lastRestoreBody = null;
   const windowListeners = new Map();
   const windowObj = {
     captureGeometry,
@@ -289,7 +291,7 @@ function createImplementationHarness({ inspectResponse, restoreResponse, referen
     CustomEvent: MockEvent,
     requestAnimationFrame: () => 1,
     cancelAnimationFrame() {},
-    fetch: async url => {
+    fetch: async (url, init = {}) => {
       if (url === '/face/restoration/status') {
         return {
           ok: true,
@@ -305,8 +307,13 @@ function createImplementationHarness({ inspectResponse, restoreResponse, referen
       if (url === '/face/restoration/inspect') {
         return { ok: true, json: async () => currentInspect };
       }
+      if (url === '/face/restoration/prefilter-preview') {
+        const body = typeof currentPrefilter === 'function' ? currentPrefilter(init.body) : currentPrefilter;
+        return { ok: true, json: async () => body };
+      }
       if (url === '/face/restoration/restore') {
-        const body = typeof currentRestore === 'function' ? currentRestore() : currentRestore;
+        lastRestoreBody = init.body || null;
+        const body = typeof currentRestore === 'function' ? currentRestore(init.body) : currentRestore;
         return { ok: true, json: async () => body };
       }
       throw new Error(`Unexpected fetch: ${url}`);
@@ -337,6 +344,8 @@ function createImplementationHarness({ inspectResponse, restoreResponse, referen
     windowObj,
     setInspect: next => { currentInspect = next; },
     setRestore: next => { currentRestore = next; },
+    setPrefilter: next => { currentPrefilter = next; },
+    getLastRestoreBody: () => lastRestoreBody,
     flushMicrotasks: () => new Promise(resolve => setTimeout(resolve, 0)),
   };
 }
@@ -1471,4 +1480,67 @@ test('preparationSummary renders explicit copy for degraded_patch_conditioning s
   assert.match(compVNext, /motion-blur conditioning/i);
   assert.match(compVNext, /low-light illumination recovery/i);
   assert.match(compVNext, /glare and washout recovery/i);
+});
+
+test('Step 2 conditional pre-restore preview stays hidden on normal photos and shows toggleable side-by-side preview on detected stripes', async () => {
+  const restorePayload = {
+    original_input: PNG_1X1,
+    prepared_input: PNG_1X1,
+    result: PNG_1X1,
+    metadata: {
+      selection: 'preconditioned_v34_codeformer',
+      neural_forward_attempts: 1,
+      neural_forward_returns: 1,
+      restoration_applied: true,
+      seconds: 0.4,
+      output_diagnostics: { before: { blur_variance: 5, noise_sigma_255: 2 }, after: { blur_variance: 30, noise_sigma_255: 1 } },
+    },
+  };
+  const h = createImplementationHarness({
+    inspectResponse: { width: 128, height: 128, source: PNG_1X1, neural_calls: 0, face_crops: [] },
+    restoreResponse: restorePayload,
+    prefilterResponse: { detected: false, neural_calls: 0 },
+  });
+  await h.flushMicrotasks();
+  h.byId('step2-prefilter-card').classList.add('hidden');
+  h.byId('options-prefilter-compare').classList.add('hidden');
+
+  // 1) Normal image -> Step 2 preview stays 100% hidden and normal #options-preview remains visible.
+  assert.equal(await h.windowObj.restorationInput.use({ size: 512, type: 'image/png', name: 'clean.png' }), true);
+  h.windowObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flushMicrotasks();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), true);
+  assert.equal(h.byId('options-prefilter-compare').classList.contains('hidden'), true);
+  assert.equal(h.byId('options-preview').classList.contains('hidden'), false);
+
+  // 2) Monitor LCD stripes detected -> reveals badge, toggle, and side-by-side compare; forwards token on submit.
+  h.setPrefilter({
+    detected: true,
+    neural_calls: 0,
+    filter_type: 'vertical_moire',
+    badge_text: 'Periodic vertical LCD stripes removed via Adaptive 2D-FFT Wedge Notch',
+    filtered_preview: PNG_1X1,
+    preview_token: 'tok-m2-abc',
+  });
+  assert.equal(await h.windowObj.restorationInput.use({ size: 768, type: 'image/png', name: 'monitor.png' }), true);
+  h.windowObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flushMicrotasks();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), false);
+  assert.equal(h.byId('options-prefilter-compare').classList.contains('hidden'), false);
+  assert.equal(h.byId('options-preview').classList.contains('hidden'), true);
+  assert.match(h.byId('step2-prefilter-badge').textContent, /Adaptive 2D-FFT Wedge Notch/i);
+  assert.equal(h.byId('step2-apply-periodic-filter').checked, true);
+
+  await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+  assert.equal(h.getLastRestoreBody().get('apply_periodic_filter'), 'true');
+  assert.equal(h.getLastRestoreBody().get('prefilter_token'), 'tok-m2-abc');
+
+  // 3) Operator unchecks keep/bypass toggle -> marks bypassed and sends apply_periodic_filter=false without token.
+  h.byId('step2-apply-periodic-filter').checked = false;
+  await h.byId('step2-apply-periodic-filter').dispatchEvent({ type: 'change' });
+  assert.equal(h.byId('options-prefilter-filtered-fig').classList.contains('is-bypassed'), true);
+  assert.match(h.byId('options-prefilter-caption').textContent, /bypassed/i);
+  await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+  assert.equal(h.getLastRestoreBody().get('apply_periodic_filter'), 'false');
+  assert.equal(h.getLastRestoreBody().get('prefilter_token'), undefined);
 });

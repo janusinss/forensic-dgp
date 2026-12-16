@@ -50,9 +50,13 @@ def _sha(raw):
 def worker_python():
     from .environment import expected_environment
     path = expected_environment() / 'capture' / 'Scripts' / 'python.exe'
-    if not path.is_file():
-        raise RuntimeError('Capture runtime is unavailable. Run install.bat to install it.')
-    return str(path)
+    if path.is_file():
+        return str(path)
+    # Checkout-local test launch using an installed runtime environment's paired capture interpreter.
+    sibling = Path(sys.executable).resolve().parents[1] / 'capture' / 'Scripts' / 'python.exe'
+    if sibling.is_file():
+        return str(sibling)
+    raise RuntimeError('Capture runtime is unavailable. Run install.bat to install it.')
 
 
 def _reserve(extra):
@@ -173,16 +177,19 @@ def _freeze_inner(raw, source_kind, source_time, owner, burst_raws=None, stream_
     warning = None
     use_details = detect_faces is _DEFAULT_DETECT_FACES
     face_crops = None
+    face_landmarks = None
     try:
         if use_details:
             recs = detect_face_details(im)
             faces = [r['box'] for r in recs]
             face_crops = [r['crop'] for r in recs]
+            face_landmarks = [r.get('landmarks') for r in recs]
         else:
             faces = detect_faces(im)
     except RuntimeError:
         faces = []
         face_crops = [] if use_details else None
+        face_landmarks = [] if use_details else None
         warning = 'Face detection is unavailable. Select the face area manually.'
     with LOCK:
         if len(FRAMES) >= 64:
@@ -204,6 +211,8 @@ def _freeze_inner(raw, source_kind, source_time, owner, burst_raws=None, stream_
                'faces': faces, 'detection_warning': warning, 'frame_url': '/capture/frames/' + ident + '/image'}
     if face_crops is not None:
         payload['face_crops'] = face_crops
+    if face_landmarks is not None:
+        payload['face_landmarks'] = face_landmarks
     if burst_entries:
         payload['burst_frame_count'] = 1 + len(burst_entries)
     return payload

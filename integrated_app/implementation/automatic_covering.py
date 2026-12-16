@@ -893,6 +893,25 @@ def _fill_mask_holes(mask: np.ndarray) -> np.ndarray:
     return filled > 0
 
 
+def _eye_exclusion_mask_from_106(
+    pts106: np.ndarray | None,
+    dilate_px: int = 4,
+) -> np.ndarray:
+    """Build a dilated boolean exclusion mask over both eyes from 2d106det eye contour landmarks."""
+    mask = np.zeros((256, 256), dtype=np.uint8)
+    if pts106 is None or not isinstance(pts106, np.ndarray) or pts106.shape[0] < 97:
+        return mask > 0
+    for sl in (slice(33, 43), slice(87, 97)):
+        pts = pts106[sl]
+        if pts.shape[0] >= 3 and np.isfinite(pts).all():
+            hull = cv2.convexHull(np.rint(pts).astype(np.int32))
+            cv2.fillConvexPoly(mask, hull, 1)
+    if mask.any() and dilate_px > 0:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1))
+        mask = cv2.dilate(mask, k)
+    return mask > 0
+
+
 def _detect_onnx_eyewear(
     bprob: np.ndarray,
     seg: np.ndarray,
@@ -918,8 +937,10 @@ def _detect_onnx_eyewear(
         g_inner = cv2.erode(g_full.astype(np.uint8), _ELLIPSE_5PX) > 0
         g_mean_px = float(px[g_full].mean())
         inner_vis_frac = float((px[g_inner] >= 0.72).mean()) if g_inner.any() else 0.0
-        # Clear prescription glasses show high XSeg visibility inside the lenses.
-        if g_mean_px >= 0.56 or (g_mean_px >= 0.38 and inner_vis_frac >= 0.30):
+        p85_px = float(np.percentile(px[g_full], 85.0)) if g_full.any() else 0.0
+        # Clear prescription glasses show high XSeg visibility inside the lenses (even when a lower-face mask
+        # touches the bottom rim and lowers inner_vis_frac slightly).
+        if g_mean_px >= 0.56 or (g_mean_px >= 0.36 and (inner_vis_frac >= 0.25 or p85_px >= 0.68)):
             g_rim = g_full & (~(cv2.erode(g_full.astype(np.uint8), _ERODE_1PX) > 0))
             clear_rim_mask |= ((g_full & (px < 0.70)) | g_rim) & observed
             clear_glasses_zone |= g_full
@@ -2136,12 +2157,26 @@ def detect_face_covering(
                     lower_fill |= (lo_hull > 0) & (_YY >= 134) & observed & (~opaque_mask) & glare_or_cloth
             if hull_clip is not None:
                 lower_fill &= hull_clip
+            if clear_glasses_zone.any() and px is not None:
+                lower_fill &= ~(clear_glasses_zone & (px >= 0.55))
             opaque_mask |= lower_fill
 
-        # Protect visible eyes inside clear prescription glasses from opaque fringe expansion.
+        # Protect visible eyes (clear prescription lenses OR unoccluded landmark polygons for lower-face coverings).
         protect_clear_eyes = np.zeros((256, 256), dtype=bool)
         if clear_glasses_zone.any() and onnx_used:
-            protect_clear_eyes = clear_glasses_zone & (px >= 0.65) & (~clear_rim_mask)
+            protect_clear_eyes = clear_glasses_zone & (px >= 0.58) & (~clear_rim_mask)
+        has_eye_covering = bool(
+            onnx_opaque_eye.any() or dark_eye_mask.any() or glare_eye_mask.any() or censor_bar_mask.any()
+        )
+        eye_landmark_exclude = np.zeros((256, 256), dtype=bool)
+        if not has_eye_covering and pts106 is not None and eyes_visible:
+            eye_poly = _eye_exclusion_mask_from_106(pts106, dilate_px=4) & observed
+            if eye_poly.any() and (px is None or float(px[eye_poly].mean()) >= 0.45):
+                eye_landmark_exclude = eye_poly
+                if px is not None:
+                    eye_landmark_exclude |= (eyes_mask & (px >= 0.45) & observed)
+                protect_clear_eyes |= eye_landmark_exclude
+                opaque_mask &= ~eye_landmark_exclude
         if is_eye_slit_face and onnx_used:
             protect_clear_eyes |= bface & (px >= 0.60) & (_YY >= 55) & (_YY < 145)
         if onnx_used and collar_suppress.any():
@@ -2187,10 +2222,16 @@ def detect_face_covering(
                 opaque_dilated = (opaque_dilated & (~collar_suppress)) | keep_chin | lower_fill
             if hull_clip is not None:
                 opaque_dilated = (opaque_dilated & hull_clip) | keep_chin
+            if eye_landmark_exclude.any():
+                opaque_dilated &= ~eye_landmark_exclude
         else:
             opaque_dilated = np.zeros((256, 256), dtype=bool)
 
         final_mask = (clear_dilated | censor_tight | strap_tight | opaque_dilated) & observed
+        if eye_landmark_exclude.any():
+            final_mask &= ~eye_landmark_exclude
+        if clear_glasses_zone.any() and px is not None:
+            final_mask &= ~(clear_glasses_zone & (px >= 0.62) & (~clear_rim_mask))
 
     p3_refiner_actions: list[str] = []
     if not is_full_canvas_override and onnx_used and final_mask.any():

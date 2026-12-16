@@ -6,6 +6,7 @@ never calls restoration, changes its model, or restores an R2-generated result.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import base64
 import hashlib
 import io
@@ -32,7 +33,7 @@ STORE = data_path(ROOT, 'scratch', 'completion_requests')
 MAX_PNG = 1024**2
 MAX_RECEIPT = 96 * 1024**2
 REGISTRY_LOCK = threading.RLock()
-ADMISSIONS = {}
+ADMISSIONS = OrderedDict()
 SESSIONS = {}
 STATE = {'uncertain': False, 'active_worker': False, 'detector_calls': 0, 'completion_calls': 0}
 HEX = re.compile(r'^[0-9a-f]{32}$')
@@ -105,9 +106,8 @@ def from_url(value, prefix, maximum):
     return raw
 
 
-def admit_restoration(body):
-    """Record actual successful server output, not a client-asserted model label."""
-    result = json.loads(body)
+def admit_restoration_result(result, *, uploaded_original_bytes=None):
+    """Record actual successful server output (from /restore or FIFO queue), not a client label."""
     metadata = result['metadata']
     need(metadata['model'] == 'v3' and metadata['selection'] == 'preconditioned_v34_codeformer',
          'Unexpected restoration model.')
@@ -121,18 +121,37 @@ def admit_restoration(body):
     need(sha(images['restoration-result.png']) == metadata['result_file_sha256'],
          'Restoration result fingerprint differs.')
     files = {**images, 'restoration.json': canonical(metadata)}
-    if 'bundle' in result:
+    if 'bundle' in result and isinstance(result['bundle'], str) and result['bundle']:
         files['restoration-evidence.zip'] = from_url(result['bundle'], 'data:application/zip;base64,', 64 * 1024**2)
+    if isinstance(uploaded_original_bytes, (bytes, bytearray)) and len(uploaded_original_bytes) > 0:
+        orig_b = bytes(uploaded_original_bytes)
+        need(sha(orig_b) == metadata['uploaded_bytes_sha256'], 'Queued original fingerprint differs.')
+        files['uploaded-original.bin'] = orig_b
     with REGISTRY_LOCK:
         if key in ADMISSIONS:
-            return
-        need(len(ADMISSIONS) < 100, 'Completion review is full; restart the app to review more outputs.')
+            ADMISSIONS.move_to_end(key)
+            return key
+        while len(ADMISSIONS) >= 200:
+            ADMISSIONS.popitem(last=False)
         path = STORE / 'admissions' / key
-        path.mkdir(parents=True, exist_ok=False)
-        for name, value in files.items():
-            save(path / name, value)
+        if path.exists():
+            # Reuse existing on-disk admission directory if identical key already persisted.
+            for name, value in files.items():
+                if not (path / name).is_file():
+                    save(path / name, value)
+        else:
+            path.mkdir(parents=True, exist_ok=False)
+            for name, value in files.items():
+                save(path / name, value)
         ADMISSIONS[key] = {'path': path, 'metadata': metadata,
-                           'pins': {name: sha(raw) for name, raw in files.items()}}
+                           'pins': {name: sha((path / name).read_bytes()) for name in files}}
+        return key
+
+
+def admit_restoration(body):
+    """Record actual successful HTTP /restore output, not a client-asserted model label."""
+    result = json.loads(body)
+    admit_restoration_result(result)
 
 
 class RestorationReceiptMiddleware:
@@ -229,16 +248,38 @@ def prepare(original, image, metadata_raw):
     key = metadata_key(metadata)
     need(key in ADMISSIONS, 'This restoration result was not produced in the current app session. Restore or choose Off again.')
     admitted = ADMISSIONS[key]
-    need(sha(original) == metadata['uploaded_bytes_sha256'] and sha(image) == metadata['result_file_sha256'],
-         'The original or restoration result changed. Start a new review.')
     for name, expected in admitted['pins'].items():
         need(sha((admitted['path'] / name).read_bytes()) == expected, 'Retained restoration evidence changed.')
+    effective_original = original
+    if sha(original) != metadata['uploaded_bytes_sha256']:
+        retained_path = admitted['path'] / 'uploaded-original.bin'
+        if isinstance(metadata.get('queue_item'), dict) and retained_path.is_file():
+            retained_orig = retained_path.read_bytes()
+            need(sha(retained_orig) == metadata['uploaded_bytes_sha256'],
+                 'The original or restoration result changed. Start a new review.')
+            effective_original = retained_orig
+        else:
+            need(False, 'The original or restoration result changed. Start a new review.')
+    need(sha(image) == metadata['result_file_sha256'],
+         'The original or restoration result changed. Start a new review.')
     rgb = read_png(image, 'RGB')
     bounds = metadata['geometry']['observed_bounds_256']
     need(isinstance(bounds, list) and len(bounds) == 4 and all(type(v) is int for v in bounds), 'Invalid observed support.')
     left, top, right, bottom = bounds
     need(0 <= left < right <= 256 and 0 <= top < bottom <= 256, 'Invalid observed support.')
-    native = restoration.picture_native(original, metadata.get('picture_crop'))
+    allow_full_frame = (
+        not metadata.get('capture_id')
+        and (
+            metadata.get('input_review') == 'picture_upload'
+            or bool(metadata.get('full_frame_ingestion'))
+            or bool(metadata.get('picture_crop'))
+        )
+    )
+    native = restoration.picture_native(
+        effective_original,
+        metadata.get('picture_crop'),
+        allow_full_frame=allow_full_frame,
+    )
     original256, observed, _, geometry = restoration.prepare_crop(native)
     need(bounds == geometry['observed_bounds_256'] and
          np.array_equal(read_png((admitted['path']/'original-256.png').read_bytes(), 'RGB'), original256),
@@ -252,7 +293,7 @@ def prepare(original, image, metadata_raw):
     path = STORE / 'sessions' / ident
     path.mkdir(parents=True, exist_ok=False)
     files = {name: (admitted['path']/name).read_bytes() for name in admitted['pins']}
-    files.update({'uploaded-original.bin': original, 'input.png': image, 'observed.png': png(observed.astype(np.uint8)*255)})
+    files.update({'uploaded-original.bin': effective_original, 'input.png': image, 'observed.png': png(observed.astype(np.uint8)*255)})
     for name, value in files.items():
         save(path/name, value)
     SESSIONS[ident] = {'path': path, 'pins': {name: sha(value) for name, value in files.items()},
@@ -351,6 +392,48 @@ def run_worker(record, kind, mask=None):
         STATE['active_worker'] = False
 
 
+def _merge_completion_operating_condition(restoration_meta, visibility):
+    """Merge R1 operating-envelope telemetry with Step 5 face-ROI occlusion coverage tier."""
+    base = restoration_meta.get('operating_condition') if isinstance(restoration_meta, dict) else None
+    if isinstance(base, dict):
+        merged = json.loads(json.dumps(base))
+    else:
+        merged = {
+            'tier': 'optimal',
+            'policy': 'operating-envelope-v1',
+            'advisory_codes': [],
+            'measurements': {},
+            'thresholds': {
+                'min_native_face_width_px': 24,
+                'max_dark_crush_ratio': 0.25,
+                'max_clipped_highlight_ratio': 0.06,
+                'max_pose_deg': 30.0,
+                'min_blur_variance': 6.5,
+                'occlusion_caution_pct': 50.0,
+                'occlusion_hard_block_pct': 65.0,
+            },
+        }
+    vis = visibility if isinstance(visibility, dict) else {}
+    occ_pct = round(float(vis.get('face_roi_occlusion_pct', 0.0)), 1)
+    cov_tier = str(vis.get('coverage_tier', 'ok'))
+    rejected = bool(vis.get('rejected', False))
+    measurements = merged.setdefault('measurements', {})
+    measurements['face_roi_occlusion_pct'] = occ_pct
+    measurements['coverage_tier'] = cov_tier
+    codes = list(merged.get('advisory_codes') or [])
+    if rejected or cov_tier == 'blocked':
+        if 'heavy_occlusion_blocked' not in codes:
+            codes.append('heavy_occlusion_blocked')
+        merged['tier'] = 'hard_blocked'
+    elif cov_tier == 'caution':
+        if 'moderate_high_occlusion_caution' not in codes:
+            codes.append('moderate_high_occlusion_caution')
+        if merged.get('tier') == 'optimal':
+            merged['tier'] = 'advisory'
+    merged['advisory_codes'] = codes
+    return merged
+
+
 def propose(ident):
     record = session(ident)
     from .completion_runtime import visibility_check256
@@ -418,12 +501,14 @@ def propose(ident):
             'obliterated_features': [],
         }
 
+    operating_condition = _merge_completion_operating_condition(record.get('restoration'), proposal_visibility)
     metadata = {
         **result_meta,
         'auto_covering': auto_meta,
         'visibility': proposal_visibility,
         'face_roi_occlusion_pct': float(proposal_visibility.get('face_roi_occlusion_pct', 0.0)),
         'coverage_tier': str(proposal_visibility.get('coverage_tier', 'ok')),
+        'operating_condition': operating_condition,
         'proposed_mask_pixels': int((proposed > 0).sum()),
         'proposal_empty': not bool(proposed.any()),
     }
@@ -463,9 +548,11 @@ def review(ident, mask_raw, proposal_id=''):
     )
     need(not proposal_id or proposal_id in record['proposals'], 'The proposal is stale. Review this mask again.')
     review_id = uuid.uuid4().hex
+    operating_condition = _merge_completion_operating_condition(record.get('restoration'), visibility)
     record['review'] = {'id': review_id, 'mask_sha256': sha(mask_raw), 'proposal_id': proposal_id}
-    save(record['path']/('review-'+review_id+'.json'), canonical({**record['review'], 'visibility': visibility}))
-    return {'review_id': review_id, 'mask_png': restoration.url(mask_raw), 'visibility': visibility}
+    record['review_visibility'] = visibility
+    save(record['path']/('review-'+review_id+'.json'), canonical({**record['review'], 'visibility': visibility, 'operating_condition': operating_condition}))
+    return {'review_id': review_id, 'mask_png': restoration.url(mask_raw), 'visibility': visibility, 'operating_condition': operating_condition}
 
 
 def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, proposal_id=''):
@@ -535,6 +622,11 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
         'Invalid completion neural_calls receipt.',
     )
     neural_calls = raw_neural_calls
+    review_vis = record.get('review_visibility')
+    if not isinstance(review_vis, dict):
+        from .completion_runtime import visibility_check256
+        review_vis = visibility_check256(np.where(observed_bool, mask, 255), observed=observed_bool, rgb=(original if mask.any() else None))
+    operating_condition = _merge_completion_operating_condition(record.get('restoration'), review_vis)
     metadata = {**result['metadata'], 'source': source, 'proposal_id': proposal_id or None,
                 'auto_covering': proposal['metadata'].get('auto_covering') if proposal else None,
                 'review_id': review_id, 'restoration': record['restoration'], 'supervisor': supervisor,
@@ -542,6 +634,7 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
                 'outside_reviewed_support_exact_to': 'restoration-result.png',
                 'output_diagnostics': diagnostics,
                 'completion_quality': completion_quality,
+                'operating_condition': operating_condition,
                 'exact_hidden_identity_claimed': False, 'model_qualified': False}
     save(output/'combined-workflow.json', canonical(metadata))
     payloads = {name: (record['path']/name).read_bytes() for name in record['pins']}
