@@ -83,6 +83,17 @@ class CoveringProposalTests(unittest.TestCase):
             self.assertEqual(status['forward_returns'], 0)
             self.assertEqual(status['phase'], 'failed')
 
+    def test_build_segmenter_v2_and_probability_bounds(self):
+        import torch
+        model = detector.build_segmenter_v2(torch, width=16).eval()
+        rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        prob = detector.predict_probability_from_model(model, rgb)
+        self.assertEqual(prob.shape, (256, 256))
+        self.assertEqual(prob.dtype, np.float32)
+        self.assertTrue(np.isfinite(prob).all())
+        self.assertGreaterEqual(float(prob.min()), 0.0)
+        self.assertLessEqual(float(prob.max()), 1.0)
+
 
 if __name__ == '__main__':
     unittest.main()

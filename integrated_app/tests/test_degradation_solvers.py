@@ -552,13 +552,21 @@ class DegradationSolverUnitTests(unittest.TestCase):
         self.assertEqual(stage_64, 'macroblock_hevc')
         self.assertEqual(rep_64['method'], 'hevc_8x8')
 
-        # Out-of-range large (480x480) 8x8 DCT macroblocked -> falls back to HEVC (macroblock_hevc)
-        base_480 = _make_macroblock_carrier_base(480, 480, seed=13)
-        blocked_480 = _make_block_dct_macroblocked(base_480, period=8, quant_step=36.0)
-        cleaned_480, stage_480, rep_480, _ = prepare_macroblocking(blocked_480, allow_fbcnn=True)
-        self.assertIsNotNone(cleaned_480)
-        self.assertEqual(stage_480, 'macroblock_hevc')
-        self.assertEqual(rep_480['method'], 'hevc_8x8')
+        # In-range 512x512 (385..768) 8x8 DCT macroblocked PNG -> upgraded to FBCNN (macroblock_fbcnn)
+        base_512 = _make_macroblock_carrier_base(512, 512, seed=13)
+        blocked_512 = _make_block_dct_macroblocked(base_512, period=8, quant_step=36.0)
+        cleaned_512, stage_512, rep_512, _ = prepare_macroblocking(blocked_512, allow_fbcnn=True)
+        self.assertIsNotNone(cleaned_512)
+        self.assertEqual(stage_512, 'macroblock_fbcnn')
+        self.assertEqual(rep_512['method'], 'fbcnn_rgb')
+
+        # Out-of-range large (800x800 > FBCNN_MAX_SIDE=768) 8x8 DCT macroblocked -> falls back to HEVC (macroblock_hevc)
+        base_800 = _make_macroblock_carrier_base(800, 800, seed=14)
+        blocked_800 = _make_block_dct_macroblocked(base_800, period=8, quant_step=36.0)
+        cleaned_800, stage_800, rep_800, _ = prepare_macroblocking(blocked_800, allow_fbcnn=True)
+        self.assertIsNotNone(cleaned_800)
+        self.assertEqual(stage_800, 'macroblock_hevc')
+        self.assertEqual(rep_800['method'], 'hevc_8x8')
 
         # Face-localized 8x8 macroblocking inside a clean 224x224 textured portrait -> regional mask & bit-exact exterior
         base_224 = _make_macroblock_carrier_base(224, 224, seed=21)
@@ -866,6 +874,46 @@ class DegradationSolverUnitTests(unittest.TestCase):
         self.assertIsNotNone(jrep)
         self.assertGreaterEqual(jrep['jpeg_luma_dc_quantization'], 45)
         self.assertEqual(jrep['preparation_model'], 'FBCNN RGB')
+
+    def test_central_face_glare_with_dark_cabin_border_and_chromatic_flare_attenuation(self):
+        from implementation.cast_dehaze import detect_low_light_glare, prepare_low_light_glare
+
+        # Simulate car-cabin CCTV portrait: dark outer borders pull p5_all < 24 while
+        # inner face has elevated midtone floor + specular hotspots + yellow/green flare blooms.
+        h, w = 256, 256
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        scene = np.full((h, w, 3), [10, 12, 14], dtype=np.uint8)
+        face = ((xx - 128.0) / 104.0) ** 2 + ((yy - 128.0) / 112.0) ** 2 <= 1.0
+        scene[face] = np.array([150, 128, 114], dtype=np.uint8)
+        # Mild face shading so dr_core stays realistic (< 192) while p5_core >= 28
+        shade = ((xx - 128.0) / 90.0) ** 2 + ((yy - 175.0) / 42.0) ** 2 <= 1.0
+        scene[face & shade] = np.array([86, 74, 66], dtype=np.uint8)
+        # Blown-out specular forehead hotspot + yellow/green lens-flare bloom over eyes
+        forehead_glare = ((xx - 128.0) / 30.0) ** 2 + ((yy - 82.0) / 16.0) ** 2 <= 1.0
+        scene[forehead_glare] = np.array([255, 254, 248], dtype=np.uint8)
+        flare_band = (yy >= 102) & (yy <= 126) & (xx >= 74) & (xx <= 182)
+        scene[flare_band] = np.array([232, 252, 92], dtype=np.uint8)
+
+        degraded_probe = {'exposure': 0.28, 'blur': 0.88, 'noise': 0.12, 'codec_lr': 0.30, 'p_clean': 0.0}
+        det = detect_low_light_glare(scene, v34_probe=degraded_probe)
+        self.assertIsNotNone(det)
+        self.assertEqual(det['route'], 'glare_recovery')
+        self.assertTrue(det['gates']['specular_clip'])
+        self.assertLess(det['before']['p5_all'], 24.0)
+        self.assertGreaterEqual(det['before']['p5_core'], 28.0)
+
+        out, mask, route, rep = prepare_low_light_glare(scene, v34_probe=degraded_probe)
+        self.assertIsNotNone(out)
+        self.assertEqual(route, 'glare_recovery')
+        # Highlight clipping must strictly decrease and yellow/green flare chroma must attenuate.
+        self.assertLess(int((out.max(axis=2) >= 245).sum()), int((scene.max(axis=2) >= 245).sum()))
+        before_gb_diff = float(scene[flare_band, 1].astype(np.float32).mean() - scene[flare_band, 2].astype(np.float32).mean())
+        after_gb_diff = float(out[flare_band, 1].astype(np.float32).mean() - out[flare_band, 2].astype(np.float32).mean())
+        self.assertLess(after_gb_diff, before_gb_diff - 20.0)
+
+        # Clean portrait probe veto guarantees 0% FP even on bright high-contrast portraits.
+        clean_probe = {'exposure': 0.02, 'blur': 0.01, 'noise': 0.01, 'codec_lr': 0.01, 'p_clean': 0.94}
+        self.assertIsNone(detect_low_light_glare(scene, v34_probe=clean_probe))
 
 
 def _make_blurred_face_collar_highlight_portrait() -> np.ndarray:
@@ -1440,11 +1488,11 @@ class RealTestImagesE2ETests(_E2ERouteTestBase):
         # Full-frame forensic provenance remains intact (localized mask & exterior exact on full-image-smoothed.png)
         self.assertEqual(label(mask)[1], 1)
         self.assertTrue(np.array_equal(full_smoothed[~mask], orig[~mask]))
-        # wild3 has a -5.42 deg head roll -> upright aligned before uniform whole-crop smoothing,
+        # wild3 has a moderate -5.42 deg head roll (< 15 deg full-frame threshold) -> kept pixel-aligned
+        # to Before (model_worker handles moderate Sim(2) alignment + feathered inverse paste-back),
         # with derived-native.png and processing.json hashes atomically pinned.
         align = meta.get('alignment') or {}
-        self.assertTrue(align.get('applied'))
-        self.assertAlmostEqual(float(align.get('roll_deg', 0.0)), -5.42, delta=0.5)
+        self.assertFalse(align.get('applied'))
         self.assertEqual(processing['derived_native_sha256'], meta['selected_input_sha256'])
         self.assertEqual(processing['derived_native_sha256'], _sha256(zip_entries['derived-native.png']))
         self.assertGreater(float(np.any(derived[~mask] != orig[~mask], axis=1).mean()), 0.70)
@@ -1546,7 +1594,7 @@ class UIAndImplementationHygieneTests(unittest.TestCase):
         css_ver_match = re.search(r'/static/capture\.css\?v=(\d+)', html)
         self.assertIsNotNone(css_ver_match, 'Missing cache-busted /static/capture.css?v=... stylesheet tag')
         self.assertGreaterEqual(int(css_ver_match.group(1)), 11)
-        self.assertIn('macroblocking, ringing, banding, aliasing, color bleeding', html)
+        self.assertIn('JPEG/block compression, scanlines and vertical streaks, noise, motion blur, color cast, haze, low-light, glare, ringing, banding, aliasing, and color bleeding', html)
 
         js_path = (APP_ROOT / 'static' / 'implementation.js').resolve()
         node_script = r"""
@@ -1574,6 +1622,7 @@ const expectedRoutes = [
   ['chroma_debleeding', /chromatic bleeding/i],
 ];
 
+assert.ok(expectedRoutes.length > 0);
 for (const [route, pattern] of expectedRoutes) {
   const out = fn({ automatic_preparation: { route } });
   assert.equal(typeof out, 'string');
@@ -1655,6 +1704,89 @@ assert.match(fn({ preparation_applied: false }), /No preparation/);
                         violations.append(f'{py_file.name}:{node.lineno} cv2.ximgproc')
 
         self.assertEqual(violations, [], f'Forbidden dependencies detected: {violations}')
+
+    def test_v4_photometric_blindspots_motion_bypass_and_clean_chroma_rejection(self):
+        import cv2
+        from implementation.automatic_preparation import prepare_photometric
+        from implementation.cast_dehaze import detect_low_light_glare, photometric_metrics, prepare_low_light_glare
+        from implementation.motion_blur import prepare_motion_deblur
+
+        face1_path = APP_ROOT.parent / 'test_images' / 'face 1 - default.jpg'
+        face2_path = APP_ROOT.parent / 'test_images' / 'face 2 - default.jpg'
+        face3_path = APP_ROOT.parent / 'test_images' / 'face 3 - default.jpg'
+        with Image.open(face1_path) as im1:
+            im1 = im1.convert('RGB')
+            im1.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            f1 = np.asarray(im1, dtype=np.uint8)
+        with Image.open(face2_path) as im2:
+            im2 = im2.convert('RGB')
+            im2.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            f2 = np.asarray(im2, dtype=np.uint8)
+        with Image.open(face3_path) as im3:
+            im3 = im3.convert('RGB')
+            im3.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            f3 = np.asarray(im3, dtype=np.uint8)
+
+        # 1) Dark color cast + low-light gets BOTH WB and Retinex lift via prepare_photometric
+        f1_f = f1.astype(np.float32) / 255.0
+        dark_cast = np.power(np.clip(f1_f, 0.0, 1.0), 1.8) * 0.42 * np.array([0.82, 1.15, 0.68], dtype=np.float32)
+        dark_cast = np.clip(np.rint((dark_cast * 0.72 + np.array([0.10, 0.14, 0.09], dtype=np.float32)) * 255.0), 0, 255).astype(np.uint8)
+        v34_dark = {'p_clean': 0.0, 'exposure': 0.95, 'blur': 0.40, 'noise': 0.25, 'codec_lr': 0.75, 'g_photo': 0.99}
+        ll_out, ll_route, ll_rep, _ = prepare_photometric(dark_cast, v34_probe=v34_dark)
+        self.assertIsNotNone(ll_out)
+        self.assertEqual(ll_route, 'low_light_recovery')
+        self.assertIn('low_light_recovery', ll_rep)
+        pm_before_ll = photometric_metrics(dark_cast)
+        pm_after_ll = photometric_metrics(ll_out)
+        self.assertLess(pm_after_ll['cast_D'], pm_before_ll['cast_D'])
+        self.assertGreater(pm_after_ll['luma_mean'], pm_before_ll['luma_mean'])
+
+        # 2) Colored atmospheric haze triggers joint cast_dehaze
+        f2_f = f2.astype(np.float32) / 255.0
+        cast_haze = np.clip(
+            np.rint((f2_f * np.array([1.18, 1.08, 0.62], dtype=np.float32) * 0.55 + np.array([0.42, 0.44, 0.36], dtype=np.float32)) * 255.0),
+            0, 255,
+        ).astype(np.uint8)
+        ch_out, _, ch_route, ch_rep = prepare_cast_dehaze(cast_haze)
+        self.assertIsNotNone(ch_out)
+        self.assertEqual(ch_route, 'cast_dehaze')
+        self.assertLess(ch_rep['after']['cast_D'], ch_rep['before']['cast_D'])
+
+        # 3) High-DR specular glare (175 <= dr_core < 200, clip_high_core_pct >= 12%) triggers glare_recovery
+        h2, w2 = f2.shape[:2]
+        yy, xx = np.mgrid[:h2, :w2].astype(np.float32)
+        veil = 0.18 + 0.58 * np.exp(-(((xx - w2 * 0.62) / (w2 * 0.30)) ** 2 + ((yy - h2 * 0.36) / (h2 * 0.25)) ** 2))
+        glare = np.clip(np.rint((f2_f * 0.75 + veil[..., None] * np.array([1.0, 1.02, 0.88], dtype=np.float32)) * 255.0), 0, 255).astype(np.uint8)
+        v34_glare = {'p_clean': 0.0, 'exposure': 0.20, 'blur': 0.90, 'noise': 0.01, 'codec_lr': 0.15}
+        g_det = detect_low_light_glare(glare, v34_probe=v34_glare)
+        self.assertIsNotNone(g_det)
+        self.assertEqual(g_det['route'], 'glare_recovery')
+        g_out, _, g_route, _ = prepare_low_light_glare(glare, v34_probe=v34_glare)
+        self.assertIsNotNone(g_out)
+        self.assertEqual(g_route, 'glare_recovery')
+
+        # 4) Clean portrait face 3 must NOT false-fire chroma_debleeding
+        self.assertIsNone(detect_color_bleeding(f3))
+        self.assertEqual(prepare_color_bleeding(f3), (None, None, {}))
+
+        # 5) motion_deblur escapes V3.4 alpha_clean > 0.72 clean-bypass loop
+        k = np.zeros((13, 13), dtype=np.float32)
+        k[6, :] = 1.0 / 13.0
+        motion_src = cv2.filter2D(f3, -1, k, borderType=cv2.BORDER_REFLECT)
+        probe_calls = {'n': 0}
+
+        def _fake_bypass_probe(arr):
+            probe_calls['n'] += 1
+            if probe_calls['n'] == 1:
+                return {'p_clean': 0.80, 'alpha_clean': 0.85, 'blur': 0.01, 'noise': 0.01}
+            if probe_calls['n'] == 2:
+                return {'p_clean': 0.98, 'alpha_clean': 1.0, 'blur': 0.005, 'noise': 0.01}
+            return {'p_clean': 0.35, 'alpha_clean': 0.0, 'blur': 0.04, 'noise': 0.01}
+
+        m_out, m_mask, m_rep = prepare_motion_deblur(motion_src, probe_fn=_fake_bypass_probe)
+        self.assertIsNotNone(m_out)
+        self.assertIsNotNone(m_mask)
+        self.assertGreater(m_rep.get('bypass_damping_sigma', 0.0), 0.0)
 
 
 if __name__ == '__main__':

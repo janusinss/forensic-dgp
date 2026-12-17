@@ -575,15 +575,41 @@ def prepare_motion_deblur(
     if changed_px == 0:
         return None, None, {}
 
-    # Optional V3.4 non-ringing reflection guard.
+    # Optional V3.4 non-ringing reflection guard & clean-bypass escape.
+    bypass_damping_sigma = 0.0
     if probe_fn is not None:
         b_probe = probe_fn(src)
         a_probe = probe_fn(out_rgb)
         if isinstance(b_probe, dict) and isinstance(a_probe, dict):
-            if float(a_probe.get("noise", 0.0)) > float(b_probe.get("noise", 0.0)) + 0.15:
+            b_noise = float(b_probe.get("noise", 0.0))
+            b_blur = float(b_probe.get("blur", 0.0))
+            if float(a_probe.get("noise", 0.0)) > b_noise + 0.15:
                 return None, None, {}
-            if float(a_probe.get("blur", 0.0)) > float(b_probe.get("blur", 0.0)) + 0.15:
+            if float(a_probe.get("blur", 0.0)) > b_blur + 0.15:
                 return None, None, {}
+            # Prevent Wiener edge-sharpening from pushing a smeared portrait into V3.4's
+            # alpha_clean ~ 1.0 bypass, which would skip neural reconstruction completely.
+            if (
+                float(a_probe.get("alpha_clean", 0.0)) > 0.72
+                and (det["d2_ratio"] >= 1.10 or det["ac_decay_ratio"] >= 1.75)
+            ):
+                scale_adj = max(0.75, min(1.25, float(max(src.shape[:2])) / 512.0))
+                for base_sig in (0.90, 1.05, 1.12):
+                    sig_try = round(base_sig * scale_adj, 3)
+                    cand_rgb = cv2.GaussianBlur(out_rgb, (0, 0), sig_try)
+                    c_probe = probe_fn(cand_rgb)
+                    if not isinstance(c_probe, dict):
+                        continue
+                    if (
+                        float(c_probe.get("alpha_clean", 1.0)) <= 0.15
+                        and float(c_probe.get("blur", 0.0)) <= b_blur + 0.15
+                        and float(c_probe.get("noise", 0.0)) <= b_noise + 0.15
+                    ):
+                        out_rgb = cand_rgb
+                        bypass_damping_sigma = sig_try
+                        changed = np.any(out_rgb != src, axis=2)
+                        changed_px = int(changed.sum())
+                        break
 
     mask_u8 = changed.astype(np.uint8) * 255
     report = {
@@ -595,6 +621,7 @@ def prepare_motion_deblur(
         "blur_axis_hf_gain": round(_finite_float(hf_gain), 3),
         "noise_before": round(_finite_float(noise_before), 3),
         "noise_after": round(_finite_float(noise_after), 3),
+        "bypass_damping_sigma": round(_finite_float(bypass_damping_sigma), 3),
         "changed_native_pixels": changed_px,
         "mask_fraction": round(_finite_float(float(changed.mean())), 6),
         "ms": round(_finite_float((time.perf_counter() - t0) * 1000.0), 2),

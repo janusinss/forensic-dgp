@@ -33,36 +33,6 @@
                 ? 'Auto detected multiple mosaic regions and applied uniform whole-crop smoothing before face restoration.'
                 : 'Auto applied separate preparation to distinct mosaic regions before face restoration.';
         }
-        if (decision?.route === 'scanline_mosaic_coordinated') {
-            return decision.uniform_crop_smoothing
-                ? 'Auto reduced horizontal scanlines and applied uniform whole-crop smoothing for the detected mosaic before face restoration.'
-                : 'Auto reduced horizontal scanlines and smoothed a separately detected mosaic before face restoration.';
-        }
-        if (decision?.route === 'perspective_mosaic_gaussian') {
-            return decision.uniform_crop_smoothing
-                ? 'Auto applied uniform whole-crop smoothing for a suspected perspective-warped mosaic before face restoration.'
-                : 'Auto smoothed a suspected perspective-warped mosaic before face restoration.';
-        }
-        if (decision?.route === 'irregular_mosaic_gaussian') {
-            return decision.uniform_crop_smoothing
-                ? 'Auto applied uniform whole-crop smoothing for a suspected irregular mosaic before face restoration.'
-                : 'Auto smoothed a suspected irregular mosaic before face restoration.';
-        }
-        if (decision?.route === 'jpeg_deblocking') return 'Auto reduced strong JPEG block seams with FBCNN before face restoration.';
-        if (decision?.route === 'rotated_mosaic_gaussian') {
-            return decision.uniform_crop_smoothing
-                ? 'Auto found a tilted mosaic and applied uniform whole-crop smoothing before restoration.'
-                : 'Auto found a tilted mosaic and smoothed the detected region before restoration.';
-        }
-        if (decision?.route === 'tiny_mosaic_gaussian') {
-            return decision.uniform_crop_smoothing
-                ? 'Auto applied uniform whole-crop smoothing for a strong block grid in this small crop before face restoration.'
-                : 'Auto smoothed a strong block grid in this small crop before face restoration.';
-        }
-        if (decision?.route === 'direct' && metadata.softened_mosaic_detection?.crop_intersects) {
-            return 'Auto flagged a possible softened mosaic and used direct restoration.';
-        }
-        if (decision?.route === 'scanline_cleanup') return 'Auto reduced repeating horizontal scanlines and cleaned residual comb edges before restoration.';
         const stageLabels = {
             scanline_cleanup: 'scanline cleanup',
             noise_denoise: 'noise denoising',
@@ -82,6 +52,54 @@
             chroma_debleeding: 'chroma debleeding',
             protect_auto: 'Protect + Auto-match',
         };
+        const mosaicExtraSuffix = () => {
+            if (!Array.isArray(decision?.applied_stages) || !decision?.route) return '';
+            const extra = decision.applied_stages.filter(stage => stage !== decision.route);
+            if (!extra.length) return '';
+            const names = extra.map(stage => stageLabels[stage] || String(stage).replaceAll('_', ' '));
+            return ` and applied ${names.join(', ')}`;
+        };
+        if (decision?.route === 'scanline_mosaic_coordinated') {
+            const streakText = decision.reason === 'strong_vertical_streak_pattern' ? 'vertical streak artifacts' : 'horizontal scanlines';
+            return decision.uniform_crop_smoothing
+                ? `Auto reduced ${streakText} and applied uniform whole-crop smoothing for the detected mosaic before face restoration.`
+                : `Auto reduced ${streakText} and smoothed a separately detected mosaic before face restoration.`;
+        }
+        if (decision?.route === 'perspective_mosaic_gaussian') {
+            const extra = mosaicExtraSuffix();
+            return decision.uniform_crop_smoothing
+                ? `Auto applied uniform whole-crop smoothing for a suspected perspective-warped mosaic${extra} before face restoration.`
+                : `Auto smoothed a suspected perspective-warped mosaic${extra} before face restoration.`;
+        }
+        if (decision?.route === 'irregular_mosaic_gaussian') {
+            const extra = mosaicExtraSuffix();
+            return decision.uniform_crop_smoothing
+                ? `Auto applied uniform whole-crop smoothing for a suspected irregular mosaic${extra} before face restoration.`
+                : `Auto smoothed a suspected irregular mosaic${extra} before face restoration.`;
+        }
+        if (decision?.route === 'jpeg_deblocking') return 'Auto reduced strong JPEG block seams with FBCNN before face restoration.';
+        if (decision?.route === 'rotated_mosaic_gaussian') {
+            const extra = mosaicExtraSuffix();
+            return decision.uniform_crop_smoothing
+                ? `Auto found a tilted mosaic and applied uniform whole-crop smoothing${extra} before restoration.`
+                : `Auto found a tilted mosaic and smoothed the detected region${extra} before restoration.`;
+        }
+        if (decision?.route === 'tiny_mosaic_gaussian') {
+            return decision.uniform_crop_smoothing
+                ? 'Auto applied uniform whole-crop smoothing for a strong block grid in this small crop before face restoration.'
+                : 'Auto smoothed a strong block grid in this small crop before face restoration.';
+        }
+        if (decision?.route === 'direct' && metadata.softened_mosaic_detection?.crop_intersects) {
+            return 'Auto flagged a possible softened mosaic and used direct restoration.';
+        }
+        if (decision?.route === 'scanline_cleanup') {
+            const isVerticalStreak = decision.reason === 'strong_vertical_streak_pattern'
+                || String(metadata?.scanline_cleanup?.policy || '').startsWith('vertical-streak')
+                || metadata?.scanline_cleanup?.mode === 'aperiodic';
+            return isVerticalStreak
+                ? 'Auto reduced vertical streak artifacts before restoration.'
+                : 'Auto reduced repeating horizontal scanlines and cleaned residual comb edges before restoration.';
+        }
         if (decision?.route === 'compound_artifact_preparation') {
             const stages = Array.isArray(decision.stages) && decision.stages.length
                 ? decision.stages
@@ -111,31 +129,32 @@
             const surroundSuffix = decision.surround_matched_after_conditioning
                 ? ' and surround-matched sharp surroundings'
                 : '';
+            const extra = mosaicExtraSuffix();
             if (decision.strength_basis === 'multipixel_block_noise') {
-                return `Auto smoothed suspected multi-pixel block noise${surroundSuffix} before restoration.`;
+                return `Auto smoothed suspected multi-pixel block noise${surroundSuffix}${extra} before restoration.`;
             }
             if (decision.strength_basis === 'posterized_block_patch') {
-                return `Auto conditioned a suspected posterized or blocked face region${surroundSuffix} before restoration.`;
+                return `Auto conditioned a suspected posterized or blocked face region${surroundSuffix}${extra} before restoration.`;
             }
             if (decision.strength_basis === 'pasted_fine_grain') {
-                return `Auto smoothed a suspected fine-grain degraded face patch${surroundSuffix} before restoration.`;
+                return `Auto smoothed a suspected fine-grain degraded face patch${surroundSuffix}${extra} before restoration.`;
             }
             if (decision.uniform_crop_smoothing) {
                 if (decision.strength_basis === 'measured_artifact_detail_tradeoff') {
-                    return `Auto applied ${radius} px uniform whole-crop smoothing after detecting pixelation in ${area} based on remaining block edges and retained detail.`;
+                    return `Auto applied ${radius} px uniform whole-crop smoothing after detecting pixelation in ${area} based on remaining block edges and retained detail${extra}.`;
                 }
                 if (decision.strength_basis === 'default_weak_evidence') {
-                    return `Auto applied ${radius} px uniform whole-crop default smoothing after detecting pixelation in ${area}.`;
+                    return `Auto applied ${radius} px uniform whole-crop default smoothing after detecting pixelation in ${area}${extra}.`;
                 }
-                return `Auto applied ${radius} px uniform whole-crop smoothing after detecting pixelation in ${area} before restoration.`;
+                return `Auto applied ${radius} px uniform whole-crop smoothing after detecting pixelation in ${area}${extra} before restoration.`;
             }
             if (decision.strength_basis === 'measured_artifact_detail_tradeoff') {
-                return `Auto chose ${radius} px smoothing for ${area} based on remaining block edges and retained detail.`;
+                return `Auto chose ${radius} px smoothing for ${area} based on remaining block edges and retained detail${extra}.`;
             }
             if (decision.strength_basis === 'default_weak_evidence') {
-                return `Auto used the ${radius} px default for ${area} because the signal was too weak to estimate a different strength.`;
+                return `Auto used the ${radius} px default for ${area} because the signal was too weak to estimate a different strength${extra}.`;
             }
-            return `Auto applied ${radius} px smoothing to ${area} before restoration.`;
+            return `Auto applied ${radius} px smoothing to ${area}${extra} before restoration.`;
         }
         if (decision?.route === 'protect_auto') {
             const composed = Array.isArray(decision.composed_stages) && decision.composed_stages.length
@@ -175,7 +194,35 @@
         byId('brush-radius').disabled = busy || (matchBlur() && protectCount > 0 && applyCount === 0);
     };
     const preparationConfirmed = () => Boolean(previewId && masks && confirmedPreviewId === previewId);
+    let currentRestoredResult = null, currentFullBgResult = null, showFullBackground = false;
+    const applyRestoredBackgroundView = () => {
+        const toggleBtn = byId('brush-toggle-full-bg');
+        const hasFullBg = Boolean(currentFullBgResult);
+        const showingFull = hasFullBg && showFullBackground;
+        const activeSrc = showingFull ? currentFullBgResult : currentRestoredResult;
+        if (activeSrc) {
+            byId('brush-result-output').src = activeSrc;
+            byId('brush-download-output').href = activeSrc;
+            byId('brush-download-output').download = showingFull ? 'restored-picture-full-background.png' : 'restored-picture.png';
+        }
+        if (toggleBtn) {
+            toggleBtn.classList.toggle('hidden', !hasFullBg);
+            toggleBtn.disabled = !hasFullBg;
+            toggleBtn.setAttribute('aria-pressed', String(showingFull));
+            toggleBtn.textContent = showingFull ? 'Visible Face Only' : 'Show Full Background';
+        }
+    };
     const clearResults = () => {
+        currentRestoredResult = null;
+        currentFullBgResult = null;
+        showFullBackground = false;
+        const toggleBtn = byId('brush-toggle-full-bg');
+        if (toggleBtn) {
+            toggleBtn.classList.add('hidden');
+            toggleBtn.disabled = true;
+            toggleBtn.setAttribute('aria-pressed', 'false');
+            toggleBtn.textContent = 'Show Full Background';
+        }
         byId('brush-results').classList.add('hidden');
         byId('picture-result-metrics').replaceChildren();
         const resultSelector = byId('result-video-face-selector');
@@ -796,7 +843,9 @@
         const result = await post('/restore', data, headers);
         const metadata = result.metadata;
         if (!metadata || ![0, 1].includes(metadata.neural_forward_returns) || metadata.neural_forward_attempts !== metadata.neural_forward_returns || metadata.selection !== 'preconditioned_v34_codeformer') throw new Error('The app could not verify the result. Check the service before trying again.');
-        await Promise.all([result.original_input, result.prepared_input, result.result].map(async url => {
+        const previewUrls = [result.original_input, result.prepared_input, result.result];
+        if (result.full_background_result) previewUrls.push(result.full_background_result);
+        await Promise.all(previewUrls.map(async url => {
             const image = new Image(); image.src = validPNG(url); await image.decode();
             if (image.naturalWidth !== 256 || image.naturalHeight !== 256) throw new Error('The service returned an invalid result size.');
         }));
@@ -813,16 +862,23 @@
     }
     function displayResult(result, originalFile) {
         const metadata = result.metadata;
+        currentRestoredResult = result.result || null;
+        currentFullBgResult = result.full_background_result || null;
+        showFullBackground = Boolean(currentFullBgResult);
         byId('brush-result-input').src = result.original_input;
         byId('brush-result-prepared').src = result.prepared_input;
-        byId('brush-result-output').src = result.result;
         byId('brush-download-input').href = result.original_input;
         byId('brush-download-prepared').href = result.prepared_input;
-        byId('brush-download-output').href = result.result;
+        applyRestoredBackgroundView();
         const prepared = byId('brush-prepared-details');
         prepared.open = false;
         prepared.classList.add('hidden');
-        if (byId('brush-prepared-heading')) byId('brush-prepared-heading').textContent = 'Auto output';
+        const preparedHeading = byId('brush-prepared-heading');
+        if (preparedHeading) {
+            preparedHeading.textContent = !metadata.restoration_applied
+                ? 'Input (Auto off)'
+                : (metadata.automatic_preparation?.route === 'direct' ? 'Direct input' : 'Auto output');
+        }
         byId('brush-output-heading').textContent = metadata.restoration_applied ? 'Restored' : 'Restored (resized original)';
         byId('brush-result-downloads').classList.toggle('hidden', !result.bundle);
         if (result.bundle) byId('brush-result-bundle').href = result.bundle;
@@ -840,7 +896,9 @@
                 ? (isVideoFrame ? 'Download scanline-cleaned frame (PNG)' : 'Download scanline-cleaned picture (PNG)')
                 : (isVideoFrame ? 'Download smoothed full frame (PNG)' : 'Download smoothed full picture (PNG)');
             byId('brush-full-picture-note').textContent = scanlines
-                ? 'Original framing with repeating horizontal lines reduced.'
+                ? (String(metadata?.scanline_cleanup?.policy || '').startsWith('vertical-streak')
+                    ? 'Original framing with vertical streaks reduced.'
+                    : 'Original framing with repeating horizontal lines reduced.')
                 : 'Original framing with Gaussian smoothing in the regions Auto flagged.';
         }
         else fullPictureDownload.removeAttribute('href');
@@ -891,6 +949,14 @@
                 ? new File([originalFile], 'captured-face.png', { type: originalFile.type || 'image/png' })
                 : originalFile);
         window.dispatchEvent(new CustomEvent('restoration:completed', { detail: { result, originalFile: eventFile } }));
+    }
+    const toggleFullBgBtn = byId('brush-toggle-full-bg');
+    if (toggleFullBgBtn) {
+        toggleFullBgBtn.addEventListener('click', () => {
+            if (!currentFullBgResult) return;
+            showFullBackground = !showFullBackground;
+            applyRestoredBackgroundView();
+        });
     }
     byId('brush-form').addEventListener('submit', async event => {
         event.preventDefault();
@@ -1147,7 +1213,7 @@
         const { result } = item;
         images.append(
             videoComparisonImage(item, 'Auto output', result.prepared_input || result.original_input),
-            videoComparisonImage(item, 'Restored', result.result, result.bundle)
+            videoComparisonImage(item, 'Restored', result.full_background_result || result.result, result.bundle)
         );
         status.textContent = result.metadata.automatic_preparation ? preparationSummary(result.metadata)
             : result.metadata.restoration_applied ? 'Original and restored result' : 'Original and resized result';
@@ -1278,8 +1344,9 @@
                         gtPanel.img.src = gtSrc;
                         gtPanel.download.href = gtSrc;
                     }
-                    restoredPanel.img.src = result.result;
-                    restoredPanel.download.href = result.result;
+                    const activeRestoredSrc = result.full_background_result || result.result;
+                    restoredPanel.img.src = activeRestoredSrc;
+                    restoredPanel.download.href = activeRestoredSrc;
                     compMae.textContent = scores?.after?.mae ?? '—';
                     compPsnr.textContent = scores?.after?.psnr ?? '—';
                     compAccuracy.textContent = formatAccuracy(scores?.after);

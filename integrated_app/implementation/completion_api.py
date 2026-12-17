@@ -10,6 +10,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -30,7 +31,7 @@ from .managed_paths import data_path
 
 STORE = data_path(ROOT, 'scratch', 'completion_requests')
 MAX_PNG = 1024**2
-MAX_RECEIPT = 96 * 1024**2
+MAX_RECEIPT = 128 * 1024**2
 REGISTRY_LOCK = threading.RLock()
 ADMISSIONS = {}
 SESSIONS = {}
@@ -123,6 +124,10 @@ def admit_restoration(body):
     files = {**images, 'restoration.json': canonical(metadata)}
     if 'bundle' in result:
         files['restoration-evidence.zip'] = from_url(result['bundle'], 'data:application/zip;base64,', 64 * 1024**2)
+    full_bg_raw = None
+    if isinstance(result.get('full_background_result'), str) and result['full_background_result']:
+        full_bg_raw = from_url(result['full_background_result'], 'data:image/png;base64,', MAX_PNG)
+        read_png(full_bg_raw, 'RGB')
     with REGISTRY_LOCK:
         if key in ADMISSIONS:
             return
@@ -131,8 +136,13 @@ def admit_restoration(body):
         path.mkdir(parents=True, exist_ok=False)
         for name, value in files.items():
             save(path / name, value)
+        context_pin = None
+        if full_bg_raw is not None:
+            save(path / 'restoration-full-bg.png', full_bg_raw)
+            context_pin = sha(full_bg_raw)
         ADMISSIONS[key] = {'path': path, 'metadata': metadata,
-                           'pins': {name: sha(raw) for name, raw in files.items()}}
+                           'pins': {name: sha(raw) for name, raw in files.items()},
+                           'context_pin': context_pin}
 
 
 class RestorationReceiptMiddleware:
@@ -209,6 +219,14 @@ def invoke(function, *args):
         raise HTTPException(422, str(exc)) from exc
     except (OSError, RuntimeError) as exc:
         raise HTTPException(503, str(exc)) from exc
+    except Exception as exc:
+        logging.getLogger(__name__).error(
+            'Unhandled completion error in %s: %s: %s',
+            getattr(function, '__name__', 'unknown'),
+            type(exc).__name__,
+            str(exc)[:300],
+        )
+        raise HTTPException(500, 'An unexpected processing error occurred. Inspect retained logs and retry.') from exc
     finally:
         restoration.LOCK.release()
 
@@ -219,6 +237,10 @@ def session(ident):
     record = SESSIONS[ident]
     for name, expected in record['pins'].items():
         need(sha((record['path'] / name).read_bytes()) == expected, 'The reviewed source changed; start a new review.')
+    if record.get('context_pin'):
+        ctx_path = record['path'] / 'restoration-full-bg.png'
+        need(ctx_path.is_file() and sha(ctx_path.read_bytes()) == record['context_pin'],
+             'The reviewed source changed; start a new review.')
     return record
 
 
@@ -229,10 +251,20 @@ def prepare(original, image, metadata_raw):
     key = metadata_key(metadata)
     need(key in ADMISSIONS, 'This restoration result was not produced in the current app session. Restore or choose Off again.')
     admitted = ADMISSIONS[key]
-    need(sha(original) == metadata['uploaded_bytes_sha256'] and sha(image) == metadata['result_file_sha256'],
+    context_pin = admitted.get('context_pin')
+    image_sha = sha(image)
+    is_full_bg = bool(context_pin) and image_sha == context_pin
+    need(sha(original) == metadata['uploaded_bytes_sha256']
+         and (image_sha == metadata['result_file_sha256'] or is_full_bg),
          'The original or restoration result changed. Start a new review.')
     for name, expected in admitted['pins'].items():
         need(sha((admitted['path'] / name).read_bytes()) == expected, 'Retained restoration evidence changed.')
+    context_raw = None
+    if context_pin:
+        ctx_src = admitted['path'] / 'restoration-full-bg.png'
+        need(ctx_src.is_file(), 'Retained restoration evidence changed.')
+        context_raw = ctx_src.read_bytes()
+        need(sha(context_raw) == context_pin, 'Retained restoration evidence changed.')
     rgb = read_png(image, 'RGB')
     bounds = metadata['geometry']['observed_bounds_256']
     need(isinstance(bounds, list) and len(bounds) == 4 and all(type(v) is int for v in bounds), 'Invalid observed support.')
@@ -255,7 +287,12 @@ def prepare(original, image, metadata_raw):
     files.update({'uploaded-original.bin': original, 'input.png': image, 'observed.png': png(observed.astype(np.uint8)*255)})
     for name, value in files.items():
         save(path/name, value)
+    if context_raw is not None:
+        save(path/'restoration-full-bg.png', context_raw)
+    input_source_name = 'restoration-full-bg.png' if is_full_bg else 'restoration-result.png'
     SESSIONS[ident] = {'path': path, 'pins': {name: sha(value) for name, value in files.items()},
+                      'context_pin': context_pin,
+                      'input_source_name': input_source_name,
                       'bounds': bounds, 'restoration': metadata, 'proposals': {}, 'review': None}
     save(path/'session.json', canonical({'session_id': ident, 'input_sha256': sha(image), 'bounds': bounds,
                                        'restoration_metadata_sha256': key}))
@@ -278,6 +315,14 @@ def run_worker(record, kind, mask=None):
         mask_path = request_root/'mask.png'
         save(mask_path, mask)
         request.update(mask_path=str(mask_path), prepared_bounds=record['bounds'], max_passes=3)
+        if record.get('context_pin'):
+            ctx_src = record['path'] / 'restoration-full-bg.png'
+            need(ctx_src.is_file(), 'The reviewed source changed; start a new review.')
+            ctx_raw = ctx_src.read_bytes()
+            need(sha(ctx_raw) == record['context_pin'], 'The reviewed source changed; start a new review.')
+            context_path = request_root / 'context.png'
+            save(context_path, ctx_raw)
+            request['context_path'] = str(context_path)
         module = 'implementation.completion_worker'
     request_path, response_path = request_root/'request.json', request_root/'result.json'
     save(request_path, canonical(request))
@@ -357,24 +402,37 @@ def propose(ident):
     observed = read_png((record['path']/'observed.png').read_bytes(), 'L') > 0
     empty_visibility = visibility_check256(np.where(observed, 0, 255).astype(np.uint8), observed=observed)
     need(not empty_visibility['rejected'], 'Too little visible face remains. Upload a clearer or less-covered crop.')
-    from .covering_detector import proposal_from_probability
+    from .covering_detector import predict_in_process_v2, proposal_from_probability
     from .automatic_covering import _load_onnx_sessions, detect_face_covering
     rgb = read_png((record['path'] / 'input.png').read_bytes(), 'RGB')
+    context_rgb = None
+    if record.get('context_pin'):
+        ctx_raw = (record['path'] / 'restoration-full-bg.png').read_bytes()
+        need(sha(ctx_raw) == record['context_pin'], 'The reviewed source changed; start a new review.')
+        context_rgb = read_png(ctx_raw, 'RGB')
+    detect_rgb = context_rgb if context_rgb is not None else rgb
 
     if _load_onnx_sessions() is not None:
-        # Fast in-process ONNX path skips cold epoch-2 PyTorch subprocess (saves ~1.5-4.0s CPU).
+        # Fast in-process path: run lightweight ResUNetV2 segmenter (~80ms CPU) + ONNX surgical fusion.
         started = time.monotonic()
         output = record['path'] / ('detector-' + uuid.uuid4().hex) / 'output'
         output.mkdir(parents=True)
-        probability = np.zeros((256, 256), dtype=np.float32)
+        v2_prob = predict_in_process_v2(detect_rgb)
+        learned_v2_active = v2_prob is not None
+        probability = v2_prob if learned_v2_active else np.zeros((256, 256), dtype=np.float32)
         raw, base_proposed, det_meta = proposal_from_probability(probability, observed)
-        det_meta = {**det_meta, 'detector_backend': 'onnx_in_process_fast_path', 'subprocess_skipped': True}
+        det_meta = {
+            **det_meta,
+            'detector_backend': 'onnx_plus_resunet_v2_in_process' if learned_v2_active else 'onnx_in_process_fast_path',
+            'subprocess_skipped': True,
+            'learned_v2_active': learned_v2_active,
+        }
         with (output / 'detector-probability.npy').open('xb') as stream:
             np.save(stream, probability, allow_pickle=False)
         save(output / 'detector-raw-mask.png', png(raw))
         save(output / 'detector-proposed-mask.png', png(base_proposed))
         save(output / 'receipt.json', canonical(det_meta))
-        proposed, auto_meta = detect_face_covering(rgb, probability, base_proposed, observed)
+        proposed, auto_meta = detect_face_covering(detect_rgb, probability, base_proposed, observed, learned_v2=learned_v2_active)
         proposed_raw = png(proposed)
         save(output / 'auto-proposed-mask.png', proposed_raw)
         result_meta = det_meta
@@ -397,7 +455,7 @@ def propose(ident):
         base_proposed = read_png(proposed_raw, 'L')
         expected = proposal_from_probability(probability, observed)
         need(np.array_equal(raw, expected[0]) and np.array_equal(base_proposed, expected[1]), 'Detector proposal replay differs.')
-        proposed, auto_meta = detect_face_covering(rgb, probability, base_proposed, observed)
+        proposed, auto_meta = detect_face_covering(detect_rgb, probability, base_proposed, observed)
         proposed_raw = png(proposed)
         auto_mask_path = output / 'auto-proposed-mask.png'
         if not auto_mask_path.exists():
@@ -503,11 +561,12 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
         'Invalid completion neural_calls receipt.',
     )
     neural_calls = raw_neural_calls
+    input_source_name = record.get('input_source_name', 'restoration-result.png')
     metadata = {**result['metadata'], 'source': source, 'proposal_id': proposal_id or None,
                 'auto_covering': proposal['metadata'].get('auto_covering') if proposal else None,
                 'review_id': review_id, 'restoration': record['restoration'], 'supervisor': supervisor,
                 'seconds': supervisor['seconds'], 'neural_calls': neural_calls,
-                'outside_reviewed_support_exact_to': 'restoration-result.png',
+                'outside_reviewed_support_exact_to': input_source_name,
                 'output_diagnostics': diagnostics,
                 'completion_quality': completion_quality,
                 'exact_hidden_identity_claimed': False, 'model_qualified': False}

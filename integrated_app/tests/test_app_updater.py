@@ -154,30 +154,30 @@ class AppUpdaterTests(unittest.TestCase):
 
         install_dir = self.root / "install"
         install_dir.mkdir()
-        (install_dir / "release.json").write_text(json.dumps({"version": "0.3.6"}), encoding="utf-8")
+        (install_dir / "release.json").write_text(json.dumps({"version": "0.3.7"}), encoding="utf-8")
         os.environ["DGP_INSTALL_ROOT"] = str(install_dir)
-        self.assertEqual(updater.get_current_version(), "0.3.6")
-
-        version_file = self.root / "version.json"
-        version_file.write_text(json.dumps({"version": "0.3.7"}), encoding="utf-8")
-        os.environ["DGP_VERSION_FILE"] = str(version_file)
         self.assertEqual(updater.get_current_version(), "0.3.7")
 
-        os.environ["DGP_APP_VERSION"] = "0.3.8"
+        version_file = self.root / "version.json"
+        version_file.write_text(json.dumps({"version": "0.3.8"}), encoding="utf-8")
+        os.environ["DGP_VERSION_FILE"] = str(version_file)
+        self.assertEqual(updater.get_current_version(), "0.3.8")
+
+        os.environ["DGP_APP_VERSION"] = "0.3.9"
         status, body = asyncio.run(asgi_request(controller.app, "GET", "/app/version"))
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"version": "0.3.8"})
+        self.assertEqual(json.loads(body), {"version": "0.3.9"})
 
     def test_check_update_up_to_date_and_available_via_file_manifest(self):
         package_bytes = b"dummy-installer-payload"
-        package_path = self.root / "ForensicDGP_Setup-0.3.6.exe"
+        package_path = self.root / "ForensicDGP_Setup-0.3.7.exe"
         package_path.write_bytes(package_bytes)
 
         manifest_path = self.root / "release.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.5",
+                "version": "0.3.6",
                 "bytes": len(package_bytes),
                 "sha256": _sha256_bytes(package_bytes),
                 "downloadUrl": package_path.as_uri(),
@@ -191,14 +191,14 @@ class AppUpdaterTests(unittest.TestCase):
         data = json.loads(body)
         self.assertEqual(data["status"], "up_to_date")
         self.assertFalse(data["update_available"])
-        self.assertEqual(data["current_version"], "0.3.5")
-        self.assertEqual(data["latest_version"], "0.3.5")
+        self.assertEqual(data["current_version"], "0.3.6")
+        self.assertEqual(data["latest_version"], "0.3.6")
         self.assertEqual(data["message"], "Up to date")
 
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
+                "version": "0.3.7",
                 "bytes": len(package_bytes),
                 "sha256": _sha256_bytes(package_bytes),
                 "downloadUrl": package_path.as_uri(),
@@ -210,20 +210,20 @@ class AppUpdaterTests(unittest.TestCase):
         data = json.loads(body)
         self.assertEqual(data["status"], "update_available")
         self.assertTrue(data["update_available"])
-        self.assertEqual(data["latest_version"], "0.3.6")
+        self.assertEqual(data["latest_version"], "0.3.7")
         self.assertEqual(data["sha256"], _sha256_bytes(package_bytes))
         self.assertEqual(data["bytes"], len(package_bytes))
-        self.assertEqual(data["message"], "Update 0.3.6 available")
+        self.assertEqual(data["message"], "Update 0.3.7 available")
 
     def test_check_update_rejects_untrusted_download_host(self):
         manifest_path = self.root / "release.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
+                "version": "0.3.7",
                 "bytes": 100,
                 "sha256": "a" * 64,
-                "downloadUrl": "https://evil.example.com/ForensicDGP_Setup-0.3.6.exe",
+                "downloadUrl": "https://evil.example.com/ForensicDGP_Setup-0.3.7.exe",
             }),
             encoding="utf-8",
         )
@@ -234,13 +234,13 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertIn("Untrusted", json.loads(body)["detail"])
 
     def test_install_update_rejects_sha256_mismatch(self):
-        package_path = self.root / "ForensicDGP_Setup-0.3.6.exe"
+        package_path = self.root / "ForensicDGP_Setup-0.3.7.exe"
         package_path.write_bytes(b"tampered-payload")
         manifest_path = self.root / "release.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
+                "version": "0.3.7",
                 "bytes": len(b"tampered-payload"),
                 "sha256": "0" * 64,
                 "downloadUrl": package_path.as_uri(),
@@ -254,9 +254,9 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertIn("SHA-256", json.loads(body)["detail"])
 
     def test_install_update_reload_mode_via_loopback_http_server(self):
-        zip_path = self.root / "update-0.3.6.zip"
+        zip_path = self.root / "update-0.3.7.zip"
         with zipfile.ZipFile(zip_path, "w") as zf:
-            zf.writestr("VERSION.txt", "0.3.6\n")
+            zf.writestr("VERSION.txt", "0.3.7\n")
         zip_bytes = zip_path.read_bytes()
         zip_sha = _sha256_bytes(zip_bytes)
 
@@ -273,7 +273,7 @@ class AppUpdaterTests(unittest.TestCase):
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     self.wfile.write(payload)
-                elif self.path == "/update-0.3.6.zip":
+                elif self.path == "/update-0.3.7.zip":
                     self.send_response(200)
                     self.send_header("Content-Type", "application/zip")
                     self.end_headers()
@@ -286,16 +286,16 @@ class AppUpdaterTests(unittest.TestCase):
         port = server.server_address[1]
         manifest_holder["manifest"] = {
             "schema": 1,
-            "version": "0.3.6",
+            "version": "0.3.7",
             "bytes": len(zip_bytes),
             "sha256": zip_sha,
-            "downloadUrl": f"http://127.0.0.1:{port}/update-0.3.6.zip",
+            "downloadUrl": f"http://127.0.0.1:{port}/update-0.3.7.zip",
         }
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             version_file = self.root / "active_release.json"
-            version_file.write_text(json.dumps({"version": "0.3.5"}), encoding="utf-8")
+            version_file.write_text(json.dumps({"version": "0.3.6"}), encoding="utf-8")
             target_root = self.root / "extracted"
             os.environ["DGP_VERSION_FILE"] = str(version_file)
             os.environ["DGP_UPDATE_MANIFEST_URL"] = f"http://127.0.0.1:{port}/release.json"
@@ -307,15 +307,15 @@ class AppUpdaterTests(unittest.TestCase):
             self.assertEqual(status, 200, body)
             data = json.loads(body)
             self.assertEqual(data["status"], "updating")
-            self.assertEqual(data["target_version"], "0.3.6")
+            self.assertEqual(data["target_version"], "0.3.7")
             self.assertTrue(data["restart"])
             self.assertTrue(data["restart_scheduled"])
             mock_restart.assert_called_once()
-            self.assertEqual((target_root / "VERSION.txt").read_text(encoding="utf-8"), "0.3.6\n")
+            self.assertEqual((target_root / "VERSION.txt").read_text(encoding="utf-8"), "0.3.7\n")
 
             status, version_body = asyncio.run(asgi_request(controller.app, "GET", "/app/version"))
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(version_body), {"version": "0.3.6"})
+            self.assertEqual(json.loads(version_body), {"version": "0.3.7"})
         finally:
             server.shutdown()
             server.server_close()
@@ -324,18 +324,18 @@ class AppUpdaterTests(unittest.TestCase):
         install_root = self.root / "Forensic DGP"
         install_root.mkdir()
         (install_root / "ForensicDGP.exe").write_bytes(b"MZ-stub")
-        (install_root / "release.json").write_text(json.dumps({"version": "0.3.5"}), encoding="utf-8")
+        (install_root / "release.json").write_text(json.dumps({"version": "0.3.6"}), encoding="utf-8")
 
-        installer_bytes = b"MZ-new-installer-0.3.6"
-        installer_src = self.root / "ForensicDGP_Setup-0.3.6.exe"
+        installer_bytes = b"MZ-new-installer-0.3.7"
+        installer_src = self.root / "ForensicDGP_Setup-0.3.7.exe"
         installer_src.write_bytes(installer_bytes)
 
         manifest_path = self.root / "manifest.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
-                "filename": "ForensicDGP_Setup-0.3.6.exe",
+                "version": "0.3.7",
+                "filename": "ForensicDGP_Setup-0.3.7.exe",
                 "bytes": len(installer_bytes),
                 "sha256": _sha256_bytes(installer_bytes),
                 "downloadUrl": installer_src.as_uri(),
@@ -360,7 +360,7 @@ class AppUpdaterTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         data = json.loads(body)
         self.assertEqual(data["status"], "updating")
-        self.assertEqual(data["target_version"], "0.3.6")
+        self.assertEqual(data["target_version"], "0.3.7")
         self.assertTrue(data["restart"])
         self.assertEqual(data["mode"], "desktop_installer")
 
@@ -460,7 +460,7 @@ class AppUpdaterTests(unittest.TestCase):
                     target_path = "/" + self.path[len("/manifest/"):]
                     manifest = {
                         "schema": 1,
-                        "version": "0.3.6",
+                        "version": "0.3.7",
                         "bytes": len(payload),
                         "sha256": payload_sha,
                         "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}{target_path}",
@@ -523,12 +523,12 @@ class AppUpdaterTests(unittest.TestCase):
                 302,
                 "Found",
                 {},
-                "https://release-assets.githubusercontent.com/ForensicDGP_Setup-0.3.6.exe",
+                "https://release-assets.githubusercontent.com/ForensicDGP_Setup-0.3.7.exe",
             )
             self.assertIsNotNone(new_req)
             self.assertEqual(
                 new_req.full_url,
-                "https://release-assets.githubusercontent.com/ForensicDGP_Setup-0.3.6.exe",
+                "https://release-assets.githubusercontent.com/ForensicDGP_Setup-0.3.7.exe",
             )
 
             # 6) Allowed loopback redirect succeeds
@@ -570,7 +570,7 @@ class AppUpdaterTests(unittest.TestCase):
                 elif self.path == "/manifest-503-recover":
                     raw = json.dumps({
                         "schema": 1,
-                        "version": "0.3.6",
+                        "version": "0.3.7",
                         "bytes": len(payload),
                         "sha256": payload_sha,
                         "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/pkg-flaky.exe",
@@ -592,7 +592,7 @@ class AppUpdaterTests(unittest.TestCase):
                 elif self.path == "/manifest-429-pkg":
                     raw = json.dumps({
                         "schema": 1,
-                        "version": "0.3.7",
+                        "version": "0.3.8",
                         "bytes": len(payload),
                         "sha256": payload_sha,
                         "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/pkg-429.exe",
@@ -684,7 +684,7 @@ class AppUpdaterTests(unittest.TestCase):
                         return
                     raw = json.dumps({
                         "schema": 1,
-                        "version": "0.3.6",
+                        "version": "0.3.7",
                         "bytes": len(payload),
                         "sha256": _sha256_bytes(payload),
                         "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/pkg.exe",
@@ -721,7 +721,7 @@ class AppUpdaterTests(unittest.TestCase):
             )
             self.assertEqual(st1, 200, b1)
             d1 = json.loads(b1)
-            self.assertEqual(d1["latest_version"], "0.3.6")
+            self.assertEqual(d1["latest_version"], "0.3.7")
             self.assertEqual(d1["notes"], "Security and resume upgrade")
             self.assertTrue(d1["preview"])
             self.assertTrue(d1["offline"])
@@ -738,7 +738,7 @@ class AppUpdaterTests(unittest.TestCase):
                 )
             )
             self.assertEqual(st2, 200)
-            self.assertEqual(json.loads(b2)["latest_version"], "0.3.6")
+            self.assertEqual(json.loads(b2)["latest_version"], "0.3.7")
             self.assertEqual(len(calls), 1)
 
             # Third check (force=True): sends If-None-Match and handles 304 cleanly
@@ -752,7 +752,7 @@ class AppUpdaterTests(unittest.TestCase):
                 )
             )
             self.assertEqual(st3, 200, b3)
-            self.assertEqual(json.loads(b3)["latest_version"], "0.3.6")
+            self.assertEqual(json.loads(b3)["latest_version"], "0.3.7")
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[1], '"etag-035"')
         finally:
@@ -779,10 +779,10 @@ class AppUpdaterTests(unittest.TestCase):
                 if self.path == "/release.json":
                     raw = json.dumps({
                         "schema": 1,
-                        "version": "0.3.6",
+                        "version": "0.3.7",
                         "bytes": len(payload),
                         "sha256": payload_sha,
-                        "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/ForensicDGP_Setup-0.3.6.exe",
+                        "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/ForensicDGP_Setup-0.3.7.exe",
                     }).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -790,7 +790,7 @@ class AppUpdaterTests(unittest.TestCase):
                     self.wfile.write(raw)
                     return
 
-                if self.path == "/ForensicDGP_Setup-0.3.6.exe":
+                if self.path == "/ForensicDGP_Setup-0.3.7.exe":
                     rng = self.headers.get("Range")
                     server_state["pkg_requests"].append(rng)
 
@@ -929,7 +929,7 @@ class AppUpdaterTests(unittest.TestCase):
             part_meta = cached_file.with_name(cached_file.name + ".part.json")
             part_path.write_bytes(payload[:10000])
             part_meta.write_text(
-                json.dumps({"version": "0.3.6", "sha256": payload_sha, "expected_bytes": len(payload), "etag": '"pkg-035"'}),
+                json.dumps({"version": "0.3.7", "sha256": payload_sha, "expected_bytes": len(payload), "etag": '"pkg-035"'}),
                 encoding="utf-8",
             )
             server_state["mode"] = "ignore_range_200"
@@ -949,7 +949,7 @@ class AppUpdaterTests(unittest.TestCase):
             cached_file.unlink()
             part_path.write_bytes(payload[:10000])
             part_meta.write_text(
-                json.dumps({"version": "0.3.6", "sha256": payload_sha, "expected_bytes": len(payload), "etag": '"pkg-035"'}),
+                json.dumps({"version": "0.3.7", "sha256": payload_sha, "expected_bytes": len(payload), "etag": '"pkg-035"'}),
                 encoding="utf-8",
             )
             server_state["mode"] = "send_416_once"
@@ -974,18 +974,18 @@ class AppUpdaterTests(unittest.TestCase):
         install_root = self.root / "Forensic DGP"
         install_root.mkdir()
         (install_root / "ForensicDGP.exe").write_bytes(b"MZ-stub")
-        (install_root / "release.json").write_text(json.dumps({"version": "0.3.5"}), encoding="utf-8")
+        (install_root / "release.json").write_text(json.dumps({"version": "0.3.6"}), encoding="utf-8")
 
         installer_bytes = b"MZ-valid-installer-bytes"
-        installer_src = self.root / "ForensicDGP_Setup-0.3.6.exe"
+        installer_src = self.root / "ForensicDGP_Setup-0.3.7.exe"
         installer_src.write_bytes(installer_bytes)
 
         manifest_path = self.root / "manifest.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
-                "filename": "ForensicDGP_Setup-0.3.6.exe",
+                "version": "0.3.7",
+                "filename": "ForensicDGP_Setup-0.3.7.exe",
                 "bytes": len(installer_bytes),
                 "sha256": _sha256_bytes(installer_bytes),
                 "downloadUrl": installer_src.as_uri(),
@@ -1048,14 +1048,14 @@ class AppUpdaterTests(unittest.TestCase):
         updater.reset_update_manager()
 
         # Disk-space preflight failure prevents download
-        pkg_path = self.root / "ForensicDGP_Setup-0.3.6.exe"
+        pkg_path = self.root / "ForensicDGP_Setup-0.3.7.exe"
         pkg_bytes = b"MZ-disk-preflight-test"
         pkg_path.write_bytes(pkg_bytes)
         manifest_path = self.root / "manifest.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
+                "version": "0.3.7",
                 "bytes": len(pkg_bytes),
                 "sha256": _sha256_bytes(pkg_bytes),
                 "downloadUrl": pkg_path.as_uri(),
@@ -1143,7 +1143,7 @@ class InstallerStub {{
         compiled_installer = _compile_stub_exe(
             csc_exe,
             installer_src_code,
-            self.root / "ForensicDGP_Setup-0.3.6.exe",
+            self.root / "ForensicDGP_Setup-0.3.7.exe",
         )
         installer_bytes = compiled_installer.read_bytes()
         installer_sha = _sha256_bytes(installer_bytes)
@@ -1151,7 +1151,7 @@ class InstallerStub {{
         # Full release.json with commit + files that MUST remain 100% untouched
         original_release = {
             "schema": 1,
-            "version": "0.3.5",
+            "version": "0.3.6",
             "commit": "abcdef1234567890",
             "files": {
                 "ForensicDGP.exe": {"sha256": "1" * 64, "bytes": 1234},
@@ -1164,8 +1164,8 @@ class InstallerStub {{
 
         manifest = {
             "schema": 1,
-            "version": "0.3.6",
-            "filename": "ForensicDGP_Setup-0.3.6.exe",
+            "version": "0.3.7",
+            "filename": "ForensicDGP_Setup-0.3.7.exe",
             "bytes": len(installer_bytes),
             "sha256": installer_sha,
             "download_url": compiled_installer.as_uri(),
@@ -1203,7 +1203,7 @@ class InstallerStub {{
                 staged_a,
                 install_root,
                 manifest,
-                previous_version="0.3.5",
+                previous_version="0.3.6",
                 server_pid=0,
                 mutex_name=test_mutex_name,
                 close_timeout_seconds=0.8,
@@ -1236,7 +1236,7 @@ class InstallerStub {{
             staged_b,
             install_root,
             manifest,
-            previous_version="0.3.5",
+            previous_version="0.3.6",
             server_pid=0,
             mutex_name=test_mutex_name,
             close_timeout_seconds=2.0,
@@ -1275,7 +1275,7 @@ class InstallerStub {{
         self.assertIsNotNone(last_b)
         self.assertEqual(last_b["status"], "succeeded")
         self.assertEqual(last_b["exit_code"], 0)
-        self.assertEqual(last_b["installed_version"], "0.3.5")
+        self.assertEqual(last_b["installed_version"], "0.3.6")
         self.assertLessEqual(len(last_b["log_excerpt"].encode("utf-8")), 4096)
         self.assertIn("INNO-TAIL-MARKER-END", last_b["log_excerpt"])
         self.assertFalse(staged_b.exists(), "Installer should be unlinked on exit code 0")
@@ -1291,7 +1291,7 @@ class InstallerStub {{
             staged_c,
             install_root,
             manifest,
-            previous_version="0.3.5",
+            previous_version="0.3.6",
             server_pid=0,
             mutex_name=test_mutex_name,
             close_timeout_seconds=2.0,
@@ -1311,16 +1311,16 @@ class InstallerStub {{
         self.assertIn("INNO-TAIL-MARKER-END", last_c["log_excerpt"])
 
     def test_standalone_installer_honesty_and_busy_guard(self):
-        installer_bytes = b"MZ-standalone-installer-0.3.6"
-        installer_src = self.root / "ForensicDGP_Setup-0.3.6.exe"
+        installer_bytes = b"MZ-standalone-installer-0.3.7"
+        installer_src = self.root / "ForensicDGP_Setup-0.3.7.exe"
         installer_src.write_bytes(installer_bytes)
 
         manifest_path = self.root / "manifest.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
-                "filename": "ForensicDGP_Setup-0.3.6.exe",
+                "version": "0.3.7",
+                "filename": "ForensicDGP_Setup-0.3.7.exe",
                 "bytes": len(installer_bytes),
                 "sha256": _sha256_bytes(installer_bytes),
                 "downloadUrl": installer_src.as_uri(),
@@ -1378,7 +1378,7 @@ class InstallerStub {{
         install_root = self.root / "Forensic DGP"
         install_root.mkdir()
         (install_root / "ForensicDGP.exe").write_bytes(b"MZ-stub")
-        (install_root / "release.json").write_text(json.dumps({"version": "0.3.5"}), encoding="utf-8")
+        (install_root / "release.json").write_text(json.dumps({"version": "0.3.6"}), encoding="utf-8")
         os.environ["DGP_INSTALL_ROOT"] = str(install_root)
 
         self.assertTrue(controller.LOCK.acquire(blocking=False))
@@ -1439,7 +1439,7 @@ class InstallerStub {{
                     good_zip,
                     target_dir,
                     self.root / "version.json",
-                    '{"version":"0.3.6"}\n',
+                    '{"version":"0.3.7"}\n',
                 )
 
         self.assertTrue((target_dir / "OLD.txt").is_file())
@@ -1545,7 +1545,7 @@ class InstallerStub {{
         bad_ipv6_manifest.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
+                "version": "0.3.7",
                 "bytes": 100,
                 "sha256": "a" * 64,
                 "downloadUrl": "https://[::1/pkg.exe",
@@ -1646,7 +1646,7 @@ class InstallerStub {{
         self.assertIn("\u201b\u201b", quoted)
         self.assertIn("''", quoted)
 
-        unicode_installer = self.root / "O\u2019Connor" / "ForensicDGP_Setup-0.3.6.exe"
+        unicode_installer = self.root / "O\u2019Connor" / "ForensicDGP_Setup-0.3.7.exe"
         unicode_cfg = self.root / "O\u2019Connor" / "handoff-test.json"
         script_text = updater._build_handoff_script(unicode_installer, unicode_cfg)
         self.assertIn("$appClosed = $true", script_text)
@@ -1684,7 +1684,7 @@ class InstallerStub {{
                 if self.path == "/release.json":
                     raw = json.dumps({
                         "schema": 1,
-                        "version": "0.3.6",
+                        "version": "0.3.7",
                         "bytes": len(payload),
                         "sha256": payload_sha,
                         "downloadUrl": f"http://127.0.0.1:{self.server.server_address[1]}/pkg.exe",
@@ -1726,7 +1726,7 @@ class InstallerStub {{
         try:
             os.environ["DGP_UPDATE_MANIFEST_URL"] = f"http://127.0.0.1:{port}/release.json"
             manifest = {
-                "version": "0.3.6",
+                "version": "0.3.7",
                 "sha256": payload_sha,
                 "bytes": len(payload),
                 "download_url": f"http://127.0.0.1:{port}/pkg.exe",
@@ -1739,7 +1739,7 @@ class InstallerStub {{
             for kind in ("bad_cr_order", "bad_cr_total"):
                 part_path.write_bytes(payload[:100])
                 part_meta.write_text(
-                    json.dumps({"version": "0.3.6", "sha256": payload_sha, "expected_bytes": len(payload), "etag": None}),
+                    json.dumps({"version": "0.3.7", "sha256": payload_sha, "expected_bytes": len(payload), "etag": None}),
                     encoding="utf-8",
                 )
                 srv_mode["kind"] = kind
@@ -1802,15 +1802,15 @@ class InstallerStub {{
         install_root = self.root / "Forensic DGP"
         install_root.mkdir(exist_ok=True)
         (install_root / "ForensicDGP.exe").write_bytes(b"MZ-stub")
-        (install_root / "release.json").write_text(json.dumps({"version": "0.3.5"}), encoding="utf-8")
-        pkg_src = self.root / "ForensicDGP_Setup-0.3.6.exe"
+        (install_root / "release.json").write_text(json.dumps({"version": "0.3.6"}), encoding="utf-8")
+        pkg_src = self.root / "ForensicDGP_Setup-0.3.7.exe"
         pkg_src.write_bytes(payload)
         manifest_path = self.root / "cancel_manifest.json"
         manifest_path.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.6",
-                "filename": "ForensicDGP_Setup-0.3.6.exe",
+                "version": "0.3.7",
+                "filename": "ForensicDGP_Setup-0.3.7.exe",
                 "bytes": len(payload),
                 "sha256": payload_sha,
                 "downloadUrl": pkg_src.as_uri(),
@@ -1862,9 +1862,9 @@ class InstallerStub {{
         bad_manifest.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.5",
+                "version": "0.3.6",
                 "sha256": "not-a-valid-sha256; rm -rf /",
-                "downloadUrl": "https://github.com/org/repo/releases/download/v0.3.5/setup.exe",
+                "downloadUrl": "https://github.com/org/repo/releases/download/v0.3.6/setup.exe",
             }),
             encoding="utf-8",
         )
@@ -1878,10 +1878,10 @@ class InstallerStub {{
         bidi_manifest.write_text(
             json.dumps({
                 "schema": 1,
-                "version": "0.3.5",
+                "version": "0.3.6",
                 "sha256": "a" * 64,
                 "filename": "Setup\u202eexe.png\x00\n",
-                "downloadUrl": "https://github.com/org/repo/releases/download/v0.3.5/setup.exe",
+                "downloadUrl": "https://github.com/org/repo/releases/download/v0.3.6/setup.exe",
             }),
             encoding="utf-8",
         )

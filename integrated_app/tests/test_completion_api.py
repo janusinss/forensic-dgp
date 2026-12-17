@@ -231,6 +231,106 @@ class CompletionAPITests(unittest.TestCase):
             self.assertNotIn(b'R1 changes', archive.read('README.txt'))
         self.assertIsNone(api.SESSIONS[ident]['review'])
 
+    def test_full_background_prepare_propose_review_generate_and_tamper_rejection(self):
+        """Step 5 admits server-pinned full_background_result, preserves outside-mask pixels bit-exact, rejects 1-byte tamper, and returns JSON 500 on unexpected errors."""
+        from fastapi import HTTPException
+        from implementation.completion_runtime import model_contract
+
+        self.assertEqual(api.MAX_RECEIPT, 128 * 1024**2)
+
+        uploaded, original, selected, iso_arr, observed, metadata = self.prepared_padding_fixture()
+        full_bg_arr = iso_arr.copy()
+        full_bg_arr[observed] = np.clip(full_bg_arr[observed].astype(np.int16) + 17, 0, 255).astype(np.uint8)
+        iso_png = api.png(iso_arr)
+        full_bg_png = api.png(full_bg_arr)
+        self.assertNotEqual(api.sha(iso_png), api.sha(full_bg_png))
+
+        metadata['result_file_sha256'] = api.sha(iso_png)
+        response = {
+            'metadata': metadata,
+            'original_input': api.restoration.url(original),
+            'prepared_input': api.restoration.url(selected),
+            'result': api.restoration.url(iso_png),
+            'full_background_result': api.restoration.url(full_bg_png),
+        }
+        api.admit_restoration(api.canonical(response))
+
+        # 1-byte tampered PNG must be rejected.
+        tampered = bytearray(full_bg_png)
+        tampered[-1] ^= 0x01
+        with self.assertRaisesRegex(ValueError, 'original or restoration result changed'):
+            api.prepare(uploaded, bytes(tampered), api.canonical(metadata))
+
+        # Admitted full_background_result (sha == context_pin) succeeds through prepare -> propose -> review -> generate.
+        prep = api.prepare(uploaded, full_bg_png, api.canonical(metadata))
+        sid = prep['session_id']
+        self.assertEqual(prep['input_png'], api.restoration.url(full_bg_png))
+        self.assertEqual(api.SESSIONS[sid]['input_source_name'], 'restoration-full-bg.png')
+
+        mask_arr = np.zeros((256, 256), dtype=np.uint8)
+        ys, xs = np.where(observed)
+        y0, y1 = int(ys.min()) + 20, int(ys.min()) + 60
+        x0, x1 = int(xs.min()) + 20, int(xs.min()) + 60
+        mask_arr[y0:y1, x0:x1] = 255
+        mask_png = api.png(mask_arr)
+
+        with patch('implementation.automatic_covering._load_onnx_sessions', return_value=object()), \
+             patch('implementation.covering_detector.predict_in_process_v2', return_value=np.zeros((256, 256), dtype=np.float32)), \
+             patch('implementation.automatic_covering.detect_face_covering', return_value=(mask_arr, {'covered': True})):
+            proposed = api.propose(sid)
+        self.assertEqual(proposed['metadata']['proposed_mask_pixels'], int((mask_arr > 0).sum()))
+
+        reviewed = api.review(sid, mask_png, proposed['proposal_id'])
+        out_dir = Path(self.temp.name) / 'full-bg-gen-out'
+        out_dir.mkdir()
+        out_arr = full_bg_arr.copy()
+        out_arr[mask_arr > 0] = (145, 118, 102)
+        out_f = out_arr.astype(np.float32) / np.float32(255.0)
+        out_rep = np.rint(out_f * np.float32(255.0)).clip(0, 255).astype(np.uint8)
+        out_rep[mask_arr == 0] = full_bg_arr[mask_arr == 0]
+        out_png = api.png(out_rep)
+        (out_dir / 'completion.png').write_bytes(out_png)
+        np.save(out_dir / 'raw.npy', out_f, allow_pickle=False)
+        np.savez_compressed(
+            out_dir / 'stages.npz',
+            input_rgb=full_bg_arr,
+            removal_mask=(mask_arr // 255).astype(np.uint8),
+            completed_rgb=out_f,
+            output_rgb=out_rep,
+        )
+        comp_meta = {
+            **model_contract(),
+            'neural_calls': 1,
+            'output_pins': {},
+            'source_pins': {
+                'input': {'sha256': api.sha(full_bg_png)},
+                'mask': {'sha256': api.sha(mask_png)},
+            },
+        }
+        comp_res = {
+            'png_path': str(out_dir / 'completion.png'),
+            'raw_path': str(out_dir / 'raw.npy'),
+            'stages_path': str(out_dir / 'stages.npz'),
+            'metadata': comp_meta,
+        }
+        (out_dir / 'receipt.json').write_bytes(api.canonical(comp_meta))
+        with patch.object(api, 'run_worker', return_value=(out_dir, comp_res, {'seconds': 0.03, 'active_owned_processes': 0})):
+            generated = api.generate(sid, mask_png, reviewed['review_id'], True, True, proposed['proposal_id'])
+
+        final_rgb = api.read_png(base64.b64decode(generated['result_png'].split(',', 1)[1]), 'RGB')
+        outside_mask_changed_bytes = int(np.count_nonzero(final_rgb[mask_arr == 0] != full_bg_arr[mask_arr == 0]))
+        self.assertEqual(outside_mask_changed_bytes, 0)
+        self.assertEqual(generated['metadata']['outside_reviewed_support_exact_to'], 'restoration-full-bg.png')
+
+        # Unhandled unexpected exception in api.invoke() raises JSON HTTP 500.
+        def _unexpected():
+            raise KeyError('unexpected_key')
+
+        with self.assertRaises(HTTPException) as exc_ctx:
+            api.invoke(_unexpected)
+        self.assertEqual(exc_ctx.exception.status_code, 500)
+        self.assertIn('unexpected processing error', exc_ctx.exception.detail.lower())
+
     def _test_images_dir(self):
         here = Path(__file__).resolve()
         for parent in (here.parents[1], here.parents[2], *here.parents[3:]):
@@ -785,11 +885,26 @@ class CompletionAPITests(unittest.TestCase):
         api.admit_restoration(api.canonical(resp))
         sid = api.prepare(canvas_raw, canvas_raw, api.canonical(meta))['session_id']
 
-        # Fast in-process ONNX path must NOT invoke run_worker('detector').
-        with patch.object(api, 'run_worker', side_effect=AssertionError('subprocess must be skipped')) as worker:
+        # Fast in-process ONNX + ResUNetV2 path must NOT invoke run_worker('detector').
+        from implementation import covering_detector as cd
+        v2_prob = np.zeros((256, 256), dtype=np.float32)
+        v2_prob[140:205, 86:170] = 0.90
+        with patch.object(cd, 'predict_in_process_v2', return_value=v2_prob), \
+             patch.object(api, 'run_worker', side_effect=AssertionError('subprocess must be skipped')) as worker:
+            proposal_v2 = api.propose(sid)
+            worker.assert_not_called()
+        self.assertTrue(proposal_v2['metadata'].get('subprocess_skipped'))
+        self.assertTrue(proposal_v2['metadata'].get('learned_v2_active'))
+        self.assertEqual(proposal_v2['metadata'].get('detector_backend'), 'onnx_plus_resunet_v2_in_process')
+        self.assertGreater(proposal_v2['metadata']['proposed_mask_pixels'], 1500)
+
+        # Fast in-process ONNX-only path when ResUNetV2 is unavailable must NOT invoke run_worker('detector').
+        with patch.object(cd, 'predict_in_process_v2', return_value=None), \
+             patch.object(api, 'run_worker', side_effect=AssertionError('subprocess must be skipped')) as worker:
             proposal = api.propose(sid)
             worker.assert_not_called()
         self.assertTrue(proposal['metadata'].get('subprocess_skipped'))
+        self.assertFalse(proposal['metadata'].get('learned_v2_active'))
         self.assertEqual(proposal['metadata'].get('detector_backend'), 'onnx_in_process_fast_path')
         self.assertGreater(proposal['metadata']['proposed_mask_pixels'], 1500)
 

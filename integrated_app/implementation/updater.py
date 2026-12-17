@@ -30,7 +30,7 @@ from .setup_models import ROOT
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "0.3.5"
+APP_VERSION = "0.3.6"
 DEFAULT_MANIFEST_URL = "https://forensic-dgp.pages.dev/release.json"
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_PACKAGE_BYTES = 2 * 1024**3

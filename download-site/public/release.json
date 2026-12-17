@@ -1,12 +1,12 @@
 {
   "schema": 1,
-  "version": "0.3.5",
-  "filename": "ForensicDGP_Setup-0.3.5.exe",
-  "bytes": 1370614859,
-  "sha256": "18282c6425264fe5c7d6f9094ee991d7bb03b04494a1289d487670d37313524e",
+  "version": "0.3.6",
+  "filename": "ForensicDGP_Setup-0.3.6.exe",
+  "bytes": 1375663632,
+  "sha256": "1d8c226cf05636818a1f4322ec51579b19dc2f76290f69aad3a9b3e92110db22",
   "signed": false,
   "preview": true,
-  "downloadUrl": "https://github.com/janusinss/forensic-dgp-downloads/releases/download/v0.3.5/ForensicDGP_Setup-0.3.5.exe",
-  "checksumUrl": "/downloads/ForensicDGP_Setup-0.3.5.exe.sha256",
+  "downloadUrl": "https://github.com/janusinss/forensic-dgp-downloads/releases/download/v0.3.6/ForensicDGP_Setup-0.3.6.exe",
+  "checksumUrl": "/downloads/ForensicDGP_Setup-0.3.6.exe.sha256",
   "offline": true
 }

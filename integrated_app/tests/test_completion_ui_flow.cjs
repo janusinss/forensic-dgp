@@ -64,6 +64,7 @@ class MockNode {
       putImageData() {},
     };
   }
+  toDataURL() { return this._canvasDataUrl || ''; }
   async decode() {}
 }
 
@@ -121,6 +122,10 @@ function buildCompletionHarness({ fetchImpl, locationObj = undefined }) {
     }
   };
 
+  const wizardNavButtons = [new MockNode('button', 'wizard-back-btn')];
+  wizardNavButtons[0].dataset = { nav: 'completion-paint', wizardNav: '' };
+  elements.set('wizard-back-btn', wizardNavButtons[0]);
+
   const windowListeners = new Map();
   const sandbox = {
     window: {
@@ -137,7 +142,11 @@ function buildCompletionHarness({ fetchImpl, locationObj = undefined }) {
     document: {
       title: '',
       getElementById: byId,
-      querySelectorAll: sel => sel === '.work-screen' ? screens : [],
+      querySelectorAll: sel => {
+        if (sel === '.work-screen') return screens;
+        if (sel === '#completion-stage button[data-wizard-nav]') return wizardNavButtons;
+        return [];
+      },
       createElement: tag => new MockNode(tag),
       addEventListener(type, fn) {
         if (!windowListeners.has(`doc:${type}`)) windowListeners.set(`doc:${type}`, []);
@@ -188,11 +197,15 @@ function buildCompletionHarness({ fetchImpl, locationObj = undefined }) {
   return { sandbox, byId, screens };
 }
 
-test('implementation.html exposes Edit removal area and bumps cache-busting query versions', () => {
+test('implementation.html exposes Auto-detect, Edit removal area, dynamic mask caption, and bumps cache-busting query versions', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'templates', 'implementation.html'), 'utf8');
+  assert.match(html, /<button id="completion-propose" class="tool-btn" type="button">Auto-detect<\/button>/);
   assert.match(html, /<button id="completion-edit-mask" class="tool-btn" type="button" data-nav="completion-paint" data-wizard-nav>Edit removal area<\/button>/);
-  assert.match(html, /\/static\/implementation\.js\?v=5\d+/);
-  assert.match(html, /\/static\/completion\.js\?v=17/);
+  assert.match(html, /<figcaption id="completion-result-mask-heading">Auto-detected mask<\/figcaption>/);
+  assert.match(html, /\/static\/implementation\.js\?v=55/);
+  assert.match(html, /\/static\/completion\.js\?v=20/);
+  assert.match(html, /\/static\/viewport-workbench\.js\?v=25/);
+  assert.match(html, /\/static\/restoration_reference\.js\?v=10/);
 });
 
 test('completion.js short-circuits 0-pixel proposals to manual editor and forwards proposal_id on manual edits', async () => {
@@ -438,7 +451,9 @@ test('completion.js accepts multi-pass neural_calls 1..3 for non-empty masks and
     return { byId };
   }
 
-  for (const validCalls of [2, 3]) {
+  const validCallCounts = [2, 3];
+  assert.ok(validCallCounts.length > 0);
+  for (const validCalls of validCallCounts) {
     const { byId } = await runCompletionCase({
       hasMask: true,
       generatePayload: { neural_calls: validCalls, metadata: { neural_calls: validCalls, seconds: 4.2 } },
@@ -448,12 +463,14 @@ test('completion.js accepts multi-pass neural_calls 1..3 for non-empty masks and
     assert.match(byId('completion-summary').textContent, /outside the selected area is unchanged/i);
   }
 
-  for (const badPayload of [
+  const badPayloads = [
     { neural_calls: 0, metadata: { neural_calls: 0, seconds: 1.0 } },
     { neural_calls: 4, metadata: { neural_calls: 4, seconds: 1.0 } },
     { neural_calls: 1.5, metadata: { neural_calls: 1.5, seconds: 1.0 } },
     { neural_calls: 2, metadata: { neural_calls: 3, seconds: 1.0 } },
-  ]) {
+  ];
+  assert.ok(badPayloads.length > 0);
+  for (const badPayload of badPayloads) {
     const { byId } = await runCompletionCase({ hasMask: true, generatePayload: badPayload });
     assert.match(byId('completion-error').textContent, /did not match the selected area/i);
     assert.equal(byId('completion-result-section').classList.contains('hidden'), true);
@@ -465,4 +482,107 @@ test('completion.js accepts multi-pass neural_calls 1..3 for non-empty masks and
   });
   assert.match(emptyReject('completion-error').textContent, /did not match the selected area/i);
   assert.equal(emptyReject('completion-result-section').classList.contains('hidden'), true);
+});
+
+test('Step 5 #completion-propose re-runs /propose with Undo, disables wizard nav while busy, recovers 422 to paint, shows overlay preview, and updates mask caption', async () => {
+  const PNG_INPUT = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const PNG_RESTORED = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const PNG_OVERLAY = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==';
+  const ZIP_EVIDENCE = 'data:application/zip;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==';
+  const SESSION_ID = 'a'.repeat(32);
+  const PROPOSAL_1 = '1'.repeat(32);
+  const PROPOSAL_2 = '2'.repeat(32);
+  const REVIEW_ID = '3'.repeat(32);
+
+  let proposeCount = 0;
+  let reviewShouldFail = true;
+  let wizardNavDisabledDuringPropose = false;
+  const calls = [];
+
+  const { sandbox, byId, screens } = buildCompletionHarness({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, form: init?.body });
+      if (url === '/face/completion/prepare') {
+        return { ok: true, json: async () => ({ session_id: SESSION_ID, bounds: [0, 0, 256, 256], input_png: PNG_RESTORED }) };
+      }
+      if (url === '/face/completion/propose') {
+        proposeCount++;
+        wizardNavDisabledDuringPropose = byId('wizard-back-btn').disabled;
+        const pid = proposeCount === 1 ? PROPOSAL_1 : PROPOSAL_2;
+        return { ok: true, json: async () => ({ proposal_id: pid, proposal_png: PNG_RESTORED, metadata: { proposed_mask_pixels: 900 } }) };
+      }
+      if (url === '/face/completion/review') {
+        if (reviewShouldFail) {
+          return { ok: false, json: async () => ({ detail: 'Too little visible face remains.' }) };
+        }
+        const blob = init.body.get('mask');
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const maskUrl = 'data:image/png;base64,' + buf.toString('base64');
+        return { ok: true, json: async () => ({ review_id: REVIEW_ID, mask_png: maskUrl, visibility: { rejected: false } }) };
+      }
+      if (url === '/face/completion/generate') {
+        const blob = init.body.get('mask');
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const maskUrl = 'data:image/png;base64,' + buf.toString('base64');
+        return {
+          ok: true,
+          json: async () => ({
+            result_png: PNG_RESTORED,
+            mask_png: maskUrl,
+            bundle: ZIP_EVIDENCE,
+            neural_calls: 0,
+            metadata: { seconds: 0.5, source: 'assisted_corrected' },
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  byId('completion-editor')._canvasDataUrl = PNG_OVERLAY;
+  byId('brush-result-output').setAttribute('src', PNG_RESTORED);
+
+  const detail = {
+    originalFile: new sandbox.File(['orig'], 'face.png', { type: 'image/png' }),
+    result: {
+      original_input: PNG_INPUT,
+      result: PNG_RESTORED,
+      metadata: { selection: 'preconditioned_v34_codeformer', geometry: { observed_bounds_256: [0, 0, 256, 256] } },
+    },
+  };
+  sandbox.window.dispatchEvent(new sandbox.CustomEvent('restoration:completed', { detail }));
+
+  // 1) #completion-start fails at /review (422) after /propose -> recovers to completion-paint (NOT result)
+  await byId('completion-start').dispatchEvent({ type: 'click' });
+  assert.equal(wizardNavDisabledDuringPropose, true, 'wizard nav buttons must be disabled while busy');
+  assert.equal(byId('wizard-back-btn').disabled, false, 'wizard nav buttons must re-enable after settle');
+  assert.equal(byId('completion-editor-section').classList.contains('hidden'), false);
+  const paintScreen = screens.find(s => s.dataset.screen === 'completion-paint');
+  assert.equal(paintScreen.classList.contains('is-active'), true, '422 on /review after /propose should route to completion-paint');
+  assert.match(byId('completion-error').textContent, /Too much of the face is hidden/i);
+
+  // 2) Standalone #completion-propose reuses active session, enables Undo, and does NOT auto-trigger /review or /generate
+  const callsBeforePropose = calls.length;
+  await byId('completion-propose').dispatchEvent({ type: 'click' });
+  assert.deepEqual(calls.slice(callsBeforePropose).map(c => c.url), ['/face/completion/propose']);
+  assert.equal(calls[calls.length - 1].form.get('session_id'), SESSION_ID);
+  assert.equal(byId('completion-undo').disabled, false, 'Undo must be enabled after standalone Auto-detect');
+  assert.match(byId('completion-progress').textContent, /Auto-detected a covered area/i);
+
+  // Undo restores previous mask cleanly
+  await byId('completion-undo').dispatchEvent({ type: 'click' });
+  assert.match(byId('completion-progress').textContent, /undone/i);
+
+  // 3) Navigating to completion-confirm renders #completion-editor overlay data URL into #completion-confirm-preview
+  sandbox.window.dispatchEvent(new sandbox.Event('completion:generating'));
+  assert.equal(byId('completion-confirm-preview').getAttribute('src'), PNG_OVERLAY);
+
+  // 4) Manual review + generate with source='assisted_corrected' sets middle caption to 'Edited removal mask'
+  reviewShouldFail = false;
+  byId('completion-mask-confirm').checked = true;
+  await byId('completion-mask-confirm').dispatchEvent({ type: 'change' });
+  byId('completion-visible-confirm').checked = true;
+  await byId('completion-visible-confirm').dispatchEvent({ type: 'change' });
+  await byId('completion-generate').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-result-mask-heading').textContent, 'Edited removal mask');
 });
