@@ -360,22 +360,31 @@ class MultiFrameQueueTests(unittest.TestCase):
         self.assertGreater(sc_aligned, sc_roll)
         self.assertGreater(sc_roll, sc_fallback)
 
-        # Verify multi-item Audit ZIP structure, timestamps, operating conditions, and SHA-256 manifest.
+        # Verify compact multi-item Audit ZIP structure, single comparison table, timestamps, and SHA-256 manifest.
         zbytes, zname = qa.QUEUE_MANAGER.build_run_bundle(run_id)
         self.assertTrue(zname.endswith(".zip"))
         with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
             names = set(zf.namelist())
             self.assertIn("manifest.json", names)
+            self.assertIn("comparison_table.png", names)
+            self.assertFalse(any(n.startswith("survey_ready/") for n in names))
+            self.assertFalse(any(n.startswith("contact_sheets/") for n in names))
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             self.assertEqual(manifest["policy"], "forensic-dgp-multi-frame-audit-v1")
+            self.assertEqual(manifest["layout"], "compact-v2")
+            self.assertEqual(manifest["comparison_table"], "comparison_table.png")
             self.assertEqual(manifest["completed_count"], 3)
             self.assertEqual(manifest["best_item_id"], opt_item_id)
             self.assertEqual([it["timestamp_sec"] for it in manifest["items"]], [1.5, 4.2, 8.9])
             self.assertEqual([it["frame_index"] for it in manifest["items"]], [1, 2, 3])
+            restored_pngs = sorted(n for n in names if n.startswith("restored/") and n.endswith(".png"))
+            self.assertEqual(len(restored_pngs), 3)
+            self.assertTrue(any(n.endswith("_BEST.png") for n in restored_pngs))
             for it in manifest["items"]:
                 self.assertIn("operating_condition", it)
-                for req_file in ("original-native.png", "original-256.png", "prepared-256.png", "result.png", "restoration.json"):
-                    self.assertIn(req_file, it["files"])
+                for req_key in ("restored", "before", "prepared", "record"):
+                    self.assertIn(req_key, it["files"])
+                    self.assertIn(it["files"][req_key]["path"], names)
             for arc, pin in manifest["sha256_manifest"].items():
                 self.assertIn(arc, names)
                 raw = zf.read(arc)
@@ -462,13 +471,13 @@ class MultiFrameQueueTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(zip_resp.body), "r") as zf:
             names = set(zf.namelist())
             self.assertIn("manifest.json", names)
-            self.assertIn("contact_sheets/page_01.png", names)
+            self.assertIn("comparison_table.png", names)
             self.assertIn("diagnostic_summary.md", names)
             self.assertIn("diagnostic_summary.csv", names)
-            self.assertIn("survey_ready/item_01/before.png", names)
-            self.assertIn("survey_ready/item_01/after.png", names)
-            self.assertIn("survey_ready/item_01/prepared.png", names)
-            self.assertIn("survey_ready/item_01/case.json", names)
+            self.assertTrue(any(n.startswith("restored/01_") and n.endswith(".png") for n in names))
+            self.assertTrue(any(n.startswith("audit/01_") and n.endswith("/before.png") for n in names))
+            self.assertTrue(any(n.startswith("audit/01_") and n.endswith("/prepared.png") for n in names))
+            self.assertTrue(any(n.startswith("audit/01_") and n.endswith("/record.json") for n in names))
 
     def test_high_res_full_frame_ingestion_exif_and_diagonal_moire(self):
         # 1) Isolated crop decode_original MUST still reject > 1600px side!
@@ -593,12 +602,14 @@ class MultiFrameQueueTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
             names = set(zf.namelist())
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-            self.assertIn("contact_sheets/page_01.png", names)
+            self.assertIn("comparison_table.png", names)
             self.assertIn("diagnostic_summary.md", names)
             self.assertIn("diagnostic_summary.csv", names)
+            self.assertFalse(any(n.startswith("survey_ready/") for n in names))
+            self.assertFalse(any(n.startswith("contact_sheets/") for n in names))
 
-            # Verify contact sheet is a valid high-legibility PNG image.
-            with Image.open(io.BytesIO(zf.read("contact_sheets/page_01.png"))) as cs_im:
+            # Verify single comparison table is a valid high-legibility PNG image.
+            with Image.open(io.BytesIO(zf.read("comparison_table.png"))) as cs_im:
                 self.assertGreaterEqual(cs_im.width, 800)
                 self.assertGreaterEqual(cs_im.height, 400)
 
@@ -615,12 +626,17 @@ class MultiFrameQueueTests(unittest.TestCase):
             csv_lines = zf.read("diagnostic_summary.csv").decode("utf-8").strip().splitlines()
             self.assertEqual(len(csv_lines), 4)
 
-            # Verify survey_ready/item_01..03 artifacts and pre-filled case.json.
-            for idx in (1, 2, 3):
-                for req in ("before.png", "after.png", "prepared.png", "case.json"):
-                    self.assertIn(f"survey_ready/item_{idx:02d}/{req}", names)
-            c1 = json.loads(zf.read("survey_ready/item_01/case.json").decode("utf-8"))
-            c2 = json.loads(zf.read("survey_ready/item_02/case.json").decode("utf-8"))
+            # Verify compact restored/ + audit/01..03/ artifacts and consolidated record.json.
+            restored_files = sorted(n for n in names if n.startswith("restored/") and n.endswith(".png"))
+            self.assertEqual(len(restored_files), 3)
+            self.assertTrue(any(n.endswith("_BEST.png") for n in restored_files))
+            records = []
+            for it in manifest["items"]:
+                for req in ("restored", "before", "prepared", "record"):
+                    self.assertIn(req, it["files"])
+                    self.assertIn(it["files"][req]["path"], names)
+                records.append(json.loads(zf.read(it["files"]["record"]["path"]).decode("utf-8")))
+            c1, c2 = records[0], records[1]
             self.assertEqual(c1["source_filename"], "cctv_sharp_01.png")
             self.assertEqual(c2["source_filename"], "cctv_tiny_02.png")
             self.assertEqual(c2["group"], "out_of_scope")
@@ -739,6 +755,115 @@ class MultiFrameQueueTests(unittest.TestCase):
         }
         self.assertGreater(qa.compute_best_frame_score(item24_like), qa.compute_best_frame_score(item01_like))
         self.assertGreater(qa.compute_best_frame_score(item24_like), qa.compute_best_frame_score(missing_feat_item))
+
+    def test_multi_filter_per_face_queue_and_crop_token_prep_preview(self):
+        import asyncio
+        import csv
+
+        face_bytes = encode_png(_sharp_face(160, 160, 17))
+        staged = qa.QUEUE_MANAGER.stage_crop(
+            face_bytes,
+            source_type="picture",
+            source_filename="cctv_face.png",
+            face_label="Face 1",
+            subject_group="Suspect A",
+        )
+        tok = staged["crop_token"]
+
+        # 1) /face/restoration/prep-preview accepts staged crop_token with 0 neural calls
+        prev_auto = asyncio.run(
+            controller.prep_preview(
+                file=None,
+                crop_token=tok,
+                prep_preset="auto",
+                prep_strength=3.0,
+            )
+        )
+        self.assertEqual(prev_auto["neural_calls"], 0)
+        self.assertTrue(prev_auto["original_preview"].startswith("data:image/png;base64,"))
+        self.assertTrue(prev_auto["prepared_preview"].startswith("data:image/png;base64,"))
+
+        prev_pix = asyncio.run(
+            controller.prep_preview(
+                file=None,
+                crop_token=tok,
+                prep_preset="pixelate_degrid",
+                prep_strength=4.0,
+            )
+        )
+        self.assertEqual(prev_pix["neural_calls"], 0)
+        self.assertEqual(prev_pix["preset"], "pixelate_degrid")
+        self.assertAlmostEqual(prev_pix["strength"], 4.0, places=1)
+
+        # 2) Enqueue 2 different Preparation filters for the SAME staged crop_token
+        seen_calls = []
+        orig_exec = controller._execute_restore_pipeline
+
+        def _spy_exec(**kwargs):
+            seen_calls.append((kwargs.get("prep_preset"), kwargs.get("prep_strength")))
+            return orig_exec(**kwargs)
+
+        with (
+            mock.patch.object(controller, "one_forward", side_effect=_make_fast_forward()),
+            mock.patch.object(controller, "_execute_restore_pipeline", side_effect=_spy_exec),
+        ):
+            run = qa.QUEUE_MANAGER.enqueue_items(
+                qa.EnqueueRequest(
+                    items=[
+                        qa.EnqueueItemSpec(
+                            crop_token=tok,
+                            face_label="Face 1 · Auto",
+                            subject_group="Suspect A",
+                            prep_preset="auto",
+                            prep_strength=3.0,
+                        ),
+                        qa.EnqueueItemSpec(
+                            crop_token=tok,
+                            face_label="Face 1 · Pixelate + Smooth (4.0)",
+                            subject_group="Suspect A",
+                            prep_preset="pixelate_degrid",
+                            prep_strength=4.0,
+                        ),
+                    ],
+                    restoration="auto",
+                    preparation_mode="automatic",
+                    include_bundle=False,
+                    prep_preset="auto",
+                    prep_strength=3.0,
+                )
+            )
+            self.assertTrue(qa.QUEUE_MANAGER.wait_until_idle(timeout=15.0))
+
+        self.assertEqual(seen_calls, [("auto", 3.0), ("pixelate_degrid", 4.0)])
+        snap = qa.QUEUE_MANAGER.get_run_status(run["run_id"], include_results=False)
+        self.assertEqual(snap["status"], "done")
+        self.assertEqual(snap["completed_count"], 2)
+        self.assertEqual([it["prep_preset"] for it in snap["items"]], ["auto", "pixelate_degrid"])
+        self.assertEqual([it["prep_strength"] for it in snap["items"]], [3.0, 4.0])
+        self.assertTrue(all(it["prep_preset_label"] for it in snap["items"]))
+
+        item2 = qa.QUEUE_MANAGER.get_item_result(run["run_id"], snap["items"][1]["item_id"])
+        self.assertEqual(item2["prep_preset"], "pixelate_degrid")
+        self.assertAlmostEqual(item2["prep_strength"], 4.0, places=1)
+        self.assertEqual(item2["result"]["metadata"]["automatic_preparation"]["route"], "operator_prep_preset")
+
+        # 3) Compact multi-item audit ZIP contains single horizontal comparison_table.png, restored/, & diagnostic_summary.csv
+        zip_bytes, _ = qa.QUEUE_MANAGER.build_run_bundle(run["run_id"])
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("diagnostic_summary.csv", names)
+            self.assertIn("comparison_table.png", names)
+            self.assertFalse(any(n.startswith("contact_sheets/") for n in names))
+            self.assertFalse(any(n.startswith("survey_ready/") for n in names))
+            restored_pngs = [n for n in names if n.startswith("restored/") and n.endswith(".png")]
+            self.assertEqual(len(restored_pngs), 2)
+            with Image.open(io.BytesIO(zf.read("comparison_table.png"))) as tbl_im:
+                # 1 Original column + 2 filter columns => horizontal comparison table (>= 800 px wide)
+                self.assertGreaterEqual(tbl_im.width, 800)
+                self.assertGreaterEqual(tbl_im.height, 600)
+            rows = list(csv.DictReader(io.StringIO(zf.read("diagnostic_summary.csv").decode("utf-8"))))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([r["prep_preset"] for r in rows], ["auto", "pixelate_degrid"])
 
 
 if __name__ == "__main__":

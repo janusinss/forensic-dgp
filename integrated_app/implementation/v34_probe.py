@@ -379,8 +379,8 @@ def choose_closed_loop_mosaic_sigma(
     base_codec = float(base_probe.get("codec_lr", 0.0))
 
     over_smoothed = (
-        base_sharp < 0.50
-        or (base_sharp < 0.70 and base_exp > 0.60 and base_exp > raw_exp + 0.20)
+        base_sharp < 0.80
+        or (base_sharp < 1.10 and base_exp > 0.55 and base_exp > raw_exp + 0.18)
     )
     if not over_smoothed:
         return radius0, base_out, {
@@ -394,13 +394,14 @@ def choose_closed_loop_mosaic_sigma(
         }
 
     # Construct 4 tighter bounded candidates plus baseline (5 total -> one batched forward).
+    scale_256 = float(max(h, w)) / 256.0
     if detected_period is not None and detected_period >= 4.0:
-        min_sigma = max(0.85, 0.24 * float(detected_period))
+        min_sigma = max(0.85, min(0.24 * float(detected_period), 2.5 * scale_256))
     else:
-        min_sigma = max(0.85, 0.36 * radius0)
+        min_sigma = max(0.85, min(0.36 * radius0, 2.5 * scale_256))
     min_sigma = min(min_sigma, radius0 * 0.90)
 
-    multipliers = (0.45, 0.58, 0.72, 0.85)
+    multipliers = (0.28, 0.42, 0.58, 0.75)
     cand_radii: list[float] = []
     for mult in multipliers:
         r_c = round(float(max(min_sigma, radius0 * mult)), 4)
@@ -422,9 +423,11 @@ def choose_closed_loop_mosaic_sigma(
         blur_c = float(pr_c.get("blur", 0.0))
         codec_c = float(pr_c.get("codec_lr", 0.0))
         # Penalty balances dissolving periodic blocks cleanly while preserving sharp_prep >= 0.5
-        # and keeping V3.4 exposure drift minimal.
+        # and strongly rejecting featureless collapse (< 0.45) and V3.4 exposure drift.
         block_pen = 1.6 * blk_c + 0.8 * max(0.0, codec_c - 0.35)
-        smooth_pen = 2.5 * max(0.0, 0.65 - sh_c) / 0.65
+        smooth_pen = 3.0 * max(0.0, 0.75 - sh_c) / 0.75
+        if sh_c < 0.45:
+            smooth_pen += 8.0 * (0.45 - sh_c) / 0.45
         exp_pen = 2.2 * max(0.0, exp_c - max(0.45, raw_exp + 0.12))
         under_blur_pen = 1.4 * max(0.0, 0.75 - blur_c)
         cost = block_pen + smooth_pen + exp_pen + under_blur_pen

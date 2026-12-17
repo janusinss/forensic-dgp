@@ -1682,6 +1682,35 @@ def _refine_mask_p3(
                     actions.append(f"shield_smooth({int(m.sum())}->{int(filled.sum())}px)")
                     m = filled
 
+        # 4. Prune thin upper lateral contour spurs on lower-face coverings (e.g. 3/4-angle cheek spikes).
+        total_px = int(m.sum())
+        if pts106 is not None and total_px >= 1500:
+            lower_frac = float((m & (_YY >= 134)).sum()) / float(total_px)
+            eyes_vis_px = int((np.isin(seg, (4, 5)) & (px >= 0.50) & observed).sum())
+            if lower_frac >= 0.75 and eyes_vis_px >= 30:
+                upper_thin = np.zeros((256, 256), dtype=bool)
+                for y_row in range(0, 134):
+                    row_cnt = int(m[y_row].sum())
+                    if 0 < row_cnt <= 10:
+                        upper_thin[y_row] = m[y_row] & (seg[y_row] != 6)
+                if upper_thin.any():
+                    n_sp, lbl_sp, st_sp, _ = cv2.connectedComponentsWithStats(
+                        upper_thin.astype(np.uint8), connectivity=8
+                    )
+                    spur_drop = np.zeros((256, 256), dtype=bool)
+                    for sp_idx in range(1, n_sp):
+                        sp_area = int(st_sp[sp_idx, cv2.CC_STAT_AREA])
+                        if sp_area <= 250:
+                            sp_comp = lbl_sp == sp_idx
+                            if (
+                                float(px[sp_comp].mean()) >= 0.35
+                                or float((seg[sp_comp] == 0).mean()) >= 0.25
+                            ):
+                                spur_drop |= sp_comp
+                    if spur_drop.any() and int((m & (~spur_drop)).sum()) >= 1200:
+                        m = m & (~spur_drop)
+                        actions.append(f"prune_upper_spur(-{int(spur_drop.sum())}px)")
+
     return m & observed, actions
 
 
@@ -2048,6 +2077,8 @@ def detect_face_covering(
                         & (~ofiq_non_face)
                         & (~(eyes_mask & (px >= 0.55)))
                     )
+                    if pts106 is not None and not is_ofiq_masked_face:
+                        grow_domain &= ~((seg == 0) & (~hull_tight))
                     if not is_ofiq_masked_face and collar_suppress.any():
                         grow_domain &= ~collar_suppress
                     if beard_guard and not (verified_cores & beard_suppress).any():
@@ -2062,6 +2093,8 @@ def detect_face_covering(
                             ofiq_extra |= g_comp
                     if ofiq_extra.any():
                         ofiq_extra = _fill_mask_holes(ofiq_extra) & grow_clip & (~above_eye_guard) & (~ofiq_non_face)
+                        if pts106 is not None and not is_ofiq_masked_face:
+                            ofiq_extra &= ~((seg == 0) & (~hull_tight))
                         if not is_ofiq_masked_face and collar_suppress.any():
                             ofiq_extra &= ~collar_suppress
                         if beard_guard and not (verified_cores & beard_suppress).any():
@@ -2322,10 +2355,13 @@ def evaluate_completion_quality(
             ratio = float(min(le_px, re_px)) / float(max(le_px, re_px))
             if ratio < 0.45:
                 anat_score *= (0.65 + 0.78 * ratio)
+    missing_lower_lips = False
     lower_masked = int((mask_bool & _LOWER_ZONE).sum())
     if lower_masked >= 600:
         nose_ok = int(((seg == 10) & obs).sum()) >= 80
         lips_ok = int((np.isin(seg, (12, 13)) & obs).sum()) >= 60
+        if not lips_ok:
+            missing_lower_lips = True
         if not (nose_ok and lips_ok):
             anat_score = min(anat_score, 52.0 if (nose_ok or lips_ok) else 35.0)
     anatomy = float(np.clip(anat_score, 0.0, 100.0))
@@ -2395,6 +2431,11 @@ def evaluate_completion_quality(
         + 0.12 * texture
     ))
     score = max(0, min(100, score))
+    if missing_lower_lips:
+        score = min(score, 68)
+        mouth_warn = "No clear mouth structure generated inside the masked lower face."
+        if mouth_warn not in warnings:
+            warnings.append(mouth_warn)
     grade = "high" if score >= 78 else ("moderate" if score >= 55 else "low")
     return {
         "score_0_100": score,

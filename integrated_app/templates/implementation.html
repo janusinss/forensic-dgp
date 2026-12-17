@@ -189,6 +189,14 @@
             <input id="step2-prep-strength" type="range" min="0.5" max="8.0" step="0.5" value="3.0">
           </div>
           <p id="step2-prep-summary" class="step2-prep-summary hidden" role="status" aria-live="polite"></p>
+          <div id="step2-prep-variants-bar" class="step2-prep-variants-bar">
+            <div class="step2-prep-variants-actions">
+              <button id="step2-add-filter-variant" class="tool-btn step2-add-filter-btn" type="button">+ Add filter to outputs</button>
+              <button id="step2-clear-filter-variants" class="text-btn hidden" type="button">Clear list</button>
+            </div>
+            <div id="step2-prep-variants" class="step2-prep-variants hidden" role="list" aria-label="Selected preparation filters per face"></div>
+            <p id="step2-prep-variants-note" class="field-hint step2-prep-variants-note hidden" role="status" aria-live="polite"></p>
+          </div>
         </div>
         <div id="step2-prefilter-card" class="step2-prefilter-card hidden" role="region" aria-label="Detected periodic line filter">
           <span id="step2-prefilter-badge" class="prefilter-badge" role="status" aria-live="polite"></span>
@@ -257,23 +265,6 @@
   <section class="work-screen result-screen" data-screen="result" aria-labelledby="restoration-results-heading">
     <div class="work-controls">
       <div class="work-heading"><span class="work-kicker">RESTORATION / REVIEW</span><h1 id="restoration-results-heading">Review the result</h1><p>Compare the picture before and after restoration.</p></div>
-      <p id="brush-result-summary" class="work-note hidden"></p>
-      <p class="field-hint">Image diagnostics describe changes in appearance. A paired benchmark requires a clean reference.</p>
-      <div id="brush-result-downloads" class="hidden"><a id="brush-result-bundle" class="tool-btn" download="restoration-review-files.zip">Download review files (ZIP)</a><a id="brush-result-multi-bundle" class="tool-btn hidden" download="restoration-multi-frame-audit.zip">Download All Review Files (ZIP)</a></div>
-      <div id="brush-full-picture-result" class="hidden"><a id="brush-download-full-picture" class="tool-btn" download="full-image-smoothed.png">Download smoothed full picture (PNG)</a><p id="brush-full-picture-note" class="field-hint">Original framing with Gaussian smoothing in the regions Auto flagged.</p></div>
-      <p class="field-hint">Results are experimental. A clearer face does not prove identity.</p>
-      <div class="feedback-slot"></div>
-      <div class="work-actions"><button id="result-back-inspect" class="tool-btn" type="button" data-nav="inspect">Back to Step 1</button><button class="tool-btn" type="button" data-nav="options">Change input settings</button><button id="result-add-more-face" class="tool-btn hidden" type="button">+ Add Another Face / Frame</button><button id="completion-start" class="execute-btn" type="button" disabled>Remove covering</button></div>
-    </div>
-    <div class="work-visual gallery-visual picture-result-visual"><div id="brush-results" class="picture-results hidden">
-      <div id="brush-input-advisories" class="input-advisories hidden" role="status" aria-live="polite"></div>
-      <div id="missing-features-bar" class="missing-features-bar hidden" role="region" aria-label="Missing facial feature markers">
-        <label class="missing-features-toggle" for="toggle-missing-features">
-          <input id="toggle-missing-features" type="checkbox" checked>
-          <span>Show missing-feature markers</span>
-        </label>
-        <span id="missing-features-summary" class="field-hint"></span>
-      </div>
       <div id="result-queue-toolbar" class="result-queue-toolbar hidden">
         <div class="result-queue-controls-row">
           <div class="result-queue-filters" role="group" aria-label="Filter queued results">
@@ -290,12 +281,29 @@
           <button id="result-tabs-next" class="queue-scroll-btn" type="button" aria-label="Scroll queued items right">&#9654;</button>
         </div>
       </div>
-      <div id="result-side-by-side" class="result-side-by-side hidden" aria-label="Side-by-side multi-frame comparison"></div>
       <div id="result-video-face-selector" class="hidden" role="group" aria-label="Choose a restored face"></div>
+      <div id="brush-input-advisories" class="input-advisories hidden" role="status" aria-live="polite"></div>
+      <div id="missing-features-bar" class="missing-features-bar hidden" role="region" aria-label="Missing facial feature markers">
+        <label class="missing-features-toggle" for="toggle-missing-features">
+          <input id="toggle-missing-features" type="checkbox">
+          <span>Show missing-feature markers</span>
+        </label>
+        <span id="missing-features-summary" class="field-hint"></span>
+      </div>
+      <p id="brush-result-summary" class="work-note hidden"></p>
+      <p class="field-hint">Image diagnostics describe changes in appearance. A paired benchmark requires a clean reference.</p>
+      <div id="brush-result-downloads" class="hidden"><a id="brush-result-bundle" class="tool-btn" download="restoration-review-files.zip">Download review files (ZIP)</a><a id="brush-result-multi-bundle" class="tool-btn hidden" download="restoration-multi-frame-audit.zip">Download All Review Files (ZIP)</a></div>
+      <div id="brush-full-picture-result" class="hidden"><a id="brush-download-full-picture" class="tool-btn" download="full-image-smoothed.png">Download smoothed full picture (PNG)</a><p id="brush-full-picture-note" class="field-hint">Original framing with Gaussian smoothing in the regions Auto flagged.</p></div>
+      <p class="field-hint">Results are experimental. A clearer face does not prove identity.</p>
+      <div class="feedback-slot"></div>
+      <div class="work-actions"><button id="result-back-inspect" class="tool-btn" type="button" data-nav="inspect">Back to Step 1</button><button class="tool-btn" type="button" data-nav="options">Change input settings</button><button id="result-add-more-face" class="tool-btn hidden" type="button">+ Add Another Face / Frame</button><button id="completion-start" class="execute-btn" type="button" disabled>Remove covering</button></div>
+    </div>
+    <div class="work-visual gallery-visual picture-result-visual"><div id="brush-results" class="picture-results hidden">
+      <div id="result-side-by-side" class="result-side-by-side hidden" aria-label="Side-by-side multi-frame comparison"></div>
       <div class="visual-gallery picture-before-after" aria-label="Before, Auto output, and Restored">
         <figure><div class="result-panel-stage"><img id="brush-result-input" width="256" height="256" alt="Original picture, resized"><canvas id="brush-result-input-overlay" class="feature-callout-canvas hidden" width="256" height="256" aria-hidden="true"></canvas></div><figcaption>Before</figcaption><div class="video-image-actions"><a id="brush-download-input" class="tool-btn" download="original-256.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-input" aria-label="Enlarge before image">Enlarge</button></div></figure>
         <figure id="brush-prepared-figure"><img id="brush-result-prepared" width="256" height="256" alt="Picture after Auto preparation"><figcaption id="brush-prepared-heading">Auto output</figcaption><div class="video-image-actions"><a id="brush-download-prepared" class="tool-btn" download="auto-output-256.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-prepared" aria-label="Enlarge Auto output image">Enlarge</button></div></figure>
-        <figure><div class="result-panel-stage"><img id="brush-result-output" width="256" height="256" alt="Picture after processing"><canvas id="brush-result-output-overlay" class="feature-callout-canvas hidden" width="256" height="256" aria-hidden="true"></canvas></div><figcaption id="brush-output-heading">Restored</figcaption><div class="video-image-actions"><a id="brush-download-output" class="tool-btn" download="restored-picture.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-output" aria-label="Enlarge restored image">Enlarge</button></div></figure>
+        <figure class="restored-primary-figure"><div class="result-panel-stage"><img id="brush-result-output" width="256" height="256" alt="Picture after processing"><canvas id="brush-result-output-overlay" class="feature-callout-canvas hidden" width="256" height="256" aria-hidden="true"></canvas></div><figcaption id="brush-output-heading">Restored</figcaption><div class="video-image-actions"><a id="brush-download-output" class="tool-btn" download="restored-picture.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="brush-result-output" aria-label="Enlarge restored image">Enlarge</button></div></figure>
       </div>
       <div id="picture-result-metrics" class="video-face-details"></div>
       <details id="brush-prepared-details" class="hidden"></details>

@@ -97,6 +97,24 @@
     let lastReferenceFile = null;
     let prefilterState = null, prefilterSeq = 0;
     let prepPreviewState = null, prepPreviewSeq = 0, prepDebounceTimer = null;
+    let step2PreviewIdx = 0, prepFilterVariants = [], videoRunPrepKey = '';
+    const MAX_PREP_VARIANTS = 6;
+    const PREP_PRESET_SHORT_LABELS = {
+        auto: 'Auto',
+        none: 'None (Direct)',
+        pixelate_degrid: 'Pixelate + Smooth',
+        gaussian_blur: 'Gaussian Blur',
+        mosaic_pixelation: 'Mosaic Cleanup',
+        lcd_moire_scanlines: 'LCD Stripes',
+        macroblock_deblocking: 'Macroblock Deblock',
+        noise_denoise: 'Noise Denoise',
+        motion_blur: 'Motion Blur',
+        edge_deringing: 'Edge Deringing',
+        gradient_debanding: 'Gradient Debanding',
+        tangent_antialiasing: 'Antialiasing',
+        chroma_debleeding: 'Color Bleeding',
+        low_light_haze_glare: 'Low-Light / Haze',
+    };
     const error = message => {
         byId('brush-error').textContent = message;
         byId('brush-error').classList.toggle('hidden', !message);
@@ -287,6 +305,7 @@
     const clearResults = () => {
         byId('brush-results').classList.add('hidden');
         renderInputAdvisories([]);
+        if (byId('toggle-missing-features')) byId('toggle-missing-features').checked = false;
         renderMissingFeaturesOverlay([]);
         byId('picture-result-metrics').replaceChildren();
         const resultSelector = byId('result-video-face-selector');
@@ -852,6 +871,189 @@
         const val = el ? Number(el.value) : 3.0;
         return Number.isFinite(val) ? Math.max(0.5, Math.min(8.0, val)) : 3.0;
     };
+    const currentPrepPresetLabel = preset => {
+        const key = String(preset || 'auto');
+        if (Object.prototype.hasOwnProperty.call(PREP_PRESET_SHORT_LABELS, key)) {
+            return PREP_PRESET_SHORT_LABELS[key];
+        }
+        const sel = byId('step2-prep-preset');
+        if (sel && Array.isArray(sel.options)) {
+            const opt = sel.options.find(o => o && o.value === key);
+            if (opt && opt.textContent) return String(opt.textContent).trim();
+        }
+        return key;
+    };
+    const prepVariantKey = (preset, strength) => (
+        preset === 'auto' || preset === 'none'
+            ? preset
+            : `${preset}@${Number(strength).toFixed(1)}`
+    );
+    const formatPrepVariantChip = variant => {
+        const lbl = currentPrepPresetLabel(variant.preset);
+        if (variant.preset === 'auto' || variant.preset === 'none') return lbl;
+        return `${lbl} (${Number(variant.strength).toFixed(1)})`;
+    };
+    const effectivePrepVariants = () => {
+        if (automatic() && prepFilterVariants.length > 0) {
+            return prepFilterVariants.map(v => ({ ...v }));
+        }
+        const preset = automatic() ? currentPrepPreset() : 'auto';
+        const strength = currentPrepStrength();
+        return [{ preset, strength, key: prepVariantKey(preset, strength), label: currentPrepPresetLabel(preset) }];
+    };
+    const activeFaceBatchCount = () => {
+        if (basketBatchActive && liveQueue && liveQueue.staged.length > 0) return liveQueue.staged.length;
+        if (videoBatch && Array.isArray(videoBatch.items) && videoBatch.items.length > 0) return videoBatch.items.length;
+        return sourceFile ? 1 : 0;
+    };
+    const syncRunButtonTextForVariants = () => {
+        const runBtn = byId('brush-run');
+        if (!runBtn || busy || videoRetryBlocked) return;
+        const faceCount = activeFaceBatchCount();
+        const variantCount = automatic() && prepFilterVariants.length > 0 ? prepFilterVariants.length : 1;
+        if (variantCount > 1 && faceCount > 0) {
+            const total = faceCount * variantCount;
+            runBtn.textContent = `Restore ${faceCount} ${faceCount === 1 ? 'face' : 'faces'} × ${variantCount} filters (${total} outputs)`;
+            return;
+        }
+        if (basketBatchActive && liveQueue && liveQueue.staged.length > 0) {
+            runBtn.textContent = liveQueue.staged.length === 1 ? 'Restore face' : `Restore ${liveQueue.staged.length} faces`;
+        } else if (videoBatch && Array.isArray(videoBatch.items) && videoBatch.items.length > 0) {
+            runBtn.textContent = videoBatch.items.some(item => item.status === 'failed')
+                ? 'Retry remaining faces'
+                : (videoBatch.items.length === 1 ? 'Restore face' : 'Restore faces');
+        } else {
+            runBtn.textContent = 'Restore selected input';
+        }
+    };
+    const renderPrepFilterVariants = () => {
+        const listEl = byId('step2-prep-variants');
+        const noteEl = byId('step2-prep-variants-note');
+        const clearBtn = byId('step2-clear-filter-variants');
+        const addBtn = byId('step2-add-filter-variant');
+        const curKey = prepVariantKey(currentPrepPreset(), currentPrepStrength());
+        const hasCurrent = prepFilterVariants.some(v => v.key === curKey);
+        if (addBtn) {
+            addBtn.disabled = !automatic() || hasCurrent || prepFilterVariants.length >= MAX_PREP_VARIANTS;
+            addBtn.textContent = hasCurrent
+                ? '✓ Filter in outputs'
+                : (prepFilterVariants.length >= MAX_PREP_VARIANTS ? `Max ${MAX_PREP_VARIANTS} filters` : '+ Add filter to outputs');
+        }
+        if (clearBtn) clearBtn.classList.toggle('hidden', prepFilterVariants.length === 0);
+        if (listEl) {
+            listEl.replaceChildren();
+            listEl.classList.toggle('hidden', prepFilterVariants.length === 0);
+            for (const variant of prepFilterVariants) {
+                const chip = document.createElement('span');
+                chip.className = 'prep-variant-chip';
+                if (variant.key === curKey) chip.classList.add('is-active');
+                chip.setAttribute('role', 'listitem');
+                chip.dataset.variantKey = variant.key;
+
+                const lblBtn = document.createElement('button');
+                lblBtn.type = 'button';
+                lblBtn.className = 'prep-variant-chip-label';
+                lblBtn.textContent = formatPrepVariantChip(variant);
+                lblBtn.title = 'Click to preview this preparation filter';
+                lblBtn.addEventListener('click', () => {
+                    const sel = byId('step2-prep-preset');
+                    const rng = byId('step2-prep-strength');
+                    if (sel) sel.value = variant.preset;
+                    if (rng && variant.preset !== 'auto' && variant.preset !== 'none') {
+                        rng.value = Number(variant.strength).toFixed(1);
+                    }
+                    syncStep2PrepControlUI();
+                    renderPrepFilterVariants();
+                    if (activeScreen === 'options' && automatic()) void runStep2PrepPreview({ force: true });
+                });
+
+                const rmBtn = document.createElement('button');
+                rmBtn.type = 'button';
+                rmBtn.className = 'prep-variant-chip-remove';
+                rmBtn.textContent = '×';
+                rmBtn.setAttribute('aria-label', `Remove ${formatPrepVariantChip(variant)} filter`);
+                rmBtn.addEventListener('click', () => {
+                    prepFilterVariants = prepFilterVariants.filter(v => v.key !== variant.key);
+                    renderPrepFilterVariants();
+                });
+
+                chip.append(lblBtn, rmBtn);
+                listEl.append(chip);
+            }
+        }
+        if (noteEl) {
+            if (prepFilterVariants.length > 0 && automatic()) {
+                const faceCount = Math.max(1, activeFaceBatchCount());
+                const total = faceCount * prepFilterVariants.length;
+                const extraHint = !hasCurrent
+                    ? ' · Previewed filter is not in list yet — click "+ Add filter to outputs" to include it.'
+                    : '';
+                noteEl.textContent = `${prepFilterVariants.length} ${prepFilterVariants.length === 1 ? 'filter' : 'filters'} per face (${total} total ${total === 1 ? 'output' : 'outputs'} for ${faceCount} ${faceCount === 1 ? 'face' : 'faces'})${extraHint}`;
+                noteEl.classList.remove('hidden');
+            } else {
+                noteEl.textContent = '';
+                noteEl.classList.add('hidden');
+            }
+        }
+        syncRunButtonTextForVariants();
+    };
+    const getStep2PreviewTarget = () => {
+        if (basketBatchActive && liveQueue && liveQueue.staged.length > 0) {
+            const idx = Math.max(0, Math.min(step2PreviewIdx, liveQueue.staged.length - 1));
+            step2PreviewIdx = idx;
+            const entry = liveQueue.staged[idx];
+            return {
+                kind: 'basket',
+                index: idx,
+                entry,
+                cropToken: entry.crop_token,
+                label: entry.face_label || `Face ${idx + 1}`,
+                thumbUrl: entry.thumbnail || '',
+            };
+        }
+        if (videoBatch && Array.isArray(videoBatch.items) && videoBatch.items.length > 0) {
+            const idx = Math.max(0, Math.min(step2PreviewIdx, videoBatch.items.length - 1));
+            step2PreviewIdx = idx;
+            const item = videoBatch.items[idx];
+            return {
+                kind: 'video',
+                index: idx,
+                item,
+                file: item.file,
+                captureId: item.captureId || '',
+                label: `Face ${item.faceNumber}`,
+                thumbUrl: item.url || '',
+            };
+        }
+        if (sourceFile) {
+            return {
+                kind: 'picture',
+                index: 0,
+                file: sourceFile,
+                captureId: captureId || '',
+                pictureCrop,
+                label: '',
+                thumbUrl: byId('upload-preview')?.getAttribute('src') || '',
+            };
+        }
+        return null;
+    };
+    const syncStep2GalleryPreviewHighlight = () => {
+        const gallery = byId('video-settings-gallery');
+        if (!gallery || !gallery.children) return;
+        const cards = Array.from(gallery.children);
+        cards.forEach((card, idx) => {
+            if (!card || !card.classList) return;
+            card.classList.toggle('is-preview-target', cards.length > 0 && idx === step2PreviewIdx);
+        });
+    };
+    const selectStep2PreviewIndex = idx => {
+        step2PreviewIdx = Math.max(0, Number(idx) || 0);
+        syncStep2GalleryPreviewHighlight();
+        if (activeScreen === 'options' && automatic()) {
+            void runStep2PrepPreview({ force: true });
+        }
+    };
     const syncStep2PrepControlUI = () => {
         const box = byId('step2-prep-controls');
         const strengthRow = byId('step2-prep-strength-row');
@@ -862,6 +1064,7 @@
         const needsStrength = showControls && preset !== 'auto' && preset !== 'none';
         if (strengthRow) strengthRow.classList.toggle('hidden', !needsStrength);
         if (strengthVal) strengthVal.textContent = currentPrepStrength().toFixed(1);
+        renderPrepFilterVariants();
     };
     const resetStep2PrepPreview = ({ resetSelection = false } = {}) => {
         prepPreviewSeq++;
@@ -875,6 +1078,8 @@
             const rng = byId('step2-prep-strength');
             if (sel) sel.value = 'auto';
             if (rng) rng.value = '3.0';
+            prepFilterVariants = [];
+            step2PreviewIdx = 0;
         }
         const compare = byId('options-prep-compare');
         const origImg = byId('options-prep-original');
@@ -912,7 +1117,9 @@
     };
     const renderStep2Prefilter = () => {
         syncStep2PrepControlUI();
+        syncStep2GalleryPreviewHighlight();
         const preset = currentPrepPreset();
+        const isBatch = Boolean(videoBatch || basketBatchActive);
         const card = byId('step2-prefilter-card');
         const badge = byId('step2-prefilter-badge');
         const toggle = byId('step2-apply-periodic-filter');
@@ -937,7 +1144,8 @@
                 const sharpNote = Number.isFinite(bv) && Number.isFinite(pv)
                     ? ` · Sharpness: ${bv.toFixed(1)} → ${pv.toFixed(1)} px²`
                     : '';
-                prepSum.textContent = `${prepPreviewState.summaryText}${sharpNote}`;
+                const targetPrefix = prepPreviewState.targetLabel ? `[${prepPreviewState.targetLabel}] ` : '';
+                prepSum.textContent = `${targetPrefix}${prepPreviewState.summaryText}${sharpNote}`;
                 prepSum.classList.remove('hidden');
             } else {
                 prepSum.textContent = '';
@@ -945,16 +1153,11 @@
             }
         }
 
-        if (videoBatch || basketBatchActive) {
-            if (compare) compare.classList.add('hidden');
-            if (prepCompare) prepCompare.classList.add('hidden');
-            return;
-        }
-
+        const previewTarget = getStep2PreviewTarget();
         if (showPrefilterCard && compare && origImg && filtImg) {
             if (badge) badge.textContent = prefilterState.badgeText;
             if (toggle) toggle.checked = Boolean(prefilterState.apply);
-            const origSrc = byId('upload-preview')?.getAttribute('src') || '';
+            const origSrc = previewTarget?.thumbUrl || byId('upload-preview')?.getAttribute('src') || '';
             if (origSrc) origImg.src = origSrc;
             filtImg.src = prefilterState.filteredPreview;
             if (filtFig) filtFig.classList.toggle('is-bypassed', !prefilterState.apply);
@@ -975,12 +1178,15 @@
             prepPreviewState && automatic() && prepPreviewState.preparedPreview && prepCompare && prepOrig && prepImg
         );
         if (showPrepCompare) {
-            prepOrig.src = prepPreviewState.originalPreview || byId('upload-preview')?.getAttribute('src') || '';
+            prepOrig.src = prepPreviewState.originalPreview || previewTarget?.thumbUrl || byId('upload-preview')?.getAttribute('src') || '';
             prepImg.src = prepPreviewState.preparedPreview;
             if (prepCap) {
-                prepCap.textContent = prepPreviewState.preset === 'auto'
+                const baseCap = prepPreviewState.preset === 'auto'
                     ? 'Auto output preview'
                     : `${prepPreviewState.presetLabel || 'Filtered'} preview`;
+                prepCap.textContent = prepPreviewState.targetLabel
+                    ? `${prepPreviewState.targetLabel} — ${baseCap}`
+                    : baseCap;
             }
             byId('options-preview')?.classList.add('hidden');
             byId('options-preview-caption')?.classList.add('hidden');
@@ -989,16 +1195,19 @@
         }
 
         if (prepCompare) prepCompare.classList.add('hidden');
-        byId('options-preview')?.classList.remove('hidden');
-        byId('options-preview-caption')?.classList.remove('hidden');
+        if (!isBatch) {
+            byId('options-preview')?.classList.remove('hidden');
+            byId('options-preview-caption')?.classList.remove('hidden');
+        }
     };
     const runStep2PrepPreview = async ({ force = false } = {}) => {
         syncStep2PrepControlUI();
-        if (!automatic() || !available || busy || videoBatch || basketBatchActive) {
+        if (!automatic() || !available || busy) {
             renderStep2Prefilter();
             return;
         }
-        if (typeof fetch !== 'function' || !sourceFile) {
+        const target = getStep2PreviewTarget();
+        if (typeof fetch !== 'function' || !target) {
             prepPreviewState = null;
             renderStep2Prefilter();
             return;
@@ -1006,26 +1215,41 @@
         const preset = currentPrepPreset();
         const strength = currentPrepStrength();
         const applyPeriodic = prefilterState ? Boolean(prefilterState.apply) : true;
-        const cacheKey = `${sourceFile.name || ''}:${sourceFile.size || 0}:${JSON.stringify(pictureCrop || null)}:${preset}:${strength.toFixed(1)}:${applyPeriodic}`;
+        const targetKey = target.kind === 'basket'
+            ? `b:${target.cropToken || ''}`
+            : target.kind === 'video'
+                ? `v:${target.captureId || ''}:${target.file?.size || 0}:${target.index}`
+                : `p:${target.file?.name || ''}:${target.file?.size || 0}:${JSON.stringify(target.pictureCrop || null)}`;
+        const cacheKey = `${targetKey}:${preset}:${strength.toFixed(1)}:${applyPeriodic}`;
         if (!force && prepPreviewState && prepPreviewState.cacheKey === cacheKey) {
             renderStep2Prefilter();
             return;
         }
         const seq = ++prepPreviewSeq;
         const sumEl = byId('step2-prep-summary');
-        if (sumEl && preset !== 'auto') {
-            sumEl.textContent = 'Updating prepared preview…';
+        if (sumEl) {
+            sumEl.textContent = target.label ? `Updating ${target.label} prepared preview…` : 'Updating prepared preview…';
             sumEl.classList.remove('hidden');
         }
         try {
             const data = new FormData();
-            data.append('file', sourceFile);
             const headers = {};
-            if (captureId) {
-                data.append('capture_id', captureId);
-                if (videoToken) headers['X-Capture-Token'] = videoToken;
-            } else if (pictureCrop) {
-                data.append('picture_crop', JSON.stringify(pictureCrop));
+            if (target.kind === 'basket') {
+                data.append('crop_token', target.cropToken);
+            } else if (target.kind === 'video') {
+                data.append('file', target.file);
+                if (target.captureId) {
+                    data.append('capture_id', target.captureId);
+                    if (videoToken) headers['X-Capture-Token'] = videoToken;
+                }
+            } else {
+                data.append('file', target.file);
+                if (target.captureId) {
+                    data.append('capture_id', target.captureId);
+                    if (videoToken) headers['X-Capture-Token'] = videoToken;
+                } else if (target.pictureCrop) {
+                    data.append('picture_crop', JSON.stringify(target.pictureCrop));
+                }
             }
             data.append('prep_preset', preset);
             data.append('prep_strength', strength.toFixed(1));
@@ -1037,6 +1261,7 @@
             if (payload && typeof payload.prepared_preview === 'string' && payload.prepared_preview.startsWith('data:image/png;base64,')) {
                 prepPreviewState = {
                     cacheKey,
+                    targetLabel: target.label || '',
                     preset: typeof payload.preset === 'string' ? payload.preset : preset,
                     presetLabel: typeof payload.preset_label === 'string' ? payload.preset_label : preset,
                     strength: Number.isFinite(Number(payload.strength)) ? Number(payload.strength) : strength,
@@ -1065,13 +1290,22 @@
             return;
         }
         if (typeof fetch !== 'function') return;
-        const targetFile = videoBatch ? videoBatch.items[0]?.file : sourceFile;
+        if (basketBatchActive && liveQueue && liveQueue.staged.length > 0) {
+            prefilterState = null;
+            renderStep2Prefilter();
+            void runStep2PrepPreview();
+            return;
+        }
+        const activeVideo = videoBatch && videoBatch.items.length > 0
+            ? (videoBatch.items[Math.min(step2PreviewIdx, videoBatch.items.length - 1)] || videoBatch.items[0])
+            : null;
+        const targetFile = activeVideo ? activeVideo.file : sourceFile;
         if (!targetFile) {
             resetStep2Prefilter();
             return;
         }
-        const cacheKey = videoBatch
-            ? `v:${videoBatch.items[0]?.captureId || ''}:${targetFile.size || 0}`
+        const cacheKey = activeVideo
+            ? `v:${activeVideo.captureId || ''}:${targetFile.size || 0}`
             : `p:${targetFile.name || ''}:${targetFile.size || 0}:${JSON.stringify(pictureCrop || null)}`;
         if (prefilterState && prefilterState.cacheKey === cacheKey) {
             renderStep2Prefilter();
@@ -1083,36 +1317,61 @@
             const data = new FormData();
             data.append('file', targetFile);
             const headers = {};
-            if (videoBatch && videoBatch.items[0]?.captureId) {
-                data.append('capture_id', videoBatch.items[0].captureId);
+            if (activeVideo && activeVideo.captureId) {
+                data.append('capture_id', activeVideo.captureId);
                 if (videoToken) headers['X-Capture-Token'] = videoToken;
             } else if (!captureId && pictureCrop) {
                 data.append('picture_crop', JSON.stringify(pictureCrop));
             }
             const response = await fetch(api + '/prefilter-preview', { method: 'POST', body: data, headers });
-            if (!response || !response.ok) return;
-            const payload = await response.json().catch(() => null);
-            if (seq !== prefilterSeq || !automatic()) return;
-            if (payload && payload.detected === true && typeof payload.filtered_preview === 'string') {
-                prefilterState = {
-                    cacheKey,
-                    token: typeof payload.preview_token === 'string' ? payload.preview_token : '',
-                    filterType: typeof payload.filter_type === 'string' ? payload.filter_type : '',
-                    badgeText: typeof payload.badge_text === 'string' && payload.badge_text.trim()
-                        ? payload.badge_text.trim()
-                        : 'Periodic lines removed via Adaptive 2D-FFT Wedge Notch',
-                    filteredPreview: validPNG(payload.filtered_preview),
-                    apply: true,
-                };
+            if (response && response.ok) {
+                const payload = await response.json().catch(() => null);
+                if (seq !== prefilterSeq || !automatic()) return;
+                if (payload && payload.detected === true && typeof payload.filtered_preview === 'string') {
+                    prefilterState = {
+                        cacheKey,
+                        token: typeof payload.preview_token === 'string' ? payload.preview_token : '',
+                        filterType: typeof payload.filter_type === 'string' ? payload.filter_type : '',
+                        badgeText: typeof payload.badge_text === 'string' && payload.badge_text.trim()
+                            ? payload.badge_text.trim()
+                            : 'Periodic lines removed via Adaptive 2D-FFT Wedge Notch',
+                        filteredPreview: validPNG(payload.filtered_preview),
+                        apply: true,
+                    };
+                } else {
+                    prefilterState = null;
+                }
             } else {
+                if (seq !== prefilterSeq || !automatic()) return;
                 prefilterState = null;
             }
             renderStep2Prefilter();
             void runStep2PrepPreview();
         } catch {
-            // Silent graceful degradation: leave Step 2 UI unchanged if pre-check is unavailable.
+            // Silent graceful degradation: still attempt live prepared preview.
+            if (seq === prefilterSeq && automatic()) void runStep2PrepPreview();
         }
     };
+    const addFilterVariantBtn = byId('step2-add-filter-variant');
+    if (addFilterVariantBtn) {
+        addFilterVariantBtn.addEventListener('click', () => {
+            if (!automatic() || prepFilterVariants.length >= MAX_PREP_VARIANTS) return;
+            const preset = currentPrepPreset();
+            const strength = currentPrepStrength();
+            const key = prepVariantKey(preset, strength);
+            if (!prepFilterVariants.some(v => v.key === key)) {
+                prepFilterVariants.push({ preset, strength, key, label: currentPrepPresetLabel(preset) });
+            }
+            renderPrepFilterVariants();
+        });
+    }
+    const clearFilterVariantsBtn = byId('step2-clear-filter-variants');
+    if (clearFilterVariantsBtn) {
+        clearFilterVariantsBtn.addEventListener('click', () => {
+            prepFilterVariants = [];
+            renderPrepFilterVariants();
+        });
+    }
     const prefilterToggleEl = byId('step2-apply-periodic-filter');
     if (prefilterToggleEl) {
         prefilterToggleEl.addEventListener('change', () => {
@@ -1327,25 +1586,50 @@
         return post('/queue/stage', data, headers);
     };
 
-    const enqueueToBackend = async (stagedEntries, { runId = null } = {}) => {
+    const enqueueToBackend = async (stagedEntries, { runId = null, variants = null } = {}) => {
         const mode = byId('brush-restoration').value || 'auto';
         const prepMode = mode === 'auto' ? 'automatic' : 'bypass';
         const includeBundle = Boolean(byId('brush-include-bundle')?.checked);
         const applyPeriodic = prefilterState ? Boolean(prefilterState.apply) : true;
+        const activeVariants = Array.isArray(variants) && variants.length > 0
+            ? variants
+            : effectivePrepVariants();
+        const multiVariant = mode === 'auto' && activeVariants.length > 1;
+        const expandedItems = [];
+        for (const entry of stagedEntries) {
+            if (multiVariant) {
+                const baseLabel = entry.face_label || 'Face';
+                for (const v of activeVariants) {
+                    expandedItems.push({
+                        crop_token: entry.crop_token,
+                        face_label: `${baseLabel} · ${formatPrepVariantChip(v)}`,
+                        subject_group: entry.subject_group || '',
+                        prep_preset: v.preset,
+                        prep_strength: v.strength,
+                    });
+                }
+            } else {
+                const single = activeVariants[0] || { preset: 'auto', strength: 3.0 };
+                expandedItems.push({
+                    crop_token: entry.crop_token,
+                    face_label: entry.face_label || null,
+                    subject_group: entry.subject_group || '',
+                    prep_preset: mode === 'auto' ? single.preset : 'auto',
+                    prep_strength: single.strength,
+                });
+            }
+        }
+        const primary = activeVariants[0] || { preset: 'auto', strength: 3.0 };
         const body = {
             run_id: runId || null,
-            items: stagedEntries.map(entry => ({
-                crop_token: entry.crop_token,
-                face_label: entry.face_label || null,
-                subject_group: entry.subject_group || '',
-            })),
+            items: expandedItems,
             model: byId('brush-model').value || 'v3',
             restoration: mode,
             preparation_mode: prepMode,
             include_bundle: includeBundle,
             apply_periodic_filter: applyPeriodic,
-            prep_preset: mode === 'auto' ? currentPrepPreset() : 'auto',
-            prep_strength: currentPrepStrength(),
+            prep_preset: mode === 'auto' ? primary.preset : 'auto',
+            prep_strength: primary.strength,
         };
         const response = await fetch(api + '/queue/enqueue', {
             method: 'POST',
@@ -1354,7 +1638,32 @@
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) {
-            throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Could not enqueue selected faces.');
+            if (typeof payload.detail === 'string' && payload.detail.trim()) {
+                throw new Error(payload.detail);
+            }
+            if (Array.isArray(payload.detail) && payload.detail.length > 0) {
+                const staleMultiFilter = payload.detail.some(item => {
+                    if (!item || typeof item !== 'object') return false;
+                    const loc = Array.isArray(item.loc) ? item.loc.map(String) : [];
+                    const isExtra = item.type === 'extra_forbidden' || /extra inputs are not permitted/i.test(String(item.msg || ''));
+                    return isExtra && (loc.includes('prep_preset') || loc.includes('prep_strength'));
+                });
+                if (staleMultiFilter) {
+                    throw new Error('The running backend server is outdated for multi-filter outputs. Restart the Forensic DGP app/server and refresh this page.');
+                }
+                const summary = payload.detail
+                    .slice(0, 2)
+                    .map(item => {
+                        if (!item || typeof item !== 'object') return '';
+                        const loc = Array.isArray(item.loc) ? item.loc.map(String).join('.') : '';
+                        const msg = typeof item.msg === 'string' ? item.msg.trim() : '';
+                        return loc && msg ? `${loc}: ${msg}` : msg;
+                    })
+                    .filter(Boolean)
+                    .join('; ');
+                if (summary) throw new Error(summary);
+            }
+            throw new Error('Could not enqueue selected faces.');
         }
         return payload;
     };
@@ -1440,9 +1749,19 @@
             window.dispatchEvent(new CustomEvent('queue:open-inspect'));
             return;
         }
-        for (const entry of entries) {
+        entries.forEach((entry, idx) => {
             const card = document.createElement('article');
-            card.className = 'video-face-card';
+            card.className = 'video-face-card is-preview-clickable';
+            if (idx === step2PreviewIdx) card.classList.add('is-preview-target');
+            card.setAttribute('tabindex', '0');
+            card.setAttribute('title', 'Click to preview preparation filter on this face');
+            card.addEventListener('click', () => selectStep2PreviewIndex(idx));
+            card.addEventListener('keydown', ev => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                    ev.preventDefault();
+                    selectStep2PreviewIndex(idx);
+                }
+            });
             const title = document.createElement('h2');
             title.textContent = entry.subject_group
                 ? `${entry.face_label} (${entry.subject_group})`
@@ -1459,8 +1778,8 @@
             pill.textContent = pillInfo.label;
             card.append(title, pill, images);
             gallery.append(card);
-        }
-        byId('brush-run').textContent = entries.length === 1 ? 'Restore face' : `Restore ${entries.length} faces`;
+        });
+        syncRunButtonTextForVariants();
     };
 
     const exitBasketBatch = () => {
@@ -1651,7 +1970,10 @@
             const route = item.alignment_route || item.result.metadata?.r1_ffhq_alignment?.route || 'direct';
             const bv = item.before_blur_variance ?? item.result.metadata?.output_diagnostics?.before?.blur_variance;
             const bvText = Number.isFinite(bv) ? `${bv.toFixed(1)} px²` : '—';
-            metaP.textContent = `Condition: ${tier} · Align: ${route} · Sharpness: ${bvText}`;
+            const filterTag = item.prep_preset
+                ? `Filter: ${item.prep_preset === 'auto' ? 'Auto' : (item.prep_preset_label || currentPrepPresetLabel(item.prep_preset))}${item.prep_preset !== 'auto' && item.prep_preset !== 'none' && Number.isFinite(Number(item.prep_strength)) ? ` (${Number(item.prep_strength).toFixed(1)})` : ''} · `
+                : '';
+            metaP.textContent = `${filterTag}Condition: ${tier} · Align: ${route} · Sharpness: ${bvText}`;
 
             const focusBtn = document.createElement('button');
             focusBtn.type = 'button';
@@ -1894,17 +2216,18 @@
         pollLiveQueueOnce();
     };
 
-    const startLiveQueueFromBasket = async () => {
-        if (!liveQueue || !available || liveQueue.staged.length === 0) return;
+    const startLiveQueueWithStaged = async (stagedEntries, variants, { appendRunId = null, clearBasket = false, hideVideo = false } = {}) => {
+        if (!liveQueue || !available || !Array.isArray(stagedEntries) || stagedEntries.length === 0) return;
         error('');
-        const stagedCopy = liveQueue.staged;
-        const appendRunId = liveQueue.active ? liveQueue.runId : null;
         try {
-            const resp = await enqueueToBackend(stagedCopy, { runId: appendRunId });
-            liveQueue.clearStaged();
-            basketBatchActive = false;
-            videoVisibility(false);
-            byId('brush-run').textContent = 'Restore selected input';
+            const resp = await enqueueToBackend(stagedEntries, { runId: appendRunId, variants });
+            if (clearBasket) {
+                liveQueue.clearStaged();
+                basketBatchActive = false;
+            }
+            if (hideVideo || clearBasket) {
+                videoVisibility(false);
+            }
             if (!appendRunId) {
                 selectedLiveItemId = null;
                 compareSideBySideOpen = false;
@@ -1914,10 +2237,11 @@
             renderStagedBasket();
             renderLiveQueueBar();
             renderLiveQueueResultUI();
+            const totalJobs = Number(resp?.total_count) || (stagedEntries.length * Math.max(1, (variants || []).length));
             if (!appendRunId) {
                 restorationLoading(true, {
-                    stage: `Queued ${stagedCopy.length} ${stagedCopy.length === 1 ? 'face' : 'faces'} (sequential CPU)…`,
-                    total: stagedCopy.length,
+                    stage: `Queued ${totalJobs} ${totalJobs === 1 ? 'output' : 'outputs'} (sequential CPU)…`,
+                    total: totalJobs,
                 });
             }
             startLiveQueuePolling();
@@ -1925,6 +2249,18 @@
         } catch (problem) {
             error(problem?.message || 'Could not start queued restoration.');
         }
+    };
+
+    const startLiveQueueFromBasket = async () => {
+        if (!liveQueue || !available || liveQueue.staged.length === 0) return;
+        const stagedCopy = liveQueue.staged;
+        const appendRunId = liveQueue.active ? liveQueue.runId : null;
+        await startLiveQueueWithStaged(stagedCopy, effectivePrepVariants(), {
+            appendRunId,
+            clearBasket: true,
+            hideVideo: true,
+        });
+        byId('brush-run').textContent = 'Restore selected input';
     };
 
     async function stageVideoCrops(crops, options = {}) {
@@ -2107,12 +2443,13 @@
                 return;
             }
             clearVideoBatch();
+            step2PreviewIdx = 0;
             basketBatchActive = true;
             syncBasketGallery();
             byId('brush-restoration').value = 'auto';
             byId('brush-restoration').dispatchEvent(new Event('change', { bubbles: true }));
             videoVisibility(true);
-            progress('Choose one restoration setting for the staged faces.');
+            progress('Choose one or more preparation filters for the staged faces.');
             update();
             window.dispatchEvent(new CustomEvent('queue:open-options'));
         });
@@ -2333,7 +2670,6 @@
         byId('brush-results').classList.remove('hidden');
         byId('brush-standby').classList.add('hidden');
         renderInputAdvisories(metadata.input_advisories);
-        if (byId('toggle-missing-features')) byId('toggle-missing-features').checked = true;
         renderMissingFeaturesOverlay(metadata.operating_condition?.missing_features || []);
         const seconds = Number.isFinite(metadata.seconds) ? `${metadata.seconds.toFixed(1)} seconds. ` : '';
         const summary = `${seconds}${preparationSummary(metadata)}`;
@@ -2389,13 +2725,32 @@
         const restoration = byId('brush-restoration').value;
         const mode = restoration === 'auto' ? 'automatic' : restoration === 'off' ? 'bypass' : byId('brush-preparation').value;
         if (mode === 'manual' && !preparationConfirmed()) { error('Review the marked areas and select Continue.'); return; }
+        const chosenVariants = mode === 'automatic' ? effectivePrepVariants() : [];
+        if (mode === 'automatic' && chosenVariants.length >= 2 && liveQueue) {
+            error('');
+            progress(`Staging input for ${chosenVariants.length} preparation filters…`);
+            try {
+                const stagedRec = await stageCropOnServer(sourceFile, {
+                    sourceType: captureId ? 'video_frame' : 'picture',
+                    captureId: captureId || '',
+                    token: videoToken || '',
+                    pictureCrop: captureId ? null : pictureCrop,
+                    faceLabel: sourceFile.name ? sourceFile.name.replace(/\.[^.]+$/, '') : 'Picture',
+                });
+                await startLiveQueueWithStaged([stagedRec], chosenVariants, { hideVideo: false });
+            } catch (problem) {
+                error(problem?.message || 'Could not start multi-filter restoration.');
+            }
+            return;
+        }
         const data = pictureForm(mode === 'manual' ? maskedForm(sourceFile, masks, byId('brush-radius').value) : form(sourceFile));
         data.append('restoration', restoration); data.append('preparation_mode', mode);
         data.append('model', byId('brush-model').value);
         if (mode === 'automatic') {
-            const preset = currentPrepPreset();
+            const singleVar = chosenVariants[0] || { preset: currentPrepPreset(), strength: currentPrepStrength() };
+            const preset = singleVar.preset;
             data.append('prep_preset', preset);
-            data.append('prep_strength', currentPrepStrength().toFixed(1));
+            data.append('prep_strength', Number(singleVar.strength).toFixed(1));
             if (prefilterState && preset === 'auto') {
                 data.append('apply_periodic_filter', prefilterState.apply ? 'true' : 'false');
                 if (prefilterState.apply && prefilterState.token) {
@@ -2467,10 +2822,24 @@
         clearResults();
         videoBatch = window.createRestorationQueue();
         videoToken = options.token;
+        step2PreviewIdx = 0;
+        videoRunPrepKey = '';
         videoBatch.addMany(crops.map(crop => ({ ...crop, url: URL.createObjectURL(crop.file) })));
         const items = videoBatch.items;
-        for (const item of items) {
-            byId('video-settings-gallery').append(videoCard(item, false));
+        items.forEach((item, idx) => {
+            const previewCard = videoCard(item, false);
+            previewCard.classList.add('is-preview-clickable');
+            if (idx === 0) previewCard.classList.add('is-preview-target');
+            previewCard.setAttribute('tabindex', '0');
+            previewCard.setAttribute('title', 'Click to preview preparation filter on this face');
+            previewCard.addEventListener('click', () => selectStep2PreviewIndex(idx));
+            previewCard.addEventListener('keydown', ev => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                    ev.preventDefault();
+                    selectStep2PreviewIndex(idx);
+                }
+            });
+            byId('video-settings-gallery').append(previewCard);
             byId('video-face-panels').append(videoCard(item, true));
             const button = document.createElement('button');
             button.type = 'button';
@@ -2479,13 +2848,13 @@
             button.setAttribute('aria-controls', `video-face-${item.id}`);
             button.addEventListener('click', () => selectVideoFace(item.id));
             byId('video-face-selector').append(button);
-        }
+        });
         selectVideoFace(items[0].id);
         byId('brush-restoration').value = 'auto';
         byId('brush-restoration').dispatchEvent(new Event('change', { bubbles: true }));
         videoVisibility(true);
-        byId('brush-run').textContent = crops.length === 1 ? 'Restore face' : 'Restore faces';
-        progress('Choose one restoration setting for the selected faces.');
+        syncRunButtonTextForVariants();
+        progress('Choose one or more preparation filters for the selected faces.');
         update();
         return true;
     }
@@ -2817,7 +3186,35 @@
         if (busy || !available || !videoBatch || videoRetryBlocked) return;
         const mode = byId('brush-restoration').value;
         const includeBundle = byId('brush-include-bundle').checked;
-        if (videoRunMode && videoRunMode !== mode) {
+        const chosenVariants = mode === 'auto' ? effectivePrepVariants() : [];
+        if (mode === 'auto' && chosenVariants.length >= 2 && liveQueue) {
+            error('');
+            progress(`Staging ${videoBatch.items.length} video ${videoBatch.items.length === 1 ? 'face' : 'faces'} × ${chosenVariants.length} filters…`);
+            try {
+                const stagedRecs = [];
+                for (const item of videoBatch.items) {
+                    const rec = await stageCropOnServer(item.file, {
+                        sourceType: 'video_frame',
+                        captureId: item.captureId,
+                        token: videoToken,
+                        frameIndex: item.frameIndex,
+                        timestampSec: item.timestampSec,
+                        faceNumber: item.faceNumber,
+                        faceLabel: `Face ${item.faceNumber}`,
+                        bbox: item.bbox,
+                        landmarks5pt: item.landmarks_5pt,
+                    });
+                    stagedRecs.push(rec);
+                }
+                await startLiveQueueWithStaged(stagedRecs, chosenVariants, { hideVideo: true });
+            } catch (problem) {
+                error(problem?.message || 'Could not start multi-filter video restoration.');
+            }
+            return;
+        }
+        const singleVar = chosenVariants[0] || { preset: currentPrepPreset(), strength: currentPrepStrength() };
+        const runKey = `${mode}:${singleVar.preset}:${Number(singleVar.strength).toFixed(1)}`;
+        if ((videoRunMode && videoRunMode !== mode) || (videoRunPrepKey && videoRunPrepKey !== runKey)) {
             setFrameDownload();
             for (const item of videoBatch.items) {
                 videoBatch.review(item.id);
@@ -2825,6 +3222,7 @@
             }
         }
         videoRunMode = mode;
+        videoRunPrepKey = runKey;
         for (const item of videoBatch.items) {
             if (item.status === 'completed') continue;
             const data = form(item.file);
@@ -2834,9 +3232,9 @@
             data.append('preparation_mode', mode === 'auto' ? 'automatic' : 'bypass');
             data.append('model', byId('brush-model').value);
             if (mode === 'auto') {
-                const preset = currentPrepPreset();
+                const preset = singleVar.preset;
                 data.append('prep_preset', preset);
-                data.append('prep_strength', currentPrepStrength().toFixed(1));
+                data.append('prep_strength', Number(singleVar.strength).toFixed(1));
                 if (prefilterState && preset === 'auto') {
                     data.append('apply_periodic_filter', prefilterState.apply ? 'true' : 'false');
                 }

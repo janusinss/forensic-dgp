@@ -888,6 +888,121 @@ class PostDefenseStep5OcclusionGateTests(unittest.TestCase):
         self.assertEqual(md["operator_prep_preset"]["preset"], "pixelate_degrid")
         self.assertAlmostEqual(md["operator_prep_preset"]["strength"], 3.5, places=1)
 
+    def test_step5_missing_lower_lips_caps_completion_quality_score(self):
+        from unittest import mock
+
+        obs = np.ones((256, 256), dtype=bool)
+        rgb = np.full((256, 256, 3), 150, dtype=np.uint8)
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[140:210, 88:168] = 255  # 5600 px in _LOWER_ZONE (>= 600)
+
+        px_high = np.full((256, 256), 0.90, dtype=np.float32)
+
+        # Case A: skin-only inside masked lower face, zero lips (seg 12/13) -> capped <= 68
+        bprob_no_lips = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob_no_lips[1, :, :] = 0.95
+        bprob_no_lips[10, 120:150, 114:142] = 1.5  # nose present, lips absent
+        with mock.patch.object(ac, "_run_onnx_models", return_value=(bprob_no_lips, px_high)):
+            q_no_lips = ac.evaluate_completion_quality(rgb, rgb, mask, obs)
+        self.assertIsNotNone(q_no_lips)
+        self.assertLessEqual(q_no_lips["score_0_100"], 68)
+        self.assertTrue(any("mouth" in w.lower() for w in q_no_lips["warnings"]))
+
+        # Case B: both nose (seg 10) and lips (seg 12) generated -> high score > 78
+        bprob_ok = bprob_no_lips.copy()
+        bprob_ok[12, 174:190, 108:148] = 1.5
+        with mock.patch.object(ac, "_run_onnx_models", return_value=(bprob_ok, px_high)):
+            q_ok = ac.evaluate_completion_quality(rgb, rgb, mask, obs)
+        self.assertIsNotNone(q_ok)
+        self.assertGreater(q_ok["score_0_100"], 78)
+
+    def test_screen_moire_subpixel_degrid_gates_clean_and_lowers_w_pred_on_moire(self):
+        yy, xx = np.indices((256, 256), dtype=np.float32)
+        base = _synthetic_textured_face(256, 256).astype(np.float32)
+        # Add realistic multi-scale facial contrast edges so structure stays >= 5.0 px^2 after sigma=1.5 smoothing.
+        base[:44, :] = 24.0
+        for row_s, row_e in ((58, 66), (76, 94), (112, 134), (164, 182), (210, 224)):
+            base[row_s:row_e, 36:220] = np.clip(base[row_s:row_e, 36:220] - 95.0, 12.0, 240.0)
+        for col_s, col_e in ((48, 64), (118, 138), (192, 208)):
+            base[44:224, col_s:col_e] = np.clip(base[44:224, col_s:col_e] + 55.0, 12.0, 245.0)
+        stipple = 18.0 * np.sin(2.0 * np.pi * xx / 2.6) * np.cos(2.0 * np.pi * yy / 2.6)
+        stippled = np.clip(
+            base + np.stack([stipple, 0.9 * stipple, 0.85 * stipple], axis=-1),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+
+        # Clean / low-w / low-g_pre / tiny crops must return (None, None)
+        def _fake_good_probe(_img, include_photo=True):
+            return {"w_pred": 0.83, "g_pre": 0.14, "p_clean": 0.0}
+
+        for bad_probe in (
+            {"w_pred": 0.91, "g_pre": 0.90, "p_clean": 0.90},
+            {"w_pred": 0.72, "g_pre": 0.90, "p_clean": 0.0},
+            {"w_pred": 0.91, "g_pre": 0.15, "p_clean": 0.0},
+        ):
+            out, rep = controller._apply_screen_moire_subpixel_degrid(
+                stippled, bad_probe, probe_fn=_fake_good_probe
+            )
+            self.assertIsNone(out)
+            self.assertIsNone(rep)
+
+        tiny = stippled[:64, :64]
+        out_t, rep_t = controller._apply_screen_moire_subpixel_degrid(
+            tiny, {"w_pred": 0.92, "g_pre": 0.90, "p_clean": 0.0}, probe_fn=_fake_good_probe
+        )
+        self.assertIsNone(out_t)
+        self.assertIsNone(rep_t)
+
+        # High-w + high-g_pre + non-clean moire crop accepts smoothing when w_pred & g_pre drop cleanly
+        out_ok, rep_ok = controller._apply_screen_moire_subpixel_degrid(
+            stippled, {"w_pred": 0.92, "g_pre": 0.90, "p_clean": 0.0}, probe_fn=_fake_good_probe
+        )
+        self.assertIsNotNone(out_ok)
+        self.assertIsNotNone(rep_ok)
+        self.assertEqual(out_ok.shape, stippled.shape)
+        self.assertEqual(out_ok.dtype, np.uint8)
+        self.assertLessEqual(rep_ok["w_pred_after"], rep_ok["w_pred_before"] - 0.03)
+        self.assertLessEqual(rep_ok["g_pre_after"], rep_ok["g_pre_before"] - 0.15)
+        self.assertEqual(rep_ok["policy"], "screen-moire-subpixel-degrid-v1")
+
+    def test_closed_loop_mosaic_sigma_recovers_from_harmonic_period_over_smoothing(self):
+        from implementation import v34_probe
+
+        # Build a realistic 256x256 7px-block pixelated face crop where sigma=7.5 collapses sharp_256 < 0.35.
+        base = _synthetic_textured_face(256, 256).astype(np.float32)
+        base[:48, :] = 22.0
+        base[76:96, 56:112] = 28.0
+        base[76:96, 144:200] = 28.0
+        base[164:182, 84:172] = 48.0
+        small = cv2.resize(np.clip(base, 0, 255).astype(np.uint8), (36, 36), interpolation=cv2.INTER_AREA)
+        crop = cv2.resize(small, (256, 256), interpolation=cv2.INTER_NEAREST)
+
+        def _fake_batch(imgs):
+            out = []
+            for im in imgs:
+                sh = v34_probe._sharpness_256(im)
+                out.append({
+                    "exposure": 0.18,
+                    "blur": 0.94 if sh < 1.5 else 0.72,
+                    "noise": 0.01,
+                    "codec_lr": 0.18 if sh < 1.5 else 0.45,
+                    "p_clean": 0.0,
+                })
+            return out
+
+        base_sh = v34_probe._sharpness_256(
+            cv2.GaussianBlur(crop, (0, 0), sigmaX=7.5, sigmaY=7.5, borderType=cv2.BORDER_REFLECT_101)
+        )
+        self.assertLess(base_sh, 0.35)
+
+        best_r, best_img, rep = v34_probe.choose_closed_loop_mosaic_sigma(
+            crop, 7.5, detected_period=19.0, probe_batch_fn=_fake_batch
+        )
+        self.assertTrue(rep["refined"])
+        self.assertLessEqual(best_r, 4.0)
+        self.assertGreaterEqual(v34_probe._sharpness_256(best_img), 0.50)
+
 
 if __name__ == "__main__":
     unittest.main()

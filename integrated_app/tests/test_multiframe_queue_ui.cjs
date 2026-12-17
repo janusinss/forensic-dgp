@@ -7,6 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const {
+  createQueue,
   createLiveQueue,
   formatTimestamp,
   computeBestFrameScore,
@@ -315,8 +316,16 @@ test('implementation.js live queue UI handles staging, live enqueue during resto
       const e = { preventDefault() {}, target: this, ...evt };
       for (const fn of this.listeners.get(e.type) || []) await fn(e);
     }
-    append(...nodes) { this.children.push(...nodes); }
-    replaceChildren(...nodes) { this.children = [...nodes]; }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === 'object') n.parentElement = this;
+        this.children.push(n);
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
     closest(sel) { return sel === '.work-screen' ? new MockNode('section') : null; }
     querySelector() { return null; }
     querySelectorAll() { return []; }
@@ -675,6 +684,10 @@ test('implementation.js live queue UI handles staging, live enqueue during resto
   assert.equal(byId('staged-basket-body').classList.contains('hidden'), false);
 
   assert.equal(byId('missing-features-bar').classList.contains('hidden'), false);
+  assert.equal(byId('toggle-missing-features').checked, false);
+  assert.equal(byId('brush-result-input-overlay').classList.contains('hidden'), true);
+  byId('toggle-missing-features').checked = true;
+  await byId('toggle-missing-features').dispatchEvent({ type: 'change' });
   assert.equal(byId('brush-result-input-overlay').classList.contains('hidden'), false);
   byId('toggle-missing-features').checked = false;
   await byId('toggle-missing-features').dispatchEvent({ type: 'change' });
@@ -718,6 +731,16 @@ test('strict CSP compliance and pinned cache-busting query versions remain intac
   assert.ok(html.includes('id="step2-prep-strength"'));
   assert.ok(html.includes('id="options-prep-compare"'));
   assert.ok(html.includes('id="result-side-by-side"'));
+  assert.ok(html.includes('<input id="toggle-missing-features" type="checkbox">'));
+  assert.equal(html.includes('id="toggle-missing-features" type="checkbox" checked'), false);
+  const resultSecIdx = html.indexOf('data-screen="result"');
+  const rightPanelIdx = html.indexOf('class="work-visual gallery-visual picture-result-visual"', resultSecIdx);
+  assert.ok(resultSecIdx > 0 && rightPanelIdx > resultSecIdx);
+  for (const leftId of ['id="result-queue-toolbar"', 'id="brush-input-advisories"', 'id="missing-features-bar"']) {
+    const pos = html.indexOf(leftId, resultSecIdx);
+    assert.ok(pos > resultSecIdx && pos < rightPanelIdx, `${leftId} must live in left .work-controls panel`);
+  }
+  assert.ok(html.indexOf('class="restored-primary-figure"', rightPanelIdx) > rightPanelIdx);
 });
 
 test('viewport-workbench allows Change input settings, run-back, Back to Step 1, and clickable journey steps after batch restoration', () => {
@@ -1064,6 +1087,7 @@ test('Step 2 preparation filter selector previews live Auto/preset output and fo
   const byId = id => {
     if (!els.has(id)) {
       const el = new MiniEl(id === 'brush-form' ? 'form' : 'div', id);
+      el.parentElement = new MiniEl('div');
       if (id === 'brush-model') el.value = 'v3';
       if (id === 'brush-restoration') el.value = 'auto';
       if (id === 'brush-preparation') el.value = 'bypass';
@@ -1222,4 +1246,331 @@ test('Step 2 preparation filter selector previews live Auto/preset output and fo
   await new Promise(r => setTimeout(r, 0));
   assert.equal(lastEnqueueJson.prep_preset, 'pixelate_degrid');
   assert.equal(lastEnqueueJson.prep_strength, 4.0);
+});
+
+test('Step 2 prep-preview works in Video CCTV and Multi-Frame Basket, and multi-filter expands per face across Picture, Video, and Basket', async () => {
+  class MiniClassList {
+    constructor() { this._set = new Set(); }
+    add(...xs) { xs.forEach(x => this._set.add(x)); }
+    remove(...xs) { xs.forEach(x => this._set.delete(x)); }
+    contains(x) { return this._set.has(x); }
+    toggle(x, force) {
+      const next = force === undefined ? !this._set.has(x) : Boolean(force);
+      if (next) this._set.add(x); else this._set.delete(x);
+      return next;
+    }
+  }
+  class MiniEl {
+    constructor(tag, id = '') {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.classList = new MiniClassList();
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.children = [];
+      this.dataset = {};
+      this.textContent = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.src = '';
+    }
+    get className() { return [...this.classList._set].join(' '); }
+    set className(v) {
+      this.classList._set = new Set(String(v || '').trim().split(/\s+/).filter(Boolean));
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); if (k === 'src') this.src = ''; }
+    hasAttribute(k) { return this.attributes.has(k); }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    async dispatchEvent(evt) {
+      const e = evt || { type: '' };
+      if (!e.preventDefault) e.preventDefault = () => {};
+      for (const fn of this.listeners.get(e.type) || []) await fn(e);
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === 'object') n.parentElement = this;
+        this.children.push(n);
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes);
+    }
+    _matches(sel) {
+      const s = String(sel || '').trim();
+      if (!s) return false;
+      if (s.startsWith('.')) return Boolean(this.classList?.contains(s.slice(1)));
+      if (s.startsWith('#')) return this.id === s.slice(1);
+      return this.tagName === s.toUpperCase();
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = nodes => {
+        for (const n of nodes || []) {
+          if (n && typeof n._matches === 'function' && n._matches(sel)) out.push(n);
+          if (n && Array.isArray(n.children)) walk(n.children);
+        }
+      };
+      walk(this.children);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    closest() { return null; }
+    getContext() {
+      return {
+        drawImage() {},
+        getImageData: () => ({ data: new Uint8ClampedArray(256 * 256 * 4) }),
+        putImageData() {},
+        clearRect() {},
+      };
+    }
+    focus() {}
+  }
+
+  const els = new Map();
+  const byId = id => {
+    if (!els.has(id)) {
+      const el = new MiniEl(id === 'brush-form' ? 'form' : 'div', id);
+      el.parentElement = new MiniEl('div');
+      if (id === 'brush-model') el.value = 'v3';
+      if (id === 'brush-restoration') el.value = 'auto';
+      if (id === 'brush-preparation') el.value = 'bypass';
+      if (id === 'step2-prep-preset') el.value = 'auto';
+      if (id === 'step2-prep-strength') el.value = '3.0';
+      if (id === 'step2-prep-strength-row') el.classList.add('hidden');
+      if (id === 'options-prep-compare') el.classList.add('hidden');
+      if (id === 'options-prefilter-compare') el.classList.add('hidden');
+      if (id === 'step2-prefilter-card') el.classList.add('hidden');
+      if (id === 'brush-include-bundle') el.checked = false;
+      els.set(id, el);
+    }
+    return els.get(id);
+  };
+  const winListeners = new Map();
+  const prepCalls = [];
+  const enqueueBodies = [];
+  let stageCounter = 0;
+  let nextEnqueueError = null;
+
+  class MockFormData {
+    constructor() { this._m = new Map(); }
+    append(k, v) { this._m.set(k, v); }
+    set(k, v) { this._m.set(k, v); }
+    get(k) { return this._m.get(k); }
+  }
+  const winObj = {
+    captureGeometry: { makeView: () => ({}), pointerToSource: () => [0, 0], isValidCropRect: () => true },
+    createRestorationQueue: createQueue,
+    restorationQueueLimit: 12,
+    createLiveRestorationQueue: createLiveQueue,
+    addEventListener(t, fn) { (winListeners.get(t) || winListeners.set(t, []).get(t)).push(fn); },
+    dispatchEvent(evt) { for (const fn of winListeners.get(evt.type) || []) fn(evt); },
+    location: { protocol: 'http:' },
+  };
+  const sandbox = {
+    window: winObj,
+    document: {
+      getElementById: byId,
+      createElement: tag => new MiniEl(tag),
+      addEventListener() {},
+      querySelectorAll: () => [],
+    },
+    FormData: MockFormData,
+    Image: class { constructor() { this.naturalWidth = 256; this.naturalHeight = 256; } async decode() {} },
+    ImageData: class { constructor(data, width, height) { this.data = data; this.width = width; this.height = height; } },
+    Blob,
+    File: class MockFile { constructor(parts, name, opts = {}) { this.name = name; this.type = opts.type || 'image/png'; this.size = 1024; } },
+    Event: class { constructor(type) { this.type = type; } },
+    CustomEvent: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    fetch: async (url, opts = {}) => {
+      if (url === '/face/restoration/status') {
+        return { ok: true, json: async () => ({ available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0, automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' } }) };
+      }
+      if (url === '/face/restoration/inspect') {
+        return { ok: true, json: async () => ({ width: 256, height: 256, source: PNG_1X1, neural_calls: 0, face_crops: [] }) };
+      }
+      if (url === '/face/restoration/prefilter-preview') {
+        return { ok: true, json: async () => ({ detected: false, neural_calls: 0 }) };
+      }
+      if (url === '/face/restoration/prep-preview') {
+        prepCalls.push({
+          preset: opts.body.get('prep_preset'),
+          strength: opts.body.get('prep_strength'),
+          captureId: opts.body.get('capture_id') || '',
+          cropToken: opts.body.get('crop_token') || '',
+          hasFile: Boolean(opts.body.get('file')),
+          tokenHeader: opts.headers?.['X-Capture-Token'] || '',
+        });
+        const preset = opts.body.get('prep_preset');
+        return {
+          ok: true,
+          json: async () => ({
+            neural_calls: 0,
+            preset,
+            preset_label: preset === 'pixelate_degrid' ? 'Pixelate + Smooth (LCD De-Grid)' : 'Auto (Recommended)',
+            strength: Number(opts.body.get('prep_strength')),
+            original_preview: PNG_1X1,
+            prepared_preview: PNG_1X1,
+            before_sharpness: 60.0,
+            prepared_sharpness: preset === 'pixelate_degrid' ? 11.2 : 42.5,
+            summary_text: preset === 'pixelate_degrid' ? 'Pixelate + Smooth' : 'Auto: Direct',
+          }),
+        };
+      }
+      if (url === '/face/restoration/queue/stage') {
+        stageCounter += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            crop_token: `tok-${stageCounter}`,
+            face_label: opts.body.get('face_label') || `Face ${stageCounter}`,
+            thumbnail: PNG_1X1,
+            precheck_pill: { label: 'Optimal', tone: 'optimal', reasons: [] },
+          }),
+        };
+      }
+      if (url === '/face/restoration/queue/enqueue') {
+        if (nextEnqueueError) {
+          const errPayload = nextEnqueueError;
+          nextEnqueueError = null;
+          return { ok: false, status: 422, json: async () => errPayload };
+        }
+        const body = JSON.parse(opts.body);
+        enqueueBodies.push(body);
+        return {
+          ok: true,
+          json: async () => ({
+            run_id: `run-${enqueueBodies.length}`,
+            status: 'done',
+            active: false,
+            items: [],
+            total_count: body.items.length,
+            completed_count: 0,
+            queued_count: 0,
+            error_count: 0,
+          }),
+        };
+      }
+      return { ok: false, json: async () => ({}) };
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: fn => { fn(); return 1; },
+    clearTimeout: () => {},
+    requestAnimationFrame: fn => { fn(); return 1; },
+    cancelAnimationFrame: () => {},
+    URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} },
+    Uint8Array, Uint8ClampedArray, Number, String, Array, Object, Boolean, Math, JSON, Set, Map, Promise, Error, Date,
+  };
+  vm.runInNewContext(
+    fs.readFileSync(path.join(__dirname, '..', 'static', 'implementation.js'), 'utf8'),
+    sandbox,
+    { filename: 'implementation.js' }
+  );
+  await new Promise(r => setTimeout(r, 0));
+
+  // 1) Direct Video CCTV: Step 2 shows live preparation comparison preview (Auto + switched filter)!
+  const vFile1 = new sandbox.File(['v1'], 'vid1.png', { type: 'image/png' });
+  const vFile2 = new sandbox.File(['v2'], 'vid2.png', { type: 'image/png' });
+  const okVideo = winObj.restorationInput.useVideo(
+    [
+      { file: vFile1, captureId: 'cap-v1', faceNumber: 1, frameIndex: 10, timestampSec: 1.5 },
+      { file: vFile2, captureId: 'cap-v2', faceNumber: 2, frameIndex: 10, timestampSec: 1.5 },
+    ],
+    { isCurrent: () => true, token: 'tok-video-secret' }
+  );
+  assert.equal(okVideo, true);
+  winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(prepCalls.length >= 1, true);
+  assert.equal(prepCalls[prepCalls.length - 1].captureId, 'cap-v1');
+  assert.equal(prepCalls[prepCalls.length - 1].tokenHeader, 'tok-video-secret');
+  assert.equal(byId('options-prep-compare').classList.contains('hidden'), false);
+  assert.match(byId('options-prep-caption').textContent, /Face 1/);
+
+  // Switching Preparation filter in Video CCTV refreshes live preview!
+  byId('step2-prep-preset').value = 'pixelate_degrid';
+  await byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(prepCalls[prepCalls.length - 1].preset, 'pixelate_degrid');
+  assert.equal(byId('options-prep-compare').classList.contains('hidden'), false);
+
+  // Add 2 Preparation filter variants on Direct Video (2 faces x 2 filters = 4 enqueued items)!
+  byId('step2-prep-preset').value = 'auto';
+  await byId('step2-add-filter-variant').dispatchEvent({ type: 'click' });
+  byId('step2-prep-preset').value = 'pixelate_degrid';
+  byId('step2-prep-strength').value = '4.0';
+  await byId('step2-add-filter-variant').dispatchEvent({ type: 'click' });
+  assert.equal(byId('step2-prep-variants').children.length, 2);
+
+  await byId('brush-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 0));
+  const videoEnqueue = enqueueBodies[enqueueBodies.length - 1];
+  assert.equal(videoEnqueue.items.length, 4);
+  assert.equal(videoEnqueue.items[0].crop_token, videoEnqueue.items[1].crop_token);
+  assert.equal(videoEnqueue.items[0].prep_preset, 'auto');
+  assert.equal(videoEnqueue.items[1].prep_preset, 'pixelate_degrid');
+  assert.equal(videoEnqueue.items[1].prep_strength, 4.0);
+
+  // 2) Single Picture with 2 filters expands to 2 outputs sharing 1 crop_token!
+  const pFile = new sandbox.File(['p1'], 'single.png', { type: 'image/png' });
+  await winObj.restorationInput.use(pFile);
+  winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await new Promise(r => setTimeout(r, 0));
+  byId('step2-prep-preset').value = 'auto';
+  await byId('step2-add-filter-variant').dispatchEvent({ type: 'click' });
+  byId('step2-prep-preset').value = 'gaussian_blur';
+  byId('step2-prep-strength').value = '2.5';
+  await byId('step2-add-filter-variant').dispatchEvent({ type: 'click' });
+  await byId('brush-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 0));
+  const singleEnqueue = enqueueBodies[enqueueBodies.length - 1];
+  assert.equal(singleEnqueue.items.length, 2);
+  assert.equal(singleEnqueue.items[0].crop_token, singleEnqueue.items[1].crop_token);
+  assert.deepEqual(
+    singleEnqueue.items.map(it => [it.prep_preset, it.prep_strength]),
+    [['auto', 3.0], ['gaussian_blur', 2.5]]
+  );
+
+  // 3) Multi-Frame Basket (Image/Video staged faces) previews via crop_token and expands 2 faces x 2 filters = 4!
+  await winObj.restorationInput.stageCurrentPictureCrop();
+  await winObj.restorationInput.stageCurrentPictureCrop();
+  await byId('basket-continue').dispatchEvent({ type: 'click' });
+  winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(prepCalls[prepCalls.length - 1].cropToken.startsWith('tok-'));
+  assert.equal(byId('options-prep-compare').classList.contains('hidden'), false);
+
+  await byId('step2-clear-filter-variants').dispatchEvent({ type: 'click' });
+  assert.equal(byId('step2-prep-variants').children.length, 0);
+  byId('step2-prep-preset').value = 'auto';
+  await byId('step2-add-filter-variant').dispatchEvent({ type: 'click' });
+  byId('step2-prep-preset').value = 'pixelate_degrid';
+  byId('step2-prep-strength').value = '3.5';
+  await byId('step2-add-filter-variant').dispatchEvent({ type: 'click' });
+  await byId('brush-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 0));
+  const basketEnqueue = enqueueBodies[enqueueBodies.length - 1];
+  assert.equal(basketEnqueue.items.length, 4);
+  assert.equal(basketEnqueue.items[0].crop_token, basketEnqueue.items[1].crop_token);
+  assert.equal(basketEnqueue.items[2].crop_token, basketEnqueue.items[3].crop_token);
+  assert.deepEqual(
+    basketEnqueue.items.map(it => it.prep_preset),
+    ['auto', 'pixelate_degrid', 'auto', 'pixelate_degrid']
+  );
+
+  // 4) Stale-backend 422 array detail (extra_forbidden on prep_preset) surfaces restart hint clearly!
+  nextEnqueueError = {
+    detail: [{ type: 'extra_forbidden', loc: ['body', 'items', 0, 'prep_preset'], msg: 'Extra inputs are not permitted' }],
+  };
+  await byId('brush-form').dispatchEvent({ type: 'submit' });
+  await new Promise(r => setTimeout(r, 0));
+  assert.match(byId('brush-error').textContent, /Restart the Forensic DGP app\/server/i);
 });

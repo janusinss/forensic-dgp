@@ -30,7 +30,7 @@ from .runtime import prepare_crop
 
 MAX_STAGED_CROPS = 48
 MAX_RUNS = 16
-MAX_ITEMS_PER_RUN = 24
+MAX_ITEMS_PER_RUN = 72
 MAX_MULTI_BUNDLE_BYTES = 96 * 1024 * 1024
 ALLOWED_SOURCE_TYPES = ('video_frame', 'picture')
 
@@ -250,6 +250,8 @@ class EnqueueItemSpec(BaseModel):
     crop_token: str
     face_label: str | None = None
     subject_group: str | None = None
+    prep_preset: str | None = None
+    prep_strength: float | None = None
 
 
 class EnqueueRequest(BaseModel):
@@ -626,6 +628,26 @@ class RestorationQueueManager:
             'neural_calls': 0,
         }
 
+    def get_staged_preview_input(self, crop_token: str) -> dict:
+        with self._lock:
+            rec = self._staged.get(crop_token)
+            if rec is None:
+                raise HTTPException(404, 'Staged crop is no longer available for preview.')
+            raw_bytes = rec.get('uploaded_bytes')
+            use_crop_png = raw_bytes is None
+            if use_crop_png:
+                raw_bytes = rec.get('crop_png')
+            if not raw_bytes:
+                raise HTTPException(404, 'Staged crop is no longer available for preview.')
+            is_video = rec['source_type'] == 'video_frame' and bool(rec.get('capture_evidence')) and not use_crop_png
+            return {
+                'contents': raw_bytes,
+                'is_video': is_video,
+                'capture_id': rec.get('capture_id', '') if is_video else '',
+                'picture_crop': None if (is_video or use_crop_png) else copy.deepcopy(rec.get('picture_crop')),
+                'capture_evidence': copy.deepcopy(rec.get('capture_evidence')) if is_video else None,
+            }
+
     def enqueue_items(self, req: EnqueueRequest) -> dict:
         from . import app as appmod
 
@@ -686,6 +708,20 @@ class RestorationQueueManager:
                 self._item_seq += 1
                 item_id = f'item-{self._item_seq}'
                 order_index = len(run['items'])
+                spec_preset_raw = str(spec.prep_preset).strip().lower() if spec.prep_preset is not None else ''
+                item_preset = (
+                    spec_preset_raw
+                    if spec_preset_raw in appmod.OPERATOR_PREP_PRESETS
+                    else run['settings']['prep_preset']
+                )
+                if (
+                    spec.prep_strength is not None
+                    and not isinstance(spec.prep_strength, bool)
+                    and math.isfinite(float(spec.prep_strength))
+                ):
+                    item_strength = max(0.5, min(8.0, float(spec.prep_strength)))
+                else:
+                    item_strength = run['settings']['prep_strength']
                 item = {
                     'item_id': item_id,
                     'order_index': order_index,
@@ -699,6 +735,9 @@ class RestorationQueueManager:
                     'picture_crop': copy.deepcopy(rec.get('picture_crop')),
                     'landmarks_5pt': copy.deepcopy(rec['landmarks_5pt']),
                     'subject_group': _sanitize_label(spec.subject_group, max_len=48) if spec.subject_group is not None else rec['subject_group'],
+                    'prep_preset': item_preset,
+                    'prep_strength': item_strength,
+                    'prep_preset_label': appmod.OPERATOR_PREP_PRESETS.get(item_preset, item_preset),
                     'native_size': list(rec['native_size']),
                     'original_source_size': list(rec.get('original_source_size') or rec.get('source_size') or rec['native_size']),
                     'thumbnail': rec['thumbnail'],
@@ -788,6 +827,9 @@ class RestorationQueueManager:
                 'frame_index': item['frame_index'],
                 'timestamp_sec': item['timestamp_sec'],
                 'subject_group': item['subject_group'],
+                'prep_preset': item.get('prep_preset', 'auto'),
+                'prep_strength': item.get('prep_strength', 3.0),
+                'prep_preset_label': item.get('prep_preset_label', ''),
                 'is_best_frame': best_id == item_id,
                 'best_item_id': best_id,
                 'result': item['result'],
@@ -889,6 +931,9 @@ class RestorationQueueManager:
                 'bbox': it['bbox'],
                 'landmarks_5pt': it['landmarks_5pt'],
                 'subject_group': it['subject_group'],
+                'prep_preset': it.get('prep_preset', 'auto'),
+                'prep_strength': it.get('prep_strength', 3.0),
+                'prep_preset_label': it.get('prep_preset_label', ''),
                 'native_size': it['native_size'],
                 'thumbnail': it['thumbnail'],
                 'precheck_pill': it['precheck_pill'],
@@ -965,6 +1010,8 @@ class RestorationQueueManager:
                 self._active_item_id = item_id
                 settings = copy.deepcopy(run['settings'])
                 staged_snap = copy.copy(staged)
+                item_prep_preset = item.get('prep_preset', settings.get('prep_preset', 'auto'))
+                item_prep_strength = item.get('prep_strength', settings.get('prep_strength', 3.0))
                 item_meta_snap = {
                     'item_id': item['item_id'],
                     'order_index': item['order_index'],
@@ -976,6 +1023,9 @@ class RestorationQueueManager:
                     'bbox': copy.deepcopy(item['bbox']),
                     'landmarks_5pt': copy.deepcopy(item['landmarks_5pt']),
                     'subject_group': item['subject_group'],
+                    'prep_preset': item_prep_preset,
+                    'prep_strength': item_prep_strength,
+                    'prep_preset_label': item.get('prep_preset_label', ''),
                 }
 
             # Strictly sequential single-worker execution through existing Step 2 + Step 3 pipeline.
@@ -1014,8 +1064,8 @@ class RestorationQueueManager:
                             include_smoothed_frame=False,
                             apply_periodic_filter=settings['apply_periodic_filter'],
                             prefilter_token='',
-                            prep_preset=settings.get('prep_preset', 'auto'),
-                            prep_strength=settings.get('prep_strength', 3.0),
+                            prep_preset=item_prep_preset,
+                            prep_strength=item_prep_strength,
                             capture_evidence_override=staged_snap.get('capture_evidence') if is_video else None,
                             return_payloads=True,
                         )
@@ -1243,6 +1293,8 @@ def _extract_item_diagnostic_row(idx: int, item: dict, *, best_id: str | None) -
         'alignment_fallback_reason': align_fb_reason,
         'step2_route': step2_route,
         'step2_stages': step2_stages_str,
+        'prep_preset': str(item.get('prep_preset') or 'auto'),
+        'prep_strength': item.get('prep_strength', 3.0),
         'step2_rollback': step2_rollback,
         'operating_tier': tier,
         'advisories': '; '.join(adv_codes) if adv_codes else 'none',
@@ -1257,31 +1309,87 @@ def _extract_item_diagnostic_row(idx: int, item: dict, *, best_id: str | None) -
     }
 
 
-def _render_contact_sheets(
+_SHORT_PREP_LABELS = {
+    'auto': 'Auto',
+    'none': 'None (Direct)',
+    'pixelate_degrid': 'Pixelate + Smooth',
+    'gaussian_blur': 'Gaussian Blur',
+    'mosaic_pixelation': 'Mosaic Cleanup',
+    'lcd_moire_scanlines': 'LCD Stripes',
+    'macroblock_deblocking': 'Macroblock Deblock',
+    'noise_denoise': 'Noise Denoise',
+    'motion_blur': 'Motion Blur',
+    'edge_deringing': 'Edge Deringing',
+    'gradient_debanding': 'Gradient Debanding',
+    'tangent_antialiasing': 'Antialiasing',
+    'chroma_debleeding': 'Color Bleeding',
+    'low_light_haze_glare': 'Low-Light / Haze',
+}
+
+
+def _short_filter_title(row: dict) -> str:
+    preset = str(row.get('prep_preset') or 'auto').strip().lower()
+    base = _SHORT_PREP_LABELS.get(preset, preset)
+    if preset in ('auto', 'none'):
+        return base
+    strength = row.get('prep_strength')
+    if isinstance(strength, (int, float)) and not isinstance(strength, bool) and math.isfinite(float(strength)):
+        return f'{base} ({float(strength):.1f})'
+    return base
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    s = str(text or '').strip()
+    if len(s) <= max_chars:
+        return s
+    return s[: max(1, max_chars - 3)].rstrip() + '...'
+
+
+def _wrap_lines(text: str, max_chars: int, max_lines: int = 2) -> list[str]:
+    words = str(text or '').strip().split()
+    if not words:
+        return ['']
+    lines: list[str] = []
+    cur = ''
+    for w in words:
+        if len(w) > max_chars:
+            if cur:
+                lines.append(cur)
+                cur = ''
+            lines.append(_truncate_text(w, max_chars))
+        elif not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= max_chars:
+            cur = f'{cur} {w}'
+        else:
+            lines.append(cur)
+            cur = w
+        if len(lines) >= max_lines:
+            break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    if len(lines) == max_lines and len(' '.join(words)) > sum(len(l) for l in lines) + max_lines - 1:
+        lines[-1] = _truncate_text(lines[-1], max_chars)
+    return lines[:max_lines]
+
+
+def _render_comparison_table(
     *,
     run_id: str,
     completed_items: list[dict],
     diag_rows_by_id: dict[str, dict],
-    items_per_page: int = 5,
-) -> list[tuple[str, bytes]]:
-    """Render high-legibility Before | Auto Output | Restored review plates (4-6 items per page)."""
-    if not completed_items:
-        return []
+) -> bytes:
+    """Render ONE single unified comparison table PNG for all completed outputs in the ZIP.
+
+    - Single-face multi-filter (2..6 outputs sharing one crop_token): horizontal comparison table
+      with Original on the left and each filter's Restored (top) + Prepared (bottom) side-by-side.
+    - Multi-face / general batch: single vertical comparison table with Item/Filter & Diagnostics |
+      Before | Prepared | Restored (highlighted) and adaptive panel sizing.
+    """
     font_title = _load_contact_font(16, bold=True)
     font_head = _load_contact_font(13, bold=True)
     font_body = _load_contact_font(12, bold=False)
     font_small = _load_contact_font(11, bold=True)
-
-    panel = 256
-    gap = 14
-    pad = 18
-    sheet_w = pad * 2 + panel * 3 + gap * 2  # 832 px
-    header_h = 54
-    col_bar_h = 26
-    row_footer_h = 54
-    row_h = panel + row_footer_h + 14
-    total_pages = int(math.ceil(len(completed_items) / float(items_per_page)))
-    pages: list[tuple[str, bytes]] = []
 
     tier_colors = {
         'optimal': (23, 107, 82),
@@ -1290,79 +1398,239 @@ def _render_contact_sheets(
         'hard_blocked': (145, 28, 28),
     }
 
-    for page_idx in range(total_pages):
-        chunk = completed_items[page_idx * items_per_page:(page_idx + 1) * items_per_page]
-        sheet_h = header_h + col_bar_h + len(chunk) * row_h + pad
+    tokens = [str(it.get('crop_token') or '') for it in completed_items]
+    is_single_face_multifilter = (
+        2 <= len(completed_items) <= 6
+        and bool(tokens[0])
+        and len(set(tokens)) == 1
+    )
+
+    if is_single_face_multifilter:
+        panel = 256
+        gap = 12
+        pad = 16
+        header_h = 56
+        col_head_h = 48
+        row_lbl_h = 20
+        footer_h = 68
+        num_cols = len(completed_items) + 1
+        sheet_w = pad * 2 + num_cols * panel + (num_cols - 1) * gap
+        y_col_head = header_h + 8
+        y_row1_lbl = y_col_head + col_head_h + 8
+        y_row1_img = y_row1_lbl + row_lbl_h
+        y_row2_lbl = y_row1_img + panel + 10
+        y_row2_img = y_row2_lbl + row_lbl_h
+        y_footer = y_row2_img + panel + 8
+        sheet_h = y_footer + footer_h + pad
+
         canvas = Image.new('RGB', (sheet_w, sheet_h), (18, 26, 24))
         draw = ImageDraw.Draw(canvas)
 
-        # Sheet top banner
+        first_row = diag_rows_by_id[completed_items[0]['item_id']]
         draw.rectangle([0, 0, sheet_w, header_h], fill=(15, 44, 36))
         draw.text(
             (pad, 10),
-            f'Forensic DGP — Collective Diagnostic Contact Sheet (Page {page_idx + 1} of {total_pages})',
+            f'Forensic DGP — Single-Face Multi-Filter Comparison Table ({len(completed_items)} Filters)',
             fill=(232, 244, 236),
             font=font_title,
         )
         draw.text(
-            (pad, 32),
-            f'Run {run_id[:8]}  |  Completed Items: {len(completed_items)}  |  Panels: Before / Auto Output (Prepared) / Restored',
+            (pad, 33),
+            _truncate_text(
+                f"Run {run_id[:8]}  |  Source: {first_row['source_filename']}  |  Native: {first_row['native_size']}  |  Top row: Restored outputs  |  Bottom row: Prepared inputs",
+                148,
+            ),
             fill=(186, 212, 198),
             font=font_body,
         )
 
-        # Column headers
-        col_y = header_h + 5
-        col_titles = ('Before (Original 256)', 'Auto Output (Prepared 256)', 'Restored (V3.4 256)')
-        for c_idx, c_title in enumerate(col_titles):
-            cx = pad + c_idx * (panel + gap)
-            draw.text((cx + 4, col_y), c_title, fill=(219, 236, 135), font=font_small)
+        # Column 0: Original reference input + summary card
+        x0 = pad
+        draw.rectangle([x0, y_col_head, x0 + panel - 1, y_col_head + col_head_h - 1], fill=(24, 38, 34), outline=(56, 82, 74), width=1)
+        draw.text((x0 + 8, y_col_head + 7), 'Original (Before)', fill=(238, 246, 241), font=font_head)
+        draw.text((x0 + 8, y_col_head + 26), f"Native {first_row['native_size']}  |  Raw {_fmt_num(first_row['sharpness_before'])} px^2", fill=(182, 206, 194), font=font_body)
+        draw.text((x0 + 2, y_row1_lbl + 2), 'INPUT CROP (256)', fill=(186, 212, 198), font=font_small)
+        im_orig = _decode_panel_image((completed_items[0].get('payloads') or {}).get('original-256.png'), panel)
+        canvas.paste(im_orig, (x0, y_row1_img))
+        draw.rectangle([x0, y_row1_img, x0 + panel - 1, y_row1_img + panel - 1], outline=(82, 114, 104), width=1)
 
-        for local_i, item in enumerate(chunk):
-            global_i = page_idx * items_per_page + local_i + 1
+        draw.text((x0 + 2, y_row2_lbl + 2), 'INPUT SUMMARY', fill=(186, 212, 198), font=font_small)
+        draw.rectangle([x0, y_row2_img, x0 + panel - 1, y_row2_img + panel - 1], fill=(22, 34, 31), outline=(56, 82, 74), width=1)
+        best_row = next((diag_rows_by_id[it['item_id']] for it in completed_items if diag_rows_by_id[it['item_id']]['is_best_frame']), None)
+        summary_lines = [
+            f"Source: {_truncate_text(first_row['source_filename'], 28)}",
+            f"Native: {first_row['native_size']}",
+            f"Before Sharpness: {_fmt_num(first_row['sharpness_before'])} px^2",
+            f"Tier: {first_row['operating_tier']}",
+            f"Route: {_truncate_text(first_row['alignment_route'], 26)}",
+            f"Advisories: {_truncate_text(first_row['advisories'], 24)}",
+            f"Missing: {_truncate_text(first_row.get('missing_features', 'none'), 25)}",
+        ]
+        if best_row:
+            summary_lines.append('')
+            summary_lines.append(f"Best Frame: {_truncate_text(_short_filter_title(best_row), 22)}")
+        sy = y_row2_img + 14
+        for sline in summary_lines:
+            color = (219, 236, 135) if sline.startswith('Best Frame:') else (210, 228, 218)
+            draw.text((x0 + 10, sy), sline, fill=color, font=font_small if sline.startswith('Best Frame:') else font_body)
+            sy += 24 if sline else 10
+
+        draw.rectangle([x0, y_footer, x0 + panel - 1, y_footer + footer_h - 1], fill=(24, 38, 34), outline=(56, 82, 74), width=1)
+        draw.text((x0 + 8, y_footer + 10), 'Compare restored outputs', fill=(219, 236, 135), font=font_small)
+        draw.text((x0 + 8, y_footer + 28), 'across columns 1..' + str(len(completed_items)), fill=(182, 206, 194), font=font_body)
+        draw.text((x0 + 8, y_footer + 46), 'See restored/ for full PNGs', fill=(154, 184, 170), font=font_body)
+
+        # Columns 1..K: one column per preparation filter
+        for idx, item in enumerate(completed_items, start=1):
             row = diag_rows_by_id[item['item_id']]
             payloads = item.get('payloads') or {}
-            y0 = header_h + col_bar_h + local_i * row_h
-
-            im_before = _decode_panel_image(payloads.get('original-256.png'), panel)
-            im_prep = _decode_panel_image(payloads.get('prepared-256.png') or payloads.get('original-256.png'), panel)
-            im_after = _decode_panel_image(payloads.get('result.png'), panel)
-            for c_idx, img_panel in enumerate((im_before, im_prep, im_after)):
-                px = pad + c_idx * (panel + gap)
-                canvas.paste(img_panel, (px, y0))
-                draw.rectangle([px, y0, px + panel - 1, y0 + panel - 1], outline=(56, 82, 74), width=1)
-
-            # Row footer strip with complete technical metadata
-            fy0 = y0 + panel
-            fy1 = fy0 + row_footer_h
-            draw.rectangle([pad, fy0, sheet_w - pad, fy1], fill=(24, 38, 34), outline=(56, 82, 74), width=1)
+            cx = pad + idx * (panel + gap)
+            is_best = bool(row['is_best_frame'])
+            hdr_bg = (22, 62, 50) if is_best else (24, 38, 34)
+            hdr_border = (110, 231, 183) if is_best else (56, 82, 74)
+            draw.rectangle([cx, y_col_head, cx + panel - 1, y_col_head + col_head_h - 1], fill=hdr_bg, outline=hdr_border, width=2 if is_best else 1)
+            f_title = _truncate_text(f"{idx:02d}. {_short_filter_title(row)}", 30)
+            draw.text((cx + 8, y_col_head + 6), f_title, fill=(244, 250, 246), font=font_head)
 
             tier = row['operating_tier']
             badge_bg = tier_colors.get(tier, (90, 96, 94))
-            badge_txt = f"BEST · {tier.upper()}" if row['is_best_frame'] else tier.upper()
-            badge_w = min(176, max(82, len(badge_txt) * 7 + 16))
-            draw.rectangle([sheet_w - pad - badge_w - 6, fy0 + 6, sheet_w - pad - 6, fy0 + 25], fill=badge_bg)
-            draw.text((sheet_w - pad - badge_w, fy0 + 9), badge_txt, fill=(248, 252, 249), font=font_small)
+            badge_txt = f"BEST · {tier.upper()}" if is_best else tier.upper()
+            badge_w = min(panel - 16, max(72, len(badge_txt) * 7 + 12))
+            draw.rectangle([cx + 8, y_col_head + 25, cx + 8 + badge_w, y_col_head + 43], fill=badge_bg)
+            draw.text((cx + 13, y_col_head + 28), _truncate_text(badge_txt, 26), fill=(248, 252, 249), font=font_small)
 
-            line1 = (
-                f"[Item {global_i:02d}] {row['source_filename']}  |  native {row['native_size']}  |  "
-                f"route: {row['alignment_route']}  |  Step 2: {row['step2_stages']}"
+            draw.text((cx + 2, y_row1_lbl + 2), 'RESTORED (PRIMARY)', fill=(219, 236, 135) if is_best else (164, 222, 198), font=font_small)
+            im_after = _decode_panel_image(payloads.get('result.png'), panel)
+            canvas.paste(im_after, (cx, y_row1_img))
+            draw.rectangle([cx, y_row1_img, cx + panel - 1, y_row1_img + panel - 1], outline=(110, 231, 183) if is_best else (76, 128, 108), width=2 if is_best else 1)
+
+            draw.text((cx + 2, y_row2_lbl + 2), 'PREPARED INPUT', fill=(186, 212, 198), font=font_small)
+            im_prep = _decode_panel_image(payloads.get('prepared-256.png') or payloads.get('original-256.png'), panel)
+            canvas.paste(im_prep, (cx, y_row2_img))
+            draw.rectangle([cx, y_row2_img, cx + panel - 1, y_row2_img + panel - 1], outline=(56, 82, 74), width=1)
+
+            draw.rectangle([cx, y_footer, cx + panel - 1, y_footer + footer_h - 1], fill=(24, 38, 34), outline=hdr_border, width=1)
+            draw.text(
+                (cx + 8, y_footer + 7),
+                f"Sharp: {_fmt_num(row['sharpness_prepared'])} -> {_fmt_num(row['sharpness_after'])} px^2",
+                fill=(232, 244, 236),
+                font=font_small,
             )
-            if len(line1) > 96:
-                line1 = line1[:93] + '...'
-            line2 = (
-                f"Sharpness: {_fmt_num(row['sharpness_before'])} -> {_fmt_num(row['sharpness_prepared'])} -> "
-                f"{_fmt_num(row['sharpness_after'])} px^2  |  Tier: {tier}  |  Advisories: {row['advisories']}"
+            draw.text(
+                (cx + 8, y_footer + 27),
+                _truncate_text(f"Route: {row['alignment_route']}", 34),
+                fill=(182, 206, 194),
+                font=font_body,
             )
-            if len(line2) > 116:
-                line2 = line2[:113] + '...'
-            draw.text((pad + 8, fy0 + 7), line1, fill=(238, 246, 241), font=font_head)
-            draw.text((pad + 8, fy0 + 29), line2, fill=(182, 206, 194), font=font_body)
+            draw.text(
+                (cx + 8, y_footer + 46),
+                _truncate_text(f"Adv: {row['advisories']}", 34),
+                fill=(154, 184, 170),
+                font=font_body,
+            )
 
         buf = io.BytesIO()
         canvas.save(buf, format='PNG', optimize=True)
-        pages.append((f'contact_sheets/page_{page_idx + 1:02d}.png', buf.getvalue()))
-    return pages
+        return buf.getvalue()
+
+    # Multi-face / general single-image vertical comparison table
+    n_items = len(completed_items)
+    panel = 256 if n_items <= 10 else (192 if n_items <= 24 else 144)
+    info_w = 296
+    gap = 12
+    pad = 16
+    header_h = 54
+    col_bar_h = 28
+    row_pad = 12
+    row_h = panel + row_pad
+    sheet_w = pad * 2 + info_w + panel * 3 + gap * 3
+    sheet_h = max(400, header_h + col_bar_h + n_items * row_h + pad)
+
+    canvas = Image.new('RGB', (sheet_w, sheet_h), (18, 26, 24))
+    draw = ImageDraw.Draw(canvas)
+
+    draw.rectangle([0, 0, sheet_w, header_h], fill=(15, 44, 36))
+    draw.text(
+        (pad, 10),
+        f'Forensic DGP — Restoration Comparison Table ({n_items} {"Output" if n_items == 1 else "Outputs"})',
+        fill=(232, 244, 236),
+        font=font_title,
+    )
+    draw.text(
+        (pad, 32),
+        f'Run {run_id[:8]}  |  Columns: Item & Diagnostics / Before / Prepared / Restored (Primary)',
+        fill=(186, 212, 198),
+        font=font_body,
+    )
+
+    col_y = header_h + 7
+    x_info = pad
+    x_before = x_info + info_w + gap
+    x_prep = x_before + panel + gap
+    x_after = x_prep + panel + gap
+    draw.text((x_info + 4, col_y), 'Item / Filter & Diagnostics', fill=(186, 212, 198), font=font_small)
+    draw.text((x_before + 4, col_y), 'Before (Original)', fill=(186, 212, 198), font=font_small)
+    draw.text((x_prep + 4, col_y), 'Prepared Input', fill=(186, 212, 198), font=font_small)
+    draw.text((x_after + 4, col_y), 'Restored (Primary)', fill=(219, 236, 135), font=font_small)
+
+    prev_token = None
+    for idx, item in enumerate(completed_items, start=1):
+        row = diag_rows_by_id[item['item_id']]
+        payloads = item.get('payloads') or {}
+        y0 = header_h + col_bar_h + (idx - 1) * row_h
+        cur_token = str(item.get('crop_token') or '')
+        if idx > 1 and cur_token and prev_token and cur_token != prev_token:
+            draw.line([(pad, y0 - 6), (sheet_w - pad, y0 - 6)], fill=(70, 128, 108), width=2)
+        prev_token = cur_token
+
+        is_best = bool(row['is_best_frame'])
+        tier = row['operating_tier']
+        card_bg = (22, 46, 39) if is_best else (24, 38, 34)
+        card_border = (110, 231, 183) if is_best else (56, 82, 74)
+        draw.rectangle([x_info, y0, x_info + info_w - 1, y0 + panel - 1], fill=card_bg, outline=card_border, width=2 if is_best else 1)
+
+        badge_bg = tier_colors.get(tier, (90, 96, 94))
+        badge_txt = f"BEST · {tier.upper()}" if is_best else tier.upper()
+        badge_w = min(info_w - 78, max(72, len(badge_txt) * 7 + 12))
+        draw.text((x_info + 10, y0 + 9), f'#{idx:02d}', fill=(219, 236, 135), font=font_head)
+        draw.rectangle([x_info + info_w - badge_w - 8, y0 + 7, x_info + info_w - 8, y0 + 25], fill=badge_bg)
+        draw.text((x_info + info_w - badge_w - 3, y0 + 10), _truncate_text(badge_txt, 24), fill=(248, 252, 249), font=font_small)
+
+        ly = y0 + 30
+        label_lines = _wrap_lines(row['face_label'] or row['source_filename'], 34, max_lines=2)
+        for ll in label_lines:
+            draw.text((x_info + 10, ly), ll, fill=(240, 248, 242), font=font_head)
+            ly += 17
+        meta_lines = [
+            f"Filter: {_truncate_text(_short_filter_title(row), 28)}",
+            f"Native: {row['native_size']}  |  {row['alignment_route']}",
+            f"Sharp: {_fmt_num(row['sharpness_before'])} -> {_fmt_num(row['sharpness_prepared'])} -> {_fmt_num(row['sharpness_after'])}",
+        ]
+        if panel >= 192:
+            meta_lines.append(f"Adv: {_truncate_text(row['advisories'], 30)}")
+            if row.get('source_filename') and row['source_filename'] != row['face_label']:
+                meta_lines.append(f"File: {_truncate_text(row['source_filename'], 30)}")
+        line_step = 18 if panel >= 192 else 15
+        for ml in meta_lines:
+            if ly + 14 > y0 + panel - 4:
+                break
+            draw.text((x_info + 10, ly), ml, fill=(182, 206, 194), font=font_body)
+            ly += line_step
+
+        im_before = _decode_panel_image(payloads.get('original-256.png'), panel)
+        im_prep = _decode_panel_image(payloads.get('prepared-256.png') or payloads.get('original-256.png'), panel)
+        im_after = _decode_panel_image(payloads.get('result.png'), panel)
+        for px, img_panel, border_col, border_w in (
+            (x_before, im_before, (56, 82, 74), 1),
+            (x_prep, im_prep, (56, 82, 74), 1),
+            (x_after, im_after, (110, 231, 183) if is_best else (76, 132, 112), 2 if is_best else 1),
+        ):
+            canvas.paste(img_panel, (px, y0))
+            draw.rectangle([px, y0, px + panel - 1, y0 + panel - 1], outline=border_col, width=border_w)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format='PNG', optimize=True)
+    return buf.getvalue()
 
 
 def _build_diagnostic_reports(
@@ -1392,6 +1660,8 @@ def _build_diagnostic_reports(
         'alignment_fallback_reason',
         'step2_route',
         'step2_stages',
+        'prep_preset',
+        'prep_strength',
         'step2_rollback',
         'operating_tier',
         'advisories',
@@ -1458,6 +1728,16 @@ def _build_diagnostic_reports(
     return md_bytes, csv_bytes
 
 
+def _decode_optional_json(raw) -> dict | None:
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    try:
+        parsed = json.loads(bytes(raw).decode('utf-8'))
+        return parsed if isinstance(parsed, dict) else {'value': parsed}
+    except Exception:
+        return None
+
+
 def build_multi_item_audit_zip(
     *,
     run_id: str,
@@ -1466,8 +1746,13 @@ def build_multi_item_audit_zip(
     completed_items: list[dict],
     all_items: list[dict] | None = None,
 ) -> bytes:
-    """Bundle all completed items in a multi-frame/multi-face run with a SHA-256 manifest,
-    visual contact sheets, collective diagnostic summaries, and survey-ready exports."""
+    """Bundle all completed items into a compact, zero-duplication Audit ZIP:
+      - comparison_table.png        (single unified visual comparison table for all outputs)
+      - restored/01_<label>.png     (direct flat folder of restored PNGs, with _BEST suffix on winner)
+      - audit/01_<label>/           (before.png, prepared.png, consolidated record.json)
+      - diagnostic_summary.csv/.md  (tabular metrics + anomalies triage)
+      - manifest.json               (SHA-256 integrity manifest covering every file)
+    """
     best_id, ranking = rank_completed_items(completed_items)
     score_by_id = {row['item_id']: row['score'] for row in ranking}
 
@@ -1483,92 +1768,104 @@ def build_multi_item_audit_zip(
 
     diag_rows_by_id: dict[str, dict] = {}
     for idx, item in enumerate(completed_items, start=1):
-        folder = f"items/item_{idx:02d}_{_slug(item.get('face_label') or item['item_id'])}"
-        payloads = item.get('payloads') or {}
-        md = (item.get('result') or {}).get('metadata') or {}
-        item_file_refs: dict[str, dict] = {}
-
-        # Include core forensic artifacts per item (originals, auto-prepped inputs, restored PNG, JSON records).
-        keep_keys = (
-            'original-native.png',
-            'original-256.png',
-            'prepared-256.png',
-            'derived-native.png',
-            'result.png',
-            'restoration.json',
-            'automatic-decision.json',
-            'processing.json',
-            'capture/metadata.json',
-        )
-        for key in keep_keys:
-            raw = payloads.get(key)
-            if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
-                arc_name = f'{folder}/{key}'
-                pin = _add_file(arc_name, bytes(raw))
-                item_file_refs[key] = {'path': arc_name, **pin}
-
         diag_row = _extract_item_diagnostic_row(idx, item, best_id=best_id)
         diag_rows_by_id[item['item_id']] = diag_row
 
-        # Survey-ready copy for direct drop into outputs/post_defense_survey/handpicked/case_XX/.
-        survey_folder = f'survey_ready/item_{idx:02d}'
-        before_raw = payloads.get('original-256.png')
-        prep_raw = payloads.get('prepared-256.png') or before_raw
+    # 1) Single unified comparison table image right at root.
+    comparison_table_name = 'comparison_table.png'
+    if completed_items:
+        table_bytes = _render_comparison_table(
+            run_id=run_id,
+            completed_items=completed_items,
+            diag_rows_by_id=diag_rows_by_id,
+        )
+        _add_file(comparison_table_name, table_bytes)
+
+    # 2) Flat restored/ folder + compact audit/ per-item evidence (zero duplicated PNGs).
+    for idx, item in enumerate(completed_items, start=1):
+        diag_row = diag_rows_by_id[item['item_id']]
+        payloads = item.get('payloads') or {}
+        md = (item.get('result') or {}).get('metadata') or {}
+        is_best = bool(best_id is not None and best_id == item['item_id'])
+        item_slug = _slug(item.get('face_label') or item['item_id'])
+        best_suffix = '_BEST' if is_best else ''
+
+        restored_path = f'restored/{idx:02d}_{item_slug}{best_suffix}.png'
+        audit_folder = f'audit/{idx:02d}_{item_slug}'
+        item_file_refs: dict[str, dict] = {}
+
         after_raw = payloads.get('result.png')
-        if isinstance(before_raw, (bytes, bytearray)) and len(before_raw) > 0:
-            _add_file(f'{survey_folder}/before.png', bytes(before_raw))
-        if isinstance(prep_raw, (bytes, bytearray)) and len(prep_raw) > 0:
-            _add_file(f'{survey_folder}/prepared.png', bytes(prep_raw))
         if isinstance(after_raw, (bytes, bytearray)) and len(after_raw) > 0:
-            _add_file(f'{survey_folder}/after.png', bytes(after_raw))
+            pin = _add_file(restored_path, bytes(after_raw))
+            item_file_refs['restored'] = {'path': restored_path, **pin}
+
+        before_raw = payloads.get('original-256.png')
+        if isinstance(before_raw, (bytes, bytearray)) and len(before_raw) > 0:
+            arc_before = f'{audit_folder}/before.png'
+            pin = _add_file(arc_before, bytes(before_raw))
+            item_file_refs['before'] = {'path': arc_before, **pin}
+
+        prep_raw = payloads.get('prepared-256.png') or before_raw
+        if isinstance(prep_raw, (bytes, bytearray)) and len(prep_raw) > 0:
+            arc_prep = f'{audit_folder}/prepared.png'
+            pin = _add_file(arc_prep, bytes(prep_raw))
+            item_file_refs['prepared'] = {'path': arc_prep, **pin}
+
         advisory_banner = ' | '.join(t for t in diag_row['advisory_titles'] if t)
         inferred_group = 'out_of_scope' if diag_row['operating_tier'] in ('out_of_scope_warning', 'hard_blocked') else 'standard'
-        case_payload = {
-            'case_id': f'item_{idx:02d}',
-            'label': diag_row['face_label'],
-            'group': inferred_group,
-            'has_occlusion': False,
-            'advisory_banner': advisory_banner,
+        record_payload = {
+            'item_number': idx,
+            'item_id': item['item_id'],
+            'order_index': int(item.get('order_index', idx - 1)),
+            'face_label': diag_row['face_label'],
             'source_filename': diag_row['source_filename'],
+            'source_type': item.get('source_type'),
+            'subject_group': item.get('subject_group') or '',
+            'group': inferred_group,
+            'frame_index': item.get('frame_index'),
+            'timestamp_sec': item.get('timestamp_sec'),
+            'prep_preset': diag_row['prep_preset'],
+            'prep_strength': diag_row['prep_strength'],
             'operating_tier': diag_row['operating_tier'],
             'advisory_codes': diag_row['advisory_codes'],
+            'advisory_banner': advisory_banner,
             'alignment_route': diag_row['alignment_route'],
+            'is_best_frame': is_best,
+            'best_frame_score': score_by_id.get(item['item_id']),
+            'restored_path': restored_path,
+            'restoration': _decode_optional_json(payloads.get('restoration.json')) or md,
+            'automatic_decision': _decode_optional_json(payloads.get('automatic-decision.json')),
+            'processing': _decode_optional_json(payloads.get('processing.json')),
+            'capture': _decode_optional_json(payloads.get('capture/metadata.json')),
         }
-        _add_file(f'{survey_folder}/case.json', _canonical_json(case_payload))
+        arc_record = f'{audit_folder}/record.json'
+        rec_pin = _add_file(arc_record, _canonical_json(record_payload))
+        item_file_refs['record'] = {'path': arc_record, **rec_pin}
 
         manifest_items.append({
             'item_id': item['item_id'],
             'order_index': int(item.get('order_index', idx - 1)),
-            'folder': folder,
-            'survey_ready_folder': survey_folder,
+            'folder': audit_folder,
+            'restored_file': restored_path,
             'source_type': item.get('source_type'),
             'source_filename': diag_row['source_filename'],
             'frame_index': item.get('frame_index'),
             'timestamp_sec': item.get('timestamp_sec'),
             'face_label': item.get('face_label'),
             'subject_group': item.get('subject_group') or '',
+            'prep_preset': diag_row['prep_preset'],
+            'prep_strength': diag_row['prep_strength'],
             'bbox': item.get('bbox'),
             'landmarks_5pt': item.get('landmarks_5pt'),
             'operating_condition': md.get('operating_condition'),
             'r1_ffhq_alignment': md.get('r1_ffhq_alignment'),
             'output_diagnostics': md.get('output_diagnostics'),
             'best_frame_score': score_by_id.get(item['item_id']),
-            'is_best_frame': best_id is not None and best_id == item['item_id'],
+            'is_best_frame': is_best,
             'files': item_file_refs,
         })
 
-    # Add visual contact sheets (5 items per page).
-    contact_sheet_paths: list[str] = []
-    for sheet_name, sheet_bytes in _render_contact_sheets(
-        run_id=run_id,
-        completed_items=completed_items,
-        diag_rows_by_id=diag_rows_by_id,
-        items_per_page=5,
-    ):
-        _add_file(sheet_name, sheet_bytes)
-        contact_sheet_paths.append(sheet_name)
-
-    # Build triage rows including any failed items from all_items.
+    # 3) Compact diagnostic summary CSV + MD (including any failed items from all_items).
     all_diag_rows = [diag_rows_by_id[it['item_id']] for it in completed_items]
     if all_items:
         next_num = len(all_diag_rows) + 1
@@ -1586,13 +1883,15 @@ def build_multi_item_audit_zip(
 
     manifest = {
         'policy': 'forensic-dgp-multi-frame-audit-v1',
+        'layout': 'compact-v2',
         'run_id': run_id,
         'created_at_epoch': round(float(created_at), 3),
         'settings': settings,
         'completed_count': len(completed_items),
         'best_item_id': best_id,
         'best_frame_ranking': ranking,
-        'contact_sheets': contact_sheet_paths,
+        'comparison_table': comparison_table_name if completed_items else None,
+        'restored_dir': 'restored/',
         'diagnostic_reports': ['diagnostic_summary.md', 'diagnostic_summary.csv'],
         'items': manifest_items,
         'sha256_manifest': manifest_files,
