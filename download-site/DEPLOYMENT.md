@@ -1,6 +1,39 @@
 # Cloudflare Pages deployment
 
-## Current 0.3.5 offline preview
+## Current 0.3.6 offline preview
+
+Published December 17, 2026 in Asia/Manila. The
+[live download page](https://forensic-dgp.pages.dev/) runs
+[Pages deployment a9b0ff32](https://a9b0ff32.forensic-dgp.pages.dev/).
+
+The [GitHub prerelease](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.6)
+references `ForensicDGP_Setup-0.3.6.exe` from build source
+`bf8fd5010136cc10d265d8af613258cde580f377` (`1,375,663,632` bytes, SHA-256
+`1d8c226cf05636818a1f4322ec51579b19dc2f76290f69aad3a9b3e92110db22`). GitHub confirmed
+`Content-Range: bytes 0-15/1375663632` (`HTTP 206`) and exact `.sha256` match, and
+Windows Defender (`MpCmdRun.exe -Scan -ScanType 3`) reported zero threats. This
+release ships the universal face-structure & full-background review overhaul
+(`SCRFD-2.5GF` + `YuNet` + `1.5×` bbox-cropped `2d106det` alignment with pre-warp
+replicate fill, `16 px` feathered inverse paste, and 3/4-yaw vertical Sim(2) guard;
+Full-Background Step 4 default & Full-BG GT metrics; cryptographic Step 5
+full-context admission with `outside_mask_changed_bytes == 0`; aperiodic
+vertical-streak HTTP 500 crash fix), the 30-handler Restoration `Auto` upgrade
+(11 pixelation/mosaic + 2 spatial patch + 17 non-mosaic solvers preserved;
+dark-cast/colored-haze/glare, motion-deblur `alpha_clean`, period-coupled
+fine-mosaic, hex-mosaic `Cr/Cb`, `FBCNN_MAX_SIDE=768`, floral-headwear,
+staircase-aliasing, and `min_abs_roll=15°` fixes with `0` clean-portrait
+regressions), and the upgraded Step 5 Completion `Auto` + `ResUNetV2` detector
+(`6.37 MiB`, `0/20` review-zip FP, `0/4` SS1–4 FP) paired with the bundled
+visible-context Filipino k-NN Codebook Prior v2 (`filipino_codebook_prior_v1.npz`),
+Screened Mixed Dirichlet-Neumann Poisson Illumination Mirror, Pass-2
+sunglasses-wing guard, and standalone `#completion-propose` `Auto-detect` with
+Undo while keeping frozen CodeFormer V3.4 and Completion R2 weights bit-exact.
+All 19 site tests, `tsc --noEmit`, Vite production build, and live Playwright
+audits across 375px, 768px, and 1280px passed with zero overflow, console,
+network, or accessibility errors. Published versions remain immutable: future
+updates must use a new version, build, and release rather than replacing `0.3.6`.
+
+## Historical 0.3.5 offline preview
 
 Published December 14, 2026 in Asia/Manila. The
 [live download page](https://forensic-dgp.pages.dev/) runs
