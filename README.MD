@@ -2,9 +2,15 @@
 
 Local experimental face restoration, reviewed input preparation, video face capture, and optional covering removal. Generated facial detail is an estimate; these models are not qualified for identifying people.
 
-## Windows installer 0.3.5
+## Windows installer 0.3.6
 
-Download the offline Windows installer. It includes Python, packages (`onnxruntime` included) and all 10 verified models (restoration V3.4, Completion R2, and the 5 Auto Mode ONNX models). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.5 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.5)
+Download the offline Windows installer. It includes Python, packages (`onnxruntime` included), all 10 verified models (restoration V3.4, Completion R2, upgraded ResUNetV2 covering detector, and the 5 Auto Mode ONNX models), and the bundled visible-context Filipino codebook prior (`filipino_codebook_prior_v1.npz`). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.6 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.6)
+
+### What changed in 0.3.6
+
+- **Universal Face Structure & Full-Background Review (`model_worker.py`, `app.py`, `scanline_cleanup.py`, `implementation.js`, `restoration_reference.js`)**: Replaces uncropped `2d106det.onnx` primary alignment with `SCRFD-2.5GF` + `YuNet` consensus + `1.5×` bbox-cropped `2d106det`, pre-warp `~observed` replicate fill, `16 px` feathered inverse paste, and a 3/4-yaw vertical Sim(2) guard; defaults Step 4 Review to **Show Full Background** (`Visible Face Only` toggle) with Full-BG GT metrics and cryptographic Step 5 full-context admission (`outside_mask_changed_bytes == 0`); fixes the aperiodic vertical-streak HTTP 500 crash (`spacing_native_pixels` + fail-closed JSON `invoke()`).
+- **Restoration `Auto` 30-Handler Upgrade (`automatic_preparation.py`, `cast_dehaze.py`, `motion_blur.py`, `jpeg_deblocking.py`, `color_bleeding.py`, `v34_probe.py`)**: Preserves all 30 handlers (11 pixelation/mosaic + 2 spatial patch + 17 non-mosaic solvers) while fixing dark-cast/colored-haze/glare veils, motion-deblur `alpha_clean` bypass, period-coupled fine-mosaic sigma, hex-mosaic `Cr/Cb` chroma smoothing, `FBCNN_MAX_SIDE=768`, floral-headwear & staircase-aliasing guards, and `min_abs_roll=15°` alignment parity (`0` clean-portrait regressions).
+- **ResUNetV2 Covering Detector, Filipino k-NN Prior v2 & Step 5 Completion `Auto` (`covering_detector.py`, `automatic_covering.py`, `completion_runtime.py`, `completion_api.py`, `completion.js`)**: Promotes the Kaggle `2× T4` trained `ResUNetV2` detector (`6.37 MiB`, `0/20` review-zip FP, `0/4` SS1–4 FP) with complementary Option 1 + `ResUNetV2` union, Lab eye-fringe snapping, and Pass-2 sunglasses-wing guard (`v3_validation` Macro IoU `0.7401 → 0.7683`, `covered_05` `0.478 → 0.871`); bundles visible-context Filipino k-NN Codebook Prior v2 + Screened Mixed Dirichlet-Neumann Poisson Illumination Mirror while keeping frozen CodeFormer V3.4 and Completion R2 weights bit-exact; adds standalone `#completion-propose` `Auto-detect` with Undo, busy-nav locks, 422 recovery into `completion-paint`, and orange mask overlay on confirm.
 
 ### What changed in 0.3.5
 

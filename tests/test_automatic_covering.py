@@ -1,0 +1,943 @@
+"""Unit and integration tests for Stage 2 automatic covering detection and anatomical veto gates."""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from implementation import automatic_covering as ac
+from implementation import runtime as restoration_runtime
+
+
+def _test_images_dir() -> Path:
+    here = Path(__file__).resolve()
+    for parent in (here.parents[1], here.parents[2], *here.parents[3:]):
+        candidate = parent / "test_images"
+        if candidate.is_dir():
+            return candidate
+    raise unittest.SkipTest("test_images fixture directory is not present")
+
+
+def _make_bprob_from_seg(seg: np.ndarray, extra_probs: dict[int, tuple[np.ndarray, float]] | None = None) -> np.ndarray:
+    """Construct clean 19-class BiSeNet probability tensor from integer class map."""
+    bprob = np.zeros((19, 256, 256), dtype=np.float32)
+    for cls in range(19):
+        bprob[cls] = (seg == cls).astype(np.float32) * np.float32(0.95)
+    if extra_probs:
+        for cls, (mask, val) in extra_probs.items():
+            bprob[cls][mask] = np.float32(val)
+    return bprob
+
+
+def _synthetic_valid_face_setup():
+    """Build deterministic RGB256, BiSeNet seg/bprob, and high-visibility px for a clean anatomical face."""
+    rgb = np.full((256, 256, 3), (45, 50, 58), dtype=np.uint8)
+    face_mask = ac._INNER_FACE.copy()
+    # Warm skin base inside face with realistic texture
+    rng = np.random.default_rng(7)
+    skin_noise = rng.integers(-4, 5, size=(256, 256, 3), dtype=np.int16)
+    base_skin = np.array([210, 165, 140], dtype=np.int16)
+    skin_img = np.clip(base_skin + skin_noise, 0, 255).astype(np.uint8)
+    rgb[face_mask] = skin_img[face_mask]
+
+    seg = np.zeros((256, 256), dtype=np.int64)
+    seg[face_mask] = 1
+
+    # Eyebrows (2, 3)
+    seg[82:88, 78:112] = 2
+    seg[82:88, 144:178] = 3
+    rgb[82:88, 78:112] = (55, 42, 35)
+    rgb[82:88, 144:178] = (55, 42, 35)
+
+    # Eyes (4, 5): bright sclera + centered dark pupil in each eye
+    seg[96:110, 82:108] = 4
+    seg[96:110, 148:174] = 5
+    rgb[96:110, 82:108] = (232, 232, 232)
+    rgb[96:110, 148:174] = (232, 232, 232)
+    rgb[99:107, 91:99] = (28, 25, 22)
+    rgb[99:107, 157:165] = (28, 25, 22)
+
+    # Nose (10): highlight ridge + darker lower nostril shadows (P90-P10 >= 18)
+    seg[112:154, 118:138] = 10
+    rgb[112:142, 124:132] = (228, 185, 162)
+    rgb[144:152, 120:126] = (85, 62, 52)
+    rgb[144:152, 130:136] = (85, 62, 52)
+
+    # Lips + mouth interior (11, 12, 13) with reddish contrast vs cheek
+    seg[170:176, 108:148] = 12
+    seg[176:180, 112:144] = 11
+    seg[180:186, 108:148] = 13
+    rgb[170:176, 108:148] = (195, 95, 95)
+    rgb[176:180, 112:144] = (70, 40, 42)
+    rgb[180:186, 108:148] = (188, 92, 92)
+
+    bprob = _make_bprob_from_seg(seg)
+    px = np.where(face_mask, np.float32(0.92), np.float32(0.05)).astype(np.float32)
+    obs = np.ones((256, 256), dtype=bool)
+    return rgb, seg, bprob, px, obs
+
+
+class ClearGlassesVsSunglassesTests(unittest.TestCase):
+    def test_clear_glasses_photometric_lens_keeps_eyes_unmasked_even_when_ofiq_low(self):
+        rgb, seg_base, _, _, obs = _synthetic_valid_face_setup()
+        # Draw thin dark rectangular clear-glasses frames around the visible eyes
+        for y0, y1, x0, x1 in ((88, 118, 72, 116), (88, 118, 140, 184)):
+            cv2.rectangle(rgb, (x0, y0), (x1, y1), (22, 22, 24), thickness=2)
+        cv2.line(rgb, (116, 100), (140, 100), (22, 22, 24), thickness=2)
+
+        # Simulate BiSeNet seg==6 swallowing eyes AND OFIQ dropping px to 0.25 inside lenses
+        seg = seg_base.copy()
+        seg[88:119, 72:117] = 6
+        seg[88:119, 140:185] = 6
+        seg[98:102, 116:141] = 6
+        bprob = _make_bprob_from_seg(seg)
+        # Keep mild eye probability inside actual eye cores (0.22)
+        bprob[4, 96:110, 82:108] = 0.22
+        bprob[5, 96:110, 148:174] = 0.22
+        px = np.where(ac._INNER_FACE, np.float32(0.88), np.float32(0.05)).astype(np.float32)
+        px[88:119, 72:185] = np.float32(0.25)  # Below OFIQ clear thresholds (0.56 / 0.38)
+
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        skin = ac._skin_mask(lab, ycrcb)
+        bface = np.isin(seg, (1, 2, 3, 4, 5, 6, 10, 11, 12, 13)) & obs
+        l_ref, a_ref, b_ref = ac._reference_skin_lab(lab, skin, obs, ac._INNER_FACE & obs, bface=bface, seg=seg, px=px)
+
+        clear_rim, opaque_eye, clear_zone, clear_prot = ac._detect_onnx_eyewear(
+            bprob, seg, px, bface, obs, skin, both_eyes_visible=False, lab=lab, l_ref=l_ref, a_ref=a_ref, b_ref=b_ref
+        )
+        self.assertTrue(clear_zone.any())
+        self.assertFalse(opaque_eye.any())
+        self.assertTrue(clear_rim.any())
+        # Pupils and sclera inside eroded lens cores must remain completely unmasked in clear_rim
+        self.assertEqual(int(clear_rim[97:109, 84:106].sum()), 0)
+        self.assertEqual(int(clear_rim[97:109, 150:172].sum()), 0)
+        self.assertTrue(clear_prot[99:107, 91:99].all())
+
+    def test_clear_glasses_with_kn95_disables_shield_smooth_and_routes_base_mask(self):
+        rgb, seg_base, _, _, obs = _synthetic_valid_face_setup()
+        # Add white KN95 over lower face + thin clear glasses over eyes
+        rgb[132:222, 66:190] = (242, 242, 244)
+        for y0, y1, x0, x1 in ((88, 118, 72, 116), (88, 118, 140, 184)):
+            cv2.rectangle(rgb, (x0, y0), (x1, y1), (20, 20, 22), thickness=2)
+        seg = seg_base.copy()
+        seg[88:119, 72:117] = 6
+        seg[88:119, 140:185] = 6
+        seg[132:222, 66:190] = 16
+        bprob = _make_bprob_from_seg(seg)
+        px = np.where(ac._INNER_FACE, np.float32(0.88), np.float32(0.05)).astype(np.float32)
+        px[88:119, 72:185] = np.float32(0.30)
+        px[132:222, 66:190] = np.float32(0.08)
+
+        # Even if frozen base_proposed dumps solid seg==6 boxes into base_mask, _gate_base_mask must route them clear!
+        base_proposed = np.zeros((256, 256), dtype=np.uint8)
+        base_proposed[88:119, 72:185] = 255
+        base_proposed[132:222, 66:190] = 255
+        prob = np.where(base_proposed > 0, np.float32(0.85), np.float32(0.0)).astype(np.float32)
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask, meta = ac.detect_face_covering(rgb, prob, base_proposed, obs)
+
+        self.assertIn("eyewear_or_glare", meta["families_triggered"])
+        self.assertFalse(any(a.startswith("shield_smooth(") for a in meta["p3_refiner_actions"]))
+        # KN95 lower mask is detected solid while clear-lens eye cores remain hollow/unmasked
+        self.assertGreater(int((mask[135:218, 75:180] > 0).sum()), 5000)
+        self.assertEqual(int((mask[98:108, 86:104] > 0).sum()), 0)
+        self.assertEqual(int((mask[98:108, 152:170] > 0).sum()), 0)
+
+    def test_opaque_sunglasses_classified_solid_not_clear(self):
+        rgb, seg_base, _, _, obs = _synthetic_valid_face_setup()
+        # Solid pitch-dark sunglasses over both eyes
+        rgb[88:118, 72:116] = (14, 14, 16)
+        rgb[88:118, 140:184] = (14, 14, 16)
+        seg = seg_base.copy()
+        seg[88:119, 72:117] = 6
+        seg[88:119, 140:185] = 6
+        bprob = _make_bprob_from_seg(seg)
+        px = np.where(ac._INNER_FACE, np.float32(0.88), np.float32(0.05)).astype(np.float32)
+        px[88:119, 72:185] = np.float32(0.12)
+
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        skin = ac._skin_mask(lab, ycrcb)
+        bface = np.isin(seg, (1, 2, 3, 4, 5, 6, 10, 11, 12, 13)) & obs
+        l_ref, a_ref, b_ref = ac._reference_skin_lab(lab, skin, obs, ac._INNER_FACE & obs, bface=bface, seg=seg, px=px)
+
+        clear_rim, opaque_eye, clear_zone, _ = ac._detect_onnx_eyewear(
+            bprob, seg, px, bface, obs, skin, both_eyes_visible=False, lab=lab, l_ref=l_ref, a_ref=a_ref, b_ref=b_ref
+        )
+        self.assertFalse(clear_zone.any())
+        self.assertFalse(clear_rim.any())
+        self.assertGreater(int(opaque_eye[92:114, 76:112].sum()), 700)
+        self.assertGreater(int(opaque_eye[92:114, 144:180].sum()), 700)
+
+    def test_real_mask_02_white_n95_clear_glasses_preserves_hollow_lenses(self):
+        cov_path = _test_images_dir() / "internet_samples" / "covering" / "mask_02_white_n95_glasses.jpg"
+        if not cov_path.is_file():
+            self.skipTest("mask_02_white_n95_glasses.jpg not present")
+        with Image.open(cov_path) as im:
+            nat = np.asarray(im.convert("RGB"))
+        rgb, obs, _, _ = restoration_runtime.prepare_crop(nat[203:203 + 821, 143:143 + 704])
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        mask, meta = ac.detect_face_covering(rgb, zp, zb, obs)
+        self.assertTrue(meta["onnx_used"])
+        self.assertIn("eyewear_or_glare", meta["families_triggered"])
+        self.assertIn("mask_or_scarf", meta["families_triggered"])
+        self.assertFalse(any(a.startswith("shield_smooth(") for a in meta["p3_refiner_actions"]))
+        bprob, _ = ac._run_onnx_models(rgb)
+        seg = bprob.argmax(axis=0)
+        g6 = (seg == 6) & obs
+        g6_cov = float(((mask > 0) & g6).sum()) / float(max(1, int(g6.sum())))
+        self.assertLess(g6_cov, 0.72)
+        self.assertGreater(int((mask[135:230, 70:190] > 0).sum()), 5000)
+
+
+class HalfFacePaperAsymmetryRecoveryTests(unittest.TestCase):
+    def _load_face1(self):
+        p = _test_images_dir() / "face 1 - default.jpg"
+        with Image.open(p) as im:
+            nat = np.asarray(im.convert("RGB"))
+        rgb, obs, _, _ = restoration_runtime.prepare_crop(nat)
+        return rgb, obs
+
+    def test_half_face_white_paper_recovers_full_occluded_half_without_wall_leak(self):
+        base_rgb, obs = self._load_face1()
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        for side_name, col_slice, half_cond in (
+            ("left_paper", slice(0, 128), ac._XX < 128),
+            ("right_paper", slice(128, 256), ac._XX >= 128),
+        ):
+            with self.subTest(side=side_name):
+                paper = base_rgb.copy()
+                paper[:, col_slice] = (242, 242, 240)
+                mask, meta = ac.detect_face_covering(paper, zp, zb, obs)
+                self.assertTrue(meta["onnx_used"])
+                self.assertEqual(set(np.unique(mask).tolist()).issubset({0, 255}), True)
+                self.assertFalse(mask[~obs].any())
+                inner_half = ac._INNER_FACE & obs & half_cond
+                cov_frac = float(((mask > 0) & inner_half).sum()) / float(int(inner_half.sum()))
+                self.assertGreaterEqual(cov_frac, 0.65)
+                # Strictly clamped inside sym_hull / face margin — zero room-wall spill
+                self.assertEqual(int(((mask > 0) & (~ac._FACE_MARGIN_ELLIPSE)).sum()), 0)
+
+    def test_half_face_paper_fallback_when_pts106_is_none(self):
+        base_rgb, obs = self._load_face1()
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        paper = base_rgb.copy()
+        paper[:, :128] = (244, 244, 242)
+        with patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask, meta = ac.detect_face_covering(paper, zp, zb, obs)
+        self.assertTrue(meta["onnx_used"])
+        inner_left = ac._INNER_FACE & obs & (ac._XX < 128)
+        cov_frac = float(((mask > 0) & inner_left).sum()) / float(int(inner_left.sum()))
+        self.assertGreaterEqual(cov_frac, 0.60)
+        self.assertEqual(int(((mask > 0) & (~ac._FACE_MARGIN_ELLIPSE)).sum()), 0)
+
+    def test_p3_refiner_exempts_sym_hull_low_px_from_bg_pruning(self):
+        _, seg, bprob, px, obs = _synthetic_valid_face_setup()
+        # Simulate left half occluded as seg==0 with low px
+        seg[:, :128] = 0
+        bprob = _make_bprob_from_seg(seg)
+        px[:, :128] = np.float32(0.10)
+        skin = np.zeros((256, 256), dtype=bool)
+        # Build synthetic 106-pt landmarks collapsed to right half
+        pts106 = np.full((106, 2), [150.0, 140.0], dtype=np.float32)
+        pts106[0:33, 0] = np.linspace(128.0, 195.0, 33)
+        pts106[0:33, 1] = np.linspace(110.0, 220.0, 33)
+        pts106[43:52, 0] = np.linspace(132.0, 170.0, 9)
+        pts106[43:52, 1] = 85.0
+        pts106[97:106, 0] = np.linspace(140.0, 180.0, 9)
+        pts106[97:106, 1] = 85.0
+
+        sym_exempt = ac._INNER_FACE & (ac._XX < 128) & (px < 0.45)
+        # Proposed mask contains both the recovered sym_hull paper half AND an exterior room-wall blob
+        raw_mask = sym_exempt.copy()
+        raw_mask[40:90, 5:35] = True  # exterior seg==0 room-wall blob
+
+        refined, _ = ac._refine_mask_p3(
+            raw_mask, obs, bprob, seg, px, skin, pts106, hull_clip=None, sym_hull_exempt=sym_exempt
+        )
+        # Recovered half-face paper inside sym_hull is preserved while exterior wall blob is pruned
+        self.assertGreater(int((refined & sym_exempt).sum()), int(sym_exempt.sum()) * 0.90)
+        self.assertEqual(int(refined[40:90, 5:35].sum()), 0)
+
+
+class AnatomicalVetoGateTests(unittest.TestCase):
+    def test_clean_anatomical_completion_passes_without_veto(self):
+        rgb, seg, bprob, px, obs = _synthetic_valid_face_setup()
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[140:200, 88:168] = 255
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertIsNotNone(q)
+        self.assertFalse(q["anatomical_veto"])
+        self.assertEqual(q["veto_reasons"], [])
+        self.assertGreaterEqual(q["score_0_100"], 78)
+        self.assertEqual(q["grade"], "high")
+        self.assertEqual(set(q["factors"]), {"occluder_clear", "anatomy", "symmetry", "seam", "texture"})
+
+    def test_veto_1_missing_mouth_and_low_contrast_lips(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Case A: blank skin blob (0 mouth/lip pixels)
+        seg_no_mouth = seg.copy()
+        seg_no_mouth[np.isin(seg_no_mouth, (11, 12, 13))] = 1
+        rgb_no_mouth = rgb.copy()
+        rgb_no_mouth[168:192, 100:156] = (210, 165, 140)
+        bprob_no = _make_bprob_from_seg(seg_no_mouth)
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[145:210, 82:174] = 255
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_no, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q = ac.evaluate_completion_quality(rgb, rgb_no_mouth, removal, obs)
+        self.assertTrue(q["anatomical_veto"])
+        self.assertIn("missing_mouth", q["veto_reasons"])
+        self.assertLessEqual(q["factors"]["anatomy"], 20)
+        self.assertLessEqual(q["score_0_100"], 49)
+        self.assertEqual(q["grade"], "low")
+
+        # Case B: hallucinated flat skin-colored lips failing Lab contrast (a_diff < 2.5 and std_L < 7.5)
+        rgb_flat = rgb.copy()
+        rgb_flat[145:215, 75:181] = (210, 165, 140)
+        bprob_orig = _make_bprob_from_seg(seg)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_orig, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_flat = ac.evaluate_completion_quality(rgb, rgb_flat, removal, obs)
+        self.assertTrue(q_flat["anatomical_veto"])
+        self.assertIn("missing_mouth", q_flat["veto_reasons"])
+        self.assertLessEqual(q_flat["score_0_100"], 49)
+        self.assertEqual(q_flat["grade"], "low")
+
+    def test_veto_2_duplicate_or_split_mouth(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        seg_dup = seg.copy()
+        # Add a second separated mouth 24px lower
+        seg_dup[198:208, 112:144] = 12
+        bprob_dup = _make_bprob_from_seg(seg_dup)
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[145:212, 86:170] = 255
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_dup, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertTrue(q["anatomical_veto"])
+        self.assertIn("duplicate_or_split_mouth", q["veto_reasons"])
+        self.assertLessEqual(q["factors"]["anatomy"], 20)
+        self.assertLessEqual(q["score_0_100"], 49)
+        self.assertEqual(q["grade"], "low")
+
+    def test_veto_3_missing_nose_and_flat_lower_nose(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[110:166, 102:154] = 255
+
+        # Case A: nose class erased
+        seg_no_nose = seg.copy()
+        seg_no_nose[seg_no_nose == 10] = 1
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_no_nose), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertTrue(q["anatomical_veto"])
+        self.assertIn("missing_nose", q["veto_reasons"])
+        self.assertLessEqual(q["score_0_100"], 49)
+        self.assertEqual(q["grade"], "low")
+
+        # Case B: nose class present but flat featureless lower nose (P90-P10 < 18.0)
+        rgb_flat_nose = rgb.copy()
+        rgb_flat_nose[136:168, 100:156] = (205, 162, 138)
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_flat = ac.evaluate_completion_quality(rgb, rgb_flat_nose, removal, obs)
+        self.assertTrue(q_flat["anatomical_veto"])
+        self.assertIn("missing_nose", q_flat["veto_reasons"])
+        self.assertLessEqual(q_flat["score_0_100"], 49)
+
+    def test_veto_4_outside_jaw_skin_spill(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Spill skin (seg==1) outside _FACE_ELLIPSE inside mask_bool
+        seg_spill = seg.copy()
+        spill_region = (~ac._FACE_ELLIPSE) & (ac._YY >= 170) & (ac._YY < 210) & (ac._XX >= 10) & (ac._XX < 45)
+        seg_spill[spill_region] = 1
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[145:195, 95:161] = 255
+        removal[spill_region] = 255
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_spill), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertTrue(q["anatomical_veto"])
+        self.assertIn("outside_jaw_skin_spill", q["veto_reasons"])
+        self.assertLessEqual(q["factors"]["anatomy"], 20)
+        self.assertLessEqual(q["score_0_100"], 49)
+        self.assertEqual(q["grade"], "low")
+
+    def test_veto_5_missing_or_asymmetric_eye_on_thin_rim_mask(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Thin rim mask covering only 80px in _EYE_ZONE (catches thin rims < 250px old threshold!)
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[92:94, 76:116] = 255  # 80 px
+        self.assertEqual(int((removal > 0).sum()), 80)
+
+        # Case A: missing right eye
+        seg_miss = seg.copy()
+        seg_miss[seg_miss == 5] = 1
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_miss), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_miss = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertTrue(q_miss["anatomical_veto"])
+        self.assertIn("missing_or_asymmetric_eye", q_miss["veto_reasons"])
+        self.assertLessEqual(q_miss["score_0_100"], 49)
+
+        # Case B: divergent pupil gaze (left pupil far-left, right pupil far-right -> |gaze_x_L - gaze_x_R| > 0.28)
+        rgb_gaze = rgb.copy()
+        rgb_gaze[96:110, 82:108] = (232, 232, 232)
+        rgb_gaze[96:110, 148:174] = (232, 232, 232)
+        rgb_gaze[99:107, 83:89] = (22, 20, 18)    # far left of left eye
+        rgb_gaze[99:107, 167:173] = (22, 20, 18)  # far right of right eye
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_gaze = ac.evaluate_completion_quality(rgb, rgb_gaze, removal, obs)
+        self.assertTrue(q_gaze["anatomical_veto"])
+        self.assertIn("missing_or_asymmetric_eye", q_gaze["veto_reasons"])
+        self.assertLessEqual(q_gaze["score_0_100"], 49)
+        self.assertEqual(q_gaze["grade"], "low")
+
+        # Case C: vertical eye misalignment (|cy_L - cy_R| > 10 px)
+        seg_shift = seg.copy()
+        seg_shift[seg_shift == 5] = 1
+        seg_shift[110:124, 148:174] = 5
+        rgb_shift = rgb.copy()
+        rgb_shift[110:124, 148:174] = (232, 232, 232)
+        rgb_shift[113:121, 157:165] = (28, 25, 22)
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_shift), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_shift = ac.evaluate_completion_quality(rgb, rgb_shift, removal, obs)
+        self.assertTrue(q_shift["anatomical_veto"])
+        self.assertIn("missing_or_asymmetric_eye", q_shift["veto_reasons"])
+
+    def test_real_onnx_blank_skin_blob_vetoed_while_real_face_passes(self):
+        p = _test_images_dir() / "face 1 - default.jpg"
+        with Image.open(p) as im:
+            nat = np.asarray(im.convert("RGB"))
+        rgb, obs, _, _ = restoration_runtime.prepare_crop(nat)
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[132:205, 86:170] = 255
+        masked_src = rgb.copy()
+        masked_src[132:205, 86:170] = (240, 240, 240)
+
+        q_real = ac.evaluate_completion_quality(masked_src, rgb, removal, obs)
+        self.assertIsNotNone(q_real)
+        self.assertFalse(q_real["anatomical_veto"])
+        self.assertEqual(q_real["veto_reasons"], [])
+        self.assertGreaterEqual(q_real["score_0_100"], 75)
+
+        # Paint smooth blank skin over mouth + lower nose (simulating failed KN95 completion blob)
+        cheek_color = np.median(rgb[135:155, 76:96].reshape(-1, 3), axis=0).astype(np.uint8)
+        blank_blob = rgb.copy()
+        blank_blob[132:205, 86:170] = cheek_color
+        blank_blob = cv2.GaussianBlur(blank_blob, (9, 9), 0)
+        blank_comp = rgb.copy()
+        blank_comp[132:205, 86:170] = blank_blob[132:205, 86:170]
+
+        q_blob = ac.evaluate_completion_quality(masked_src, blank_comp, removal, obs)
+        self.assertIsNotNone(q_blob)
+        self.assertTrue(q_blob["anatomical_veto"])
+        self.assertIn("missing_mouth", q_blob["veto_reasons"])
+        self.assertLessEqual(q_blob["factors"]["anatomy"], 20)
+        self.assertLessEqual(q_blob["score_0_100"], 49)
+        self.assertEqual(q_blob["grade"], "low")
+
+
+class SafetyAndZeroFalsePositiveInvariantTests(unittest.TestCase):
+    def test_zero_fp_across_all_review_zip_restored_faces(self):
+        review_dir = _test_images_dir() / "review files"
+        zips = sorted(review_dir.glob("*.zip"))
+        if not zips:
+            self.skipTest("review files/*.zip corpus not present")
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        fp_names: list[str] = []
+        for zp_path in zips:
+            with zipfile.ZipFile(zp_path) as zf:
+                with Image.open(io.BytesIO(zf.read("result.png"))) as im:
+                    rgb256 = np.asarray(im.convert("RGB"))
+                with Image.open(io.BytesIO(zf.read("original-native.png"))) as im:
+                    orig_native = np.asarray(im.convert("RGB"))
+            _, obs256, _, _ = restoration_runtime.prepare_crop(orig_native)
+            mask, meta = ac.detect_face_covering(rgb256, zp, zb, obs256)
+            self.assertEqual(mask.dtype, np.uint8)
+            self.assertTrue(set(np.unique(mask).tolist()).issubset({0, 255}))
+            if int((mask > 0).sum()) > 0:
+                fp_names.append(f"{zp_path.name}:{int((mask > 0).sum())}")
+        self.assertEqual(fp_names, [])
+
+    def test_onnx_nan_logits_and_ort_pybind11_exception_fallback(self):
+        import onnxruntime.capi.onnxruntime_pybind11_state as ort_state
+
+        rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+
+        class NanSess:
+            def run(self, _outs, feed):
+                x = next(iter(feed.values()))
+                if x.shape[-1] == 512:
+                    out = np.zeros((1, 19, 512, 512), dtype=np.float32)
+                    out[0, 1] = np.nan
+                    out[0, 0] = np.inf
+                    return [out]
+                out = np.full((1, 1, 224, 224), np.nan, dtype=np.float32)
+                return [out]
+
+        saved_cache = dict(ac._ONNX_CACHE)
+        try:
+            ac._ONNX_CACHE["sessions"] = (NanSess(), "in", "out", NanSess(), "in", "ofiq", 224)
+            out = ac._run_onnx_models(rgb)
+            self.assertIsNotNone(out)
+            bprob, px = out
+            self.assertTrue(np.isfinite(bprob).all())
+            self.assertTrue(np.isfinite(px).all())
+            self.assertGreaterEqual(float(px.min()), 0.0)
+            self.assertLessEqual(float(px.max()), 1.0)
+
+            class FailOrtSess:
+                def run(self, _outs, _feed):
+                    raise ort_state.Fail("simulated native ORT pybind11 failure")
+
+            ac._ONNX_CACHE["sessions"] = (FailOrtSess(), "in", "out", FailOrtSess(), "in", "ofiq", 224)
+            self.assertIsNone(ac._run_onnx_models(rgb))
+        finally:
+            ac._ONNX_CACHE.clear()
+            ac._ONNX_CACHE.update(saved_cache)
+
+    def test_clear_glasses_seg6_unmasked_eyes_does_not_false_veto_gate5(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Simulate BiSeNet labeling residual clear-glasses area as seg==6 (zeroing seg==4 and seg==5),
+        # while channel 4 & 5 still hold underlying eye probabilities and pts106 eye cores stay unmasked.
+        seg_g = seg.copy()
+        seg_g[82:124, 68:188] = 6
+        bprob_g = _make_bprob_from_seg(seg_g)
+        bprob_g[6, 82:124, 68:188] = 0.72
+        bprob_g[4, 96:110, 82:108] = 0.22
+        bprob_g[5, 96:110, 148:174] = 0.22
+        bprob_g[1, 82:124, 68:188] = np.where(
+            (bprob_g[4, 82:124, 68:188] > 0.1) | (bprob_g[5, 82:124, 68:188] > 0.1), 0.04, 0.24
+        )
+        # Thin rim mask circling unmasked eyes (0 px overlap on eye cores!) + lower KN95 mask.
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[86:90, 74:114] = 255
+        removal[114:118, 74:114] = 255
+        removal[86:90, 142:182] = 255
+        removal[114:118, 142:182] = 255
+        removal[132:205, 86:170] = 255
+
+        pts106 = np.full((106, 2), [128.0, 140.0], dtype=np.float32)
+        theta_j = np.linspace(0.0, np.pi, 33)
+        pts106[0:33, 0] = 128.0 - 74.0 * np.cos(theta_j)
+        pts106[0:33, 1] = 115.0 + 112.0 * np.sin(theta_j)
+        pts106[43:52, 0] = np.linspace(76.0, 112.0, 9)
+        pts106[43:52, 1] = 84.0
+        pts106[97:106, 0] = np.linspace(144.0, 180.0, 9)
+        pts106[97:106, 1] = 84.0
+        pts106[33:43, 0] = np.linspace(83.0, 107.0, 10)
+        pts106[33:43, 1] = [103, 97, 97, 97, 103, 109, 109, 109, 103, 103]
+        pts106[87:97, 0] = np.linspace(149.0, 173.0, 10)
+        pts106[87:97, 1] = [103, 97, 97, 97, 103, 109, 109, 109, 103, 103]
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_g, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            q = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertIsNotNone(q)
+        self.assertFalse(q["anatomical_veto"])
+        self.assertEqual(q["veto_reasons"], [])
+        self.assertGreaterEqual(q["score_0_100"], 75)
+        self.assertIn("outside_jaw_spill_px", q)
+
+        # Negative control: when removal ACTUALLY masks over an eye core (>=20px) and right eye is missing under seg==6,
+        # missing_or_asymmetric_eye MUST still veto!
+        removal_eye_cov = removal.copy()
+        removal_eye_cov[96:110, 148:174] = 255
+        bprob_miss = bprob_g.copy()
+        bprob_miss[5] = 0.01
+        bprob_miss[1, 96:110, 148:174] = 0.25
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_miss, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            q_miss = ac.evaluate_completion_quality(rgb, rgb, removal_eye_cov, obs)
+        self.assertTrue(q_miss["anatomical_veto"])
+        self.assertIn("missing_or_asymmetric_eye", q_miss["veto_reasons"])
+
+    def test_half_face_white_paper_mislabeled_seg1_and_seg17_recovers_full_half_zero_leak(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Left half covered by bright white paper (x < 126), while BiSeNet mislabels portions as seg==1, 14, and 17.
+        paper_rgb = rgb.copy()
+        paper_rgb[42:222, 42:126] = (232, 232, 230)
+        seg_p = seg.copy()
+        seg_p[42:82, 42:126] = 17   # top forehead paper mislabeled as hair
+        seg_p[82:182, 42:126] = 1   # mid-face paper mislabeled as face skin
+        seg_p[182:222, 42:126] = 14 # lower chin paper mislabeled as neck
+        seg_p[100:160, 42:74] = 0   # outer left cheek paper as bg
+        bprob_p = _make_bprob_from_seg(seg_p)
+        px_p = px.copy()
+        px_p[42:222, 42:126] = np.float32(0.05)
+
+        pts106 = np.full((106, 2), [145.0, 140.0], dtype=np.float32)
+        pts106[86] = [126.0, 142.0]
+        pts106[0:16, 0] = np.linspace(112.0, 126.0, 16)
+        pts106[0:16, 1] = np.linspace(112.0, 206.0, 16)
+        pts106[16:33, 0] = np.linspace(126.0, 194.0, 17)
+        pts106[16:33, 1] = np.linspace(206.0, 112.0, 17)
+        pts106[43:52, 0] = np.linspace(116.0, 126.0, 9)
+        pts106[43:52, 1] = 88.0
+        pts106[97:106, 0] = np.linspace(142.0, 182.0, 9)
+        pts106[97:106, 1] = 88.0
+
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_p, px_p)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            mask, meta = ac.detect_face_covering(paper_rgb, zp, zb, obs)
+        self.assertTrue(meta["onnx_used"])
+        self.assertTrue(set(np.unique(mask).tolist()).issubset({0, 255}))
+        target = ac._FACE_ELLIPSE & (ac._XX >= 42) & (ac._XX < 126) & (ac._YY >= 50) & (ac._YY < 218)
+        recall = float(((mask > 0) & target).sum()) / float(max(1, int(target.sum())))
+        self.assertGreaterEqual(recall, 0.90)
+        # Zero room-background leak outside the straight-edged paper sheet and face margin
+        paper_rect = (ac._XX >= 42) & (ac._XX < 126) & (ac._YY >= 42) & (ac._YY < 222)
+        room_bg = (~paper_rect) & (~ac._FACE_MARGIN_ELLIPSE)
+        self.assertEqual(int(((mask > 0) & room_bg).sum()), 0)
+
+    def test_lower_chin_white_kn95_fringe_absorbed_when_lower_mask_detected(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Paint a bright white KN95 covering mouth+chin (y=134..206, x=80..176) plus a 3px white chin tip
+        # at y=206..209, x=118..138 labeled seg==14 (neck) right below the anatomical jawline.
+        kn_rgb = rgb.copy()
+        kn_rgb[134:206, 80:176] = (238, 238, 236)
+        kn_rgb[206:209, 118:138] = (240, 240, 238)
+        seg_kn = seg.copy()
+        seg_kn[134:206, 80:176] = 1  # KN95 body
+        seg_kn[206:220, 100:156] = 14  # neck class on chin tip
+        bprob_kn = _make_bprob_from_seg(seg_kn)
+        px_kn = px.copy()
+        px_kn[134:209, 80:176] = np.float32(0.05)
+
+        pts106 = np.full((106, 2), [128.0, 140.0], dtype=np.float32)
+        theta_j = np.linspace(0.0, np.pi, 33)
+        pts106[0:33, 0] = 128.0 - 60.0 * np.cos(theta_j)
+        pts106[0:33, 1] = 115.0 + 84.0 * np.sin(theta_j)  # chin_y ~ 199 (+6 dilate = 205, stops just above y=206..209)
+        pts106[43:52, 0] = np.linspace(76.0, 112.0, 9)
+        pts106[43:52, 1] = 84.0
+        pts106[97:106, 0] = np.linspace(144.0, 180.0, 9)
+        pts106[97:106, 1] = 84.0
+        pts106[38] = [95.0, 103.0]
+        pts106[88] = [161.0, 103.0]
+
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_kn, px_kn)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            mask, _ = ac.detect_face_covering(kn_rgb, zp, zb, obs)
+        chin_tip = mask[206:209, 118:138] > 0
+        self.assertGreaterEqual(float(chin_tip.mean()), 0.85)
+
+    def test_gate4_and_gate5_calibration_prevents_false_vetoes_while_catching_real_defects(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+
+        # 1. Gate 4: minor cheek/ear mask-edge corner (~150 px, <280 px and <10% of mask) must NOT falsely veto,
+        # while a genuine large outside-jaw skin-blob spill (>=400 px) MUST remain vetoed!
+        seg_minor = seg.copy()
+        minor_spill = (~ac._FACE_ELLIPSE) & (ac._YY >= 170) & (ac._YY < 185) & (ac._XX >= 10) & (ac._XX < 20)  # 150 px
+        seg_minor[minor_spill] = 1
+        removal_minor = np.zeros((256, 256), dtype=np.uint8)
+        removal_minor[145:205, 85:171] = 255  # 5160 px
+        removal_minor[minor_spill] = 255
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_minor), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_minor = ac.evaluate_completion_quality(rgb, rgb, removal_minor, obs)
+        self.assertFalse(q_minor["anatomical_veto"])
+        self.assertNotIn("outside_jaw_skin_spill", q_minor["veto_reasons"])
+        self.assertEqual(q_minor["outside_jaw_spill_px"], 150)
+
+        seg_huge = seg.copy()
+        huge_spill = (~ac._FACE_ELLIPSE) & (ac._YY >= 165) & (ac._YY < 195) & (ac._XX >= 10) & (ac._XX < 30)  # 600 px
+        seg_huge[huge_spill] = 1
+        removal_huge = np.zeros((256, 256), dtype=np.uint8)
+        removal_huge[135:210, 75:181] = 255  # 7950 px (600/8550 = 7.0% < 10%, yet >= 400 px huge spill -> MUST VETO!)
+        removal_huge[huge_spill] = 255
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_huge), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_huge = ac.evaluate_completion_quality(rgb, rgb, removal_huge, obs)
+        self.assertTrue(q_huge["anatomical_veto"])
+        self.assertIn("outside_jaw_skin_spill", q_huge["veto_reasons"])
+        self.assertLessEqual(q_huge["score_0_100"], 49)
+
+        # 2. Gate 5: lower-face KN95 mask whose top nose-bridge overlaps y=126..133 (>=60 px of _EYE_ZONE, 0 eye pixels)
+        # must NOT falsely veto unmasked asymmetric/3/4-view eyes, whereas masking actual eye-socket y<124 MUST veto!
+        seg_asym_eye = seg.copy()
+        seg_asym_eye[seg_asym_eye == 5] = 1  # unmasked eye parsing dropped right eye (like ph_0073)
+        kn95_nose_tip = np.zeros((256, 256), dtype=np.uint8)
+        kn95_nose_tip[126:212, 82:174] = 255  # overlaps y=126..133 by 736 px of _EYE_ZONE, 0 px of y<124 or eye cores!
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_asym_eye), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_kn95 = ac.evaluate_completion_quality(rgb, rgb, kn95_nose_tip, obs)
+        self.assertNotIn("missing_or_asymmetric_eye", q_kn95["veto_reasons"])
+        self.assertFalse(q_kn95["anatomical_veto"])
+
+        eye_mask = kn95_nose_tip.copy()
+        eye_mask[96:110, 148:174] = 255  # actually covers right eye core!
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_asym_eye), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_eye = ac.evaluate_completion_quality(rgb, rgb, eye_mask, obs)
+        self.assertTrue(q_eye["anatomical_veto"])
+        self.assertIn("missing_or_asymmetric_eye", q_eye["veto_reasons"])
+
+    def test_v2_option1_fixes_nose_bridge_reflective_sunglasses_and_3ch_lab_guided_filter(self):
+        # 1. 3-channel CIELAB fast guided filter returns finite [0,1] map preserving chromatic boundary
+        guide = np.zeros((256, 256, 3), dtype=np.float32)
+        guide[:, :128, 0] = 0.85
+        guide[:, 128:, 1] = 0.75
+        src = np.zeros((256, 256), dtype=np.float32)
+        src[:, :128] = 1.0
+        out_gf = ac._fast_guided_filter(guide, src, radius=4, eps=5e-3)
+        self.assertEqual(out_gf.shape, (256, 256))
+        self.assertTrue(np.isfinite(out_gf).all())
+        self.assertGreater(float(out_gf[128, 100]), 0.90)
+        self.assertLess(float(out_gf[128, 156]), 0.10)
+
+        # 2. Anchored _skin_mask rejects bright warm-lit white KN95 pixels when ref_skin_lab is provided
+        rgb, seg_base, _, px_base, obs = _synthetic_valid_face_setup()
+        # Darker warm face skin (l_ref ~ 144) + bright warm-white KN95 (218, 210, 198 -> L~212)
+        kn_rgb = np.clip(rgb.astype(np.int16) - 42, 0, 255).astype(np.uint8)
+        kn_rgb[122:212, 76:180] = (224, 216, 205)
+        lab_kn = cv2.cvtColor(kn_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb_kn = cv2.cvtColor(kn_rgb, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        skin_anchored = ac._skin_mask(lab_kn, ycrcb_kn, ref_skin_lab=(144.0, 143.0, 148.0))
+        self.assertLess(float(skin_anchored[124:134, 110:146].mean()), 0.05)
+
+        # 3. Reflective gold/green mirrored sunglasses classified OPAQUE (not clear glasses)
+        sg_rgb, seg_sg, _, _, obs_sg = _synthetic_valid_face_setup()
+        # Gold/green reflective lenses with bright specular glare
+        sg_rgb[88:118, 72:116] = (95, 138, 62)
+        sg_rgb[88:118, 140:184] = (95, 138, 62)
+        sg_rgb[94:108, 82:104] = (238, 248, 195)
+        sg_rgb[94:108, 150:172] = (238, 248, 195)
+        seg_sg[88:119, 72:117] = 6
+        seg_sg[88:119, 140:185] = 6
+        bprob_sg = _make_bprob_from_seg(seg_sg)
+        px_sg = np.where(ac._INNER_FACE, np.float32(0.88), np.float32(0.05)).astype(np.float32)
+        px_sg[88:119, 72:185] = np.float32(0.26)
+        lab_sg = cv2.cvtColor(sg_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb_sg = cv2.cvtColor(sg_rgb, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        skin_sg = ac._skin_mask(lab_sg, ycrcb_sg)
+        bface_sg = np.isin(seg_sg, (1, 2, 3, 4, 5, 6, 10, 11, 12, 13)) & obs_sg
+        l_r, a_r, b_r = ac._reference_skin_lab(lab_sg, skin_sg, obs_sg, ac._INNER_FACE & obs_sg, bface=bface_sg, seg=seg_sg, px=px_sg)
+        clear_rim, opaque_eye, clear_zone, _ = ac._detect_onnx_eyewear(
+            bprob_sg, seg_sg, px_sg, bface_sg, obs_sg, skin_sg, both_eyes_visible=False, lab=lab_sg, l_ref=l_r, a_ref=a_r, b_ref=b_r
+        )
+        self.assertFalse(clear_zone.any())
+        self.assertFalse(clear_rim.any())
+        self.assertGreater(int(opaque_eye[92:114, 76:112].sum()), 700)
+        self.assertGreater(int(opaque_eye[92:114, 144:180].sum()), 700)
+
+    def test_learned_v2_gating_blocks_hair_neck_and_shadowed_jaw_fp(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        seg_fp = seg.copy()
+        # Blonde hair on right side (seg==17), neck below chin (seg==14), and shaded visible jaw (seg==1)
+        hair_zone = (ac._YY >= 50) & (ac._YY < 175) & (ac._XX >= 190) & (ac._XX < 230)
+        neck_zone = (ac._YY >= 210) & (ac._YY < 252) & (ac._XX >= 90) & (ac._XX < 166)
+        jaw_zone = (ac._YY >= 155) & (ac._YY < 195) & (ac._XX >= 72) & (ac._XX < 104) & (seg == 1)
+        seg_fp[hair_zone] = 17
+        seg_fp[neck_zone] = 14
+        rgb_fp = rgb.copy()
+        rgb_fp[hair_zone] = (218, 195, 135)
+        rgb_fp[neck_zone] = (175, 135, 115)
+        rgb_fp[jaw_zone] = (155, 118, 98)  # Naturally shaded jaw skin
+        bprob_fp = _make_bprob_from_seg(seg_fp)
+        px_fp = px.copy()
+        px_fp[hair_zone] = np.float32(0.01)
+        px_fp[neck_zone] = np.float32(0.05)
+        px_fp[jaw_zone] = np.float32(0.88)
+
+        pts106 = np.full((106, 2), [128.0, 140.0], dtype=np.float32)
+        theta_j = np.linspace(0.0, np.pi, 33)
+        pts106[0:33, 0] = 128.0 - 60.0 * np.cos(theta_j)
+        pts106[0:33, 1] = 115.0 + 84.0 * np.sin(theta_j)
+        pts106[43:52, 0] = np.linspace(76.0, 112.0, 9)
+        pts106[43:52, 1] = 84.0
+        pts106[97:106, 0] = np.linspace(144.0, 180.0, 9)
+        pts106[97:106, 1] = 84.0
+        pts106[38] = [95.0, 103.0]
+        pts106[88] = [161.0, 103.0]
+
+        prob_fp = np.zeros((256, 256), dtype=np.float32)
+        prob_fp[hair_zone] = np.float32(0.92)
+        prob_fp[neck_zone] = np.float32(0.96)
+        prob_fp[jaw_zone] = np.float32(0.94)
+        base_fp = np.zeros((256, 256), dtype=np.uint8)
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_fp, px_fp)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            mask, meta = ac.detect_face_covering(rgb_fp, prob_fp, base_fp, obs, learned_v2=True)
+        self.assertEqual(int((mask > 0).sum()), 0)
+        self.assertEqual(meta["auto_detected_pixels"], 0)
+
+    def test_dark_skin_below_l42_produces_zero_fp(self):
+        rgb, seg, bprob, px, obs = _synthetic_valid_face_setup()
+        face_mask = ac._INNER_FACE.copy()
+        dark_rgb = rgb.copy()
+        # Very dark brown skin tone: RGB ~(48, 30, 22) -> OpenCV Lab L* ~ 35 (< 42)
+        dark_rgb[face_mask & (seg == 1)] = (48, 30, 22)
+        dark_rgb[seg == 10] = (54, 34, 25)
+        dark_rgb[np.isin(seg, (12, 13))] = (58, 34, 32)
+        lab_d = cv2.cvtColor(dark_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb_d = cv2.cvtColor(dark_rgb, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        self.assertLess(float(lab_d[..., 0][face_mask & (seg == 1)].mean()), 42.0)
+
+        # Adaptive _skin_mask with dark l_ref must recognize dark skin below L=42.
+        l_ref = float(np.median(lab_d[..., 0][face_mask & (seg == 1)]))
+        a_ref = float(np.median(lab_d[..., 1][face_mask & (seg == 1)]))
+        b_ref = float(np.median(lab_d[..., 2][face_mask & (seg == 1)]))
+        skin_d = ac._skin_mask(lab_d, ycrcb_d, ref_skin_lab=(l_ref, a_ref, b_ref))
+        self.assertGreaterEqual(float(skin_d[face_mask & (seg == 1)].mean()), 0.80)
+
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask, meta = ac.detect_face_covering(dark_rgb, zp, zb, obs, learned_v2=True)
+        self.assertEqual(int((mask > 0).sum()), 0)
+        self.assertEqual(meta["auto_detected_pixels"], 0)
+
+    def test_closed_shadowed_eyelid_produces_zero_fp(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Simulate closed, deeply shaded eyelids (seg==1, no open sclera/pupil, low OFIQ px)
+        closed_rgb = rgb.copy()
+        seg_cl = seg.copy()
+        px_cl = px.copy()
+        for y0, y1, x0, x1 in ((90, 114, 74, 114), (90, 114, 142, 182)):
+            seg_cl[y0:y1, x0:x1] = 1
+            # Shaded eyelid preserving subject skin chromaticity with lower luminance
+            closed_rgb[y0:y1, x0:x1] = (92, 66, 52)
+            px_cl[y0:y1, x0:x1] = np.float32(0.28)
+        bprob_cl = _make_bprob_from_seg(seg_cl)
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_cl, px_cl)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask, meta = ac.detect_face_covering(closed_rgb, zp, zb, obs, learned_v2=False)
+        self.assertEqual(int((mask > 0).sum()), 0)
+        self.assertEqual(meta["auto_detected_pixels"], 0)
+
+    def test_v2_complementary_union_rescues_low_px_opt1_and_fills_holes(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Paint a full lower-face patterned/printed mask (y=132..210, x=74..182) with low XSeg px
+        mask_zone = (ac._YY >= 132) & (ac._YY < 210) & (ac._XX >= 74) & (ac._XX < 182) & ac._INNER_FACE
+        rgb_m = rgb.copy()
+        rgb_m[mask_zone] = (235, 235, 238)
+        # Simulated printed red lips on the mask (y=168..188, x=106..150)
+        printed_lips = (ac._YY >= 168) & (ac._YY < 188) & (ac._XX >= 106) & (ac._XX < 150) & mask_zone
+        rgb_m[printed_lips] = (185, 35, 45)
+        seg_m = seg.copy()
+        seg_m[mask_zone] = 1
+        bprob_m = _make_bprob_from_seg(seg_m)
+        px_m = px.copy()
+        px_m[mask_zone] = np.float32(0.12)
+
+        # Simulate ResUNetV2 only detecting the upper half of the mask with an interior hole
+        prob_v2 = np.zeros((256, 256), dtype=np.float32)
+        v2_partial = mask_zone & (ac._YY < 168)
+        prob_v2[v2_partial] = np.float32(0.90)
+        prob_v2[146:158, 118:138] = np.float32(0.10)  # interior Swiss-cheese hole
+        base_v2 = (prob_v2 >= 0.5).astype(np.uint8) * 255
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_m, px_m)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            out_mask, meta = ac.detect_face_covering(rgb_m, prob_v2, base_v2, obs, learned_v2=True)
+
+        out_bool = out_mask > 0
+        self.assertIn("learned_v2", meta["families_triggered"])
+        # Complementary union must rescue the lower half (including printed lips) that v2 missed
+        lower_missed = mask_zone & (ac._YY >= 168) & (ac._YY < 204)
+        self.assertGreaterEqual(float(out_bool[lower_missed].mean()), 0.80)
+        # Interior hole inside fused lower-face mask must be filled
+        self.assertGreaterEqual(float(out_bool[148:156, 120:136].mean()), 0.90)
+        # Open visible eyes must remain completely unmasked
+        self.assertEqual(int((out_bool & np.isin(seg_m, (4, 5))).sum()), 0)
+
+    def test_bface_zero_non_face_scene_gates_learned_v2_and_glare_to_zero(self):
+        # Non-face Kodak border / placard scene: bface=0, xseg_in_ellipse=0, bright glare patch + high v2 prob
+        rgb_nf = np.full((256, 256, 3), (180, 165, 130), dtype=np.uint8)
+        rgb_nf[92:112, 85:115] = (252, 252, 252)  # bright glare-like rectangle in eye band
+        seg_nf = np.zeros((256, 256), dtype=np.int64)
+        bprob_nf = _make_bprob_from_seg(seg_nf)
+        px_nf = np.zeros((256, 256), dtype=np.float32)
+        obs = np.ones((256, 256), dtype=bool)
+        prob_v2 = np.zeros((256, 256), dtype=np.float32)
+        prob_v2[40:220, 140:210] = np.float32(0.95)
+        base_v2 = (prob_v2 >= 0.5).astype(np.uint8) * 255
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_nf, px_nf)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask, meta = ac.detect_face_covering(rgb_nf, prob_v2, base_v2, obs, learned_v2=True)
+
+        self.assertEqual(int((mask > 0).sum()), 0)
+        self.assertEqual(meta["auto_detected_pixels"], 0)
+        self.assertEqual(meta["families_triggered"], [])
+
+    def test_clear_glasses_specular_lens_glare_recovers_bright_reflection_without_touching_pupils(self):
+        rgb, seg_base, _, _, obs = _synthetic_valid_face_setup()
+        # Draw thin dark clear-glasses frames around visible eyes
+        for y0, y1, x0, x1 in ((88, 120, 70, 118), (88, 120, 138, 186)):
+            cv2.rectangle(rgb, (x0, y0), (x1, y1), (22, 22, 24), thickness=2)
+        cv2.line(rgb, (118, 100), (138, 100), (22, 22, 24), thickness=2)
+        # Add a sharp-edged bright achromatic specular reflection on the left lens (off the dark pupil)
+        rgb[92:102, 74:86] = (242, 242, 244)
+
+        seg = seg_base.copy()
+        seg[88:121, 70:119] = 6
+        seg[88:121, 138:187] = 6
+        seg[98:102, 118:139] = 6
+        bprob = _make_bprob_from_seg(seg)
+        bprob[4, 96:110, 82:108] = 0.22
+        bprob[5, 96:110, 148:174] = 0.22
+        px = np.where(ac._INNER_FACE, np.float32(0.88), np.float32(0.05)).astype(np.float32)
+        px[88:121, 70:187] = np.float32(0.45)
+
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        skin = ac._skin_mask(lab, ycrcb)
+        bface = np.isin(seg, (1, 2, 3, 4, 5, 6, 10, 11, 12, 13)) & obs
+        l_ref, a_ref, b_ref = ac._reference_skin_lab(lab, skin, obs, ac._INNER_FACE & obs, bface=bface, seg=seg, px=px)
+
+        clear_rim, opaque_eye, clear_zone, _ = ac._detect_onnx_eyewear(
+            bprob, seg, px, bface, obs, skin, both_eyes_visible=False, lab=lab, l_ref=l_ref, a_ref=a_ref, b_ref=b_ref
+        )
+        self.assertTrue(clear_zone.any())
+        self.assertFalse(opaque_eye.any())
+        # Bright specular lens glare patch must be captured inside clear_rim
+        self.assertGreaterEqual(float(clear_rim[93:101, 75:85].mean()), 0.70)
+        # Dark pupils must remain completely unmasked
+        self.assertEqual(int(clear_rim[99:107, 91:99].sum()), 0)
+        self.assertEqual(int(clear_rim[99:107, 157:165].sum()), 0)
+
+    def test_evaluate_completion_quality_warns_on_unmasked_residual_occluder(self):
+        rgb, seg, bprob, px, obs = _synthetic_valid_face_setup()
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[132:156, 95:161] = 255
+        # Leave a large unmasked residual occluder (px < 0.35 over >= 1500 px) in lower _FACE_ELLIPSE
+        px_res = px.copy()
+        px_res[160:210, 88:168] = np.float32(0.15)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px_res)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            res = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertIsNotNone(res)
+        self.assertTrue(any("outside the selected removal area" in w for w in res["warnings"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

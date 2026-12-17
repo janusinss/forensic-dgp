@@ -166,7 +166,12 @@
       byId('restoration-idle').alt = manual ? 'Reviewed prepared input before restoration' : 'Original input before restoration';
     }
     if (name === 'completion-confirm') {
-      const source = byId('brush-result-output').getAttribute('src');
+      const editor = byId('completion-editor');
+      let source = '';
+      if (editor && typeof editor.toDataURL === 'function' && editor.width > 0 && editor.height > 0) {
+        try { source = editor.toDataURL('image/png'); } catch { source = ''; }
+      }
+      if (!source) source = byId('brush-result-output').getAttribute('src');
       setPreviewSource(byId('completion-confirm-preview'), source);
     }
     if (name === 'options' && current === 'result') byId('brush-progress').textContent = 'Choose restoration and preparation.';
@@ -211,7 +216,7 @@
   }
   document.addEventListener('click', event => {
     const nav = event.target.closest('[data-nav]');
-    if (nav) { go(nav.dataset.nav); return; }
+    if (nav) { if (nav.disabled) return; go(nav.dataset.nav); return; }
     const opener = event.target.closest('[data-dialog]');
     if (opener) { byId(opener.dataset.dialog).showModal(); return; }
     const closer = event.target.closest('[data-close-dialog]');
@@ -230,7 +235,10 @@
     if (current !== 'run') { event.preventDefault(); event.stopImmediatePropagation(); }
   }, true);
   byId('brush-preview').addEventListener('click', () => { pendingPreview = true; });
-  window.addEventListener('completion:prepared', () => show('completion-paint'));
+  window.addEventListener('completion:prepared', () => {
+    pendingEstimate = false;
+    show('completion-paint');
+  });
   window.addEventListener('completion:generating', () => {
     pendingEstimate = true;
     show('completion-confirm');

@@ -148,20 +148,20 @@ def _analyze_color_bleeding(source):
     n_kept = int(kept_ridge.sum())
     bleed_edge_fraction = float(n_kept / max(1, int(ry.size)))
     min_bleed_edge_px = 14 if min(height, width) < 64 else 24
-    if n_kept < min_bleed_edge_px or bleed_edge_fraction < 0.25:
+    if n_kept < min_bleed_edge_px or bleed_edge_fraction < 0.42:
         return None
 
     kept_sel = kept_ridge[ry, rx]
     med_wy = float(np.median(w_y[kept_sel]))
     med_wc = float(np.median(w_c[kept_sel]))
     med_spill = float(np.median(spill[kept_sel]))
-    if med_wc - med_wy < 0.22 or med_spill < 0.24:
+    if med_wc - med_wy < 0.35 or med_spill < 0.36:
         return None
 
     dist = distance_transform_edt(~kept_ridge)
     alpha = np.clip((4.5 - dist) / 1.5, 0.0, 1.0).astype(np.float32)
     bleed_mask = alpha > 0.0
-    if not bleed_mask.any() or float(bleed_mask.mean()) < 0.005:
+    if not bleed_mask.any() or float(bleed_mask.mean()) < 0.011:
         return None
 
     flank_eval = bleed_mask & (dist >= 1.0) & (dist <= 3.2) & (g_y < 8.0)
@@ -170,7 +170,7 @@ def _analyze_color_bleeding(source):
     if int(flank_eval.sum()) < 8:
         return None
     flank_gc_before = float(g_c[flank_eval].mean())
-    if flank_gc_before < 0.5:
+    if flank_gc_before < 1.2:
         return None
 
     luma_eval = binary_dilation(kept_ridge, structure=np.ones((3, 3), dtype=bool)) & (g_y >= 10.0)

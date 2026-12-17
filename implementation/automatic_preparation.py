@@ -41,7 +41,9 @@ from .scanline_cleanup import (
     clean_residual_scanline_comb,
     detect_and_clean_spatial_comb,
     detect_scanlines,
+    detect_vertical_streaks,
     prepare_scanlines,
+    prepare_vertical_streaks,
 )
 from .softened_grid import softened_mask, softened_mask_with_confidence
 from .tiny_grid import tiny_grid_mask
@@ -187,7 +189,19 @@ def pixelation_signal(source, face, *, _gray=None):
                       block_width_native=round(horizontal / scale, 2),
                       block_height_native=round(vertical / scale, 2))
     elif regular_period is not None:
-        report.update(suspected=True, period_native=round(regular_period / scale, 2), pattern='regular_grid')
+        # Guard against fractional-scale nearest-neighbor staircase aliasing (e.g. 0.45x -> 20px LCM),
+        # where interior phases carry steps nearly as strong as the alleged block boundary.
+        alias_like = False
+        if regular_period >= 6:
+            for profile in profiles:
+                best_ph = max(range(regular_period), key=lambda ph: float(profile[ph::regular_period].mean()))
+                b_mean = float(profile[best_ph::regular_period].mean())
+                non_b = np.delete(profile, np.arange(best_ph, len(profile), regular_period))
+                if non_b.size >= 4 and b_mean < 1.35 * float(np.percentile(non_b, 75)):
+                    alias_like = True
+                    break
+        if not alias_like:
+            report.update(suspected=True, period_native=round(regular_period / scale, 2), pattern='regular_grid')
     return report
 
 
@@ -1293,16 +1307,18 @@ def apply_pixelation_mask(source, mask, analysis_size, recovered_gaps, angle=Non
             est_period, mask_bbox = _estimate_mask_block_period(source, mask)
             if detected_period is None:
                 detected_period = est_period
-            # Period-coupled native sigma prevents over-blurring small localized mosaic faces
-            # in wide scenes (e.g. 10-15px blocks in 1000px photos) while preserving portrait-scale
-            # degraded patches and boosting under-blurred coarse 20-32px blocks.
+            # Period-coupled native sigma prevents over-blurring both localized mosaic faces
+            # and full-frame fine mosaics (e.g. 6px blocks) while boosting coarse 20-32px blocks.
             if detected_period is not None and detected_period >= 4.0 and not geometric_pattern:
                 if period_override is not None:
                     radius = float(np.clip(0.38 * detected_period, 1.5, 6.0))
-                elif mask_frac < 0.20 and max(image.size) > 640 and radius > 0.52 * detected_period:
-                    radius = max(1.8, 0.44 * detected_period)
-                elif detected_period >= 20.0 and radius < 0.35 * detected_period:
-                    radius = min(11.0, 0.40 * detected_period)
+                else:
+                    lo_r = max(1.4, 0.36 * detected_period)
+                    hi_r = min(11.0, max(1.8, 0.50 * detected_period))
+                    if radius > hi_r:
+                        radius = max(lo_r, min(hi_r, 0.44 * detected_period))
+                    elif radius < lo_r:
+                        radius = min(11.0, max(lo_r, 0.40 * detected_period))
             elif geometric_pattern == 'irregular':
                 cell_diam = _estimate_irregular_cell_diameter(source, mask, mask_bbox)
                 if mask_bbox is not None and mask_frac < 0.30 and max(image.size) > 400:
@@ -1314,7 +1330,16 @@ def apply_pixelation_mask(source, mask, analysis_size, recovered_gaps, angle=Non
                 region_side = max(mask_bbox[2], mask_bbox[3])
                 radius = float(np.clip(radius_at256 * region_side / 256.0, 1.8, 7.5))
         if geometric_pattern:
-            filtered = gaussian_filter(source.astype(np.float32), sigma=(radius, radius, 0)).round().astype(np.uint8)
+            src_geom = source
+            if geometric_pattern == 'irregular' and min(source.shape[:2]) >= 48:
+                # Mild chroma-only median pre-smoothing dissolves polygonal hex chroma dots
+                # cleanly without blurring luminance structure.
+                ycrcb_g = cv2.cvtColor(source, cv2.COLOR_RGB2YCrCb)
+                k_med = max(5, min(15, int(round(radius * 1.1)) | 1))
+                ycrcb_g[..., 1] = cv2.medianBlur(ycrcb_g[..., 1], k_med)
+                ycrcb_g[..., 2] = cv2.medianBlur(ycrcb_g[..., 2], k_med)
+                src_geom = cv2.cvtColor(ycrcb_g, cv2.COLOR_YCrCb2RGB)
+            filtered = gaussian_filter(src_geom.astype(np.float32), sigma=(radius, radius, 0)).round().astype(np.uint8)
         else:
             filtered = np.asarray(image.filter(ImageFilter.GaussianBlur(radius)))
         prepared = source.copy()
@@ -1618,8 +1643,17 @@ def apply_uniform_crop_gaussian(crop_rgb, radius_native, *, geometric_pattern=No
     """Apply a single uniform native-pixel Gaussian blur across 100% of the selected crop."""
     sigma = float(max(0.1, radius_native))
     if geometric_pattern:
+        src_rgb = crop_rgb
+        if geometric_pattern == 'irregular' and min(crop_rgb.shape[:2]) >= 48:
+            # Mild chroma-only median pre-smoothing dissolves polygonal hex chroma dots
+            # cleanly without blurring luminance structure.
+            ycrcb = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2YCrCb)
+            k_med = max(5, min(15, int(round(sigma * 1.1)) | 1))
+            ycrcb[..., 1] = cv2.medianBlur(ycrcb[..., 1], k_med)
+            ycrcb[..., 2] = cv2.medianBlur(ycrcb[..., 2], k_med)
+            src_rgb = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
         return np.clip(
-            np.rint(gaussian_filter(crop_rgb.astype(np.float32), sigma=(sigma, sigma, 0.0))),
+            np.rint(gaussian_filter(src_rgb.astype(np.float32), sigma=(sigma, sigma, 0.0))),
             0,
             255,
         ).astype(np.uint8)
@@ -1737,6 +1771,22 @@ def structural_mosaic_prescreen(source_rgb, native_rgb=None, selected_rectangle=
         step_hi_n = 0.0
     flat_mosaic_hint = bool(flat_n >= 0.35 and step_hi_n >= 0.05)
 
+    # Guard against colorful floral/fabric headwear around the outer border false-triggering
+    # regular-grid periodicity when the central face core is non-periodic and non-flat.
+    if (any_suspected or max_score >= 1.58) and flat_n < 0.30 and min(n_384.shape[:2]) >= 64:
+        h3, w3 = n_384.shape[:2]
+        cx0, cy0 = int(round(w3 * 0.18)), int(round(h3 * 0.18))
+        cw, ch = max(24, int(round(w3 * 0.64))), max(24, int(round(h3 * 0.64)))
+        core_sig = pixelation_signal(n_384, (cx0, cy0, cw, ch))
+        if (not core_sig.get('suspected')) and float(core_sig.get('score', 0.0)) < 1.45:
+            hsv3 = cv2.cvtColor(n_384, cv2.COLOR_RGB2HSV)
+            core_mask3 = np.zeros((h3, w3), dtype=bool)
+            core_mask3[cy0:cy0 + ch, cx0:cx0 + cw] = True
+            outer_sat_p75 = float(np.percentile(hsv3[~core_mask3, 1], 75)) if (~core_mask3).any() else 0.0
+            if outer_sat_p75 >= 85.0:
+                any_suspected = False
+                max_score = float(core_sig.get('score', 0.0))
+
     irr_hint = False
     if not any_suspected and not blk_noise and flat_n >= 0.05 and min(n_256.shape[:2]) >= 48:
         if float(irregular_mosaic_mask(n_256).mean()) >= 0.04:
@@ -1804,6 +1854,11 @@ def prepare_source(source, *, v34_probe=None, native=None, selected_rectangle=No
     """Choose full-source preparation before falling back to face analysis."""
     cleaned, report = prepare_scanlines(source)
     if cleaned is None:
+        cleaned_v, report_v = prepare_vertical_streaks(source)
+        if cleaned_v is not None and report_v is not None:
+            contents = png(cleaned_v)
+            report_v['full_image_sha256'] = sha(contents)
+            return cleaned_v, report_v, {'scanline-cleaned.png': contents}
         if prescreen is None and v34_probe is not None:
             prescreen = structural_mosaic_prescreen(
                 source, native_rgb=native, selected_rectangle=selected_rectangle, v34_probe=v34_probe
@@ -2240,8 +2295,15 @@ def prepare_photometric(source, *, v34_probe=None):
     if min_side < 24:
         return None, None, None, {}
     damp = photometric_damping_factor(v34_probe)
+    is_clean_ctrl = is_clean_control_probe(v34_probe)
     if min_side >= 48:
-        if damp < 1.0:
+        if is_clean_ctrl:
+            cleaned, mask, route, report = (
+                prepare_cast_dehaze(source, damping=damp, allow_dark_cast=False)
+                if damp < 1.0
+                else prepare_cast_dehaze(source, allow_dark_cast=False)
+            )
+        elif damp < 1.0:
             cleaned, mask, route, report = prepare_cast_dehaze(source, damping=damp)
         else:
             cleaned, mask, route, report = prepare_cast_dehaze(source)
@@ -2253,6 +2315,17 @@ def prepare_photometric(source, *, v34_probe=None):
             if luma_mean < 135.0 or detect_banding(source) is not None:
                 cleaned = mask = route = report = None
         if cleaned is not None and route is not None:
+            if route == 'color_cast_balance':
+                ll_out, ll_mask, ll_route, ll_report = prepare_low_light_glare(
+                    cleaned, v34_probe=v34_probe, damping=max(damp, 0.75)
+                )
+                if ll_out is not None and ll_route == 'low_light_recovery':
+                    cleaned = ll_out
+                    if ll_mask is not None:
+                        mask = np.maximum(mask, ll_mask) if mask is not None else ll_mask
+                    report = dict(report or {})
+                    report['low_light_recovery'] = ll_report
+                    route = 'low_light_recovery'
             evidence = {f'{route.replace("_", "-")}-cleaned.png': png(cleaned)}
             if mask is not None and np.any(mask):
                 evidence['cast-dehaze-mask.png'] = png(mask)

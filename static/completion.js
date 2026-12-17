@@ -4,16 +4,18 @@
     const byId = id => document.getElementById(id), api = '/face/completion';
     const canvas = byId('completion-editor'), context = canvas.getContext('2d');
     const cursorX = byId('completion-x'), cursorY = byId('completion-y'), cursorLabel = byId('completion-cursor');
-    let source, session, imagePixels, bounds, mask = new Uint8Array(256 * 256), undo = [];
+    let source, session, sessionInputUrl, imagePixels, bounds, mask = new Uint8Array(256 * 256), undo = [];
     let reviewId, reviewedMask, lastProposalId, serviceAvailable = true, busy = false, revision = 0, operation = 0, drawing = false, previous;
     let overlayPixels, selectedCount = 0, dirty, renderFrame = 0;
     const error = message => { byId('completion-error').textContent = message; byId('completion-error').classList.toggle('hidden', !message); };
     const progress = message => { byId('completion-progress').textContent = message; };
-    const setGenerating = active => {
+    const setGenerating = (active, { auto = false } = {}) => {
         byId('completion-confirm-preview').classList.toggle('hidden', active);
         byId('completion-loading').classList.toggle('hidden', !active);
         byId('completion-loading').setAttribute('aria-hidden', String(!active));
-        byId('completion-loading').closest('.work-screen').classList.toggle('is-loading', active);
+        const confirmScreen = byId('completion-loading').closest('.work-screen');
+        confirmScreen?.classList.toggle('is-loading', active);
+        confirmScreen?.querySelector('.review-checks')?.classList.toggle('hidden', Boolean(active && auto));
     };
     const pngURL = value => {
         if (typeof value !== 'string' || !value.startsWith('data:image/png;base64,')) throw new Error('The image could not be read. Please try again.');
@@ -79,6 +81,9 @@
         document.querySelectorAll('#completion-stage input, #completion-stage select, #completion-stage button:not([data-wizard-nav])').forEach(item => {
             if (!item.closest('#completion-result-section')) item.disabled = busy || !ready;
         });
+        document.querySelectorAll('#completion-stage button[data-wizard-nav]').forEach(item => {
+            item.disabled = busy;
+        });
         byId('completion-start').disabled = busy || !source || !serviceAvailable;
         byId('completion-start').setAttribute('aria-busy', String(busy));
         byId('completion-undo').disabled = busy || !ready || !undo.length;
@@ -96,7 +101,7 @@
         renderFrame = 0; overlayPixels = undefined; selectedCount = 0; dirty = undefined;
         setGenerating(false);
         byId('completion-confirm-preview').removeAttribute('src');
-        operation++; revision++; source = undefined; session = undefined; imagePixels = undefined; bounds = undefined;
+        operation++; revision++; source = undefined; session = undefined; sessionInputUrl = undefined; imagePixels = undefined; bounds = undefined;
         reviewId = undefined; reviewedMask = undefined; lastProposalId = undefined; serviceAvailable = true; busy = false; drawing = false; undo = []; mask.fill(0);
         byId('completion-mask-confirm').checked = false; byId('completion-visible-confirm').checked = false;
         byId('completion-editor-section').classList.add('hidden'); byId('completion-stage').classList.add('hidden');
@@ -113,32 +118,36 @@
         else { dirty[0] = Math.min(dirty[0], x); dirty[1] = Math.min(dirty[1], y); dirty[2] = Math.max(dirty[2], x); dirty[3] = Math.max(dirty[3], y); }
     };
     // Mask edits remain synchronous; only their visual presentation is batched.
+    const paintOverlayNow = () => {
+        if (!imagePixels || !overlayPixels || !dirty) return;
+        const [left, top, right, bottom] = dirty;
+        dirty = undefined;
+        const original = imagePixels.data, pixels = overlayPixels.data;
+        for (let y = top; y <= bottom; y++) for (let x = left; x <= right; x++) {
+            const i = y * 256 + x, offset = i * 4;
+            pixels[offset] = mask[i] ? Math.round(original[offset] * .55 + 238 * .45) : original[offset];
+            pixels[offset + 1] = mask[i] ? Math.round(original[offset + 1] * .55 + 151 * .45) : original[offset + 1];
+            pixels[offset + 2] = mask[i] ? Math.round(original[offset + 2] * .55 + 55 * .45) : original[offset + 2];
+        }
+        context.putImageData(overlayPixels, 0, 0, left, top, right - left + 1, bottom - top + 1);
+        const label = `${selectedCount.toLocaleString()} pixels selected`;
+        if (cursorLabel.textContent !== label) cursorLabel.textContent = label;
+    };
     const render = () => {
         if (!imagePixels || !overlayPixels || !dirty || renderFrame) return;
         renderFrame = requestAnimationFrame(() => {
             renderFrame = 0;
-            if (!imagePixels || !overlayPixels || !dirty) return;
-            const [left, top, right, bottom] = dirty;
-            dirty = undefined;
-            const original = imagePixels.data, pixels = overlayPixels.data;
-            for (let y = top; y <= bottom; y++) for (let x = left; x <= right; x++) {
-                const i = y * 256 + x, offset = i * 4;
-                pixels[offset] = mask[i] ? Math.round(original[offset] * .55 + 238 * .45) : original[offset];
-                pixels[offset + 1] = mask[i] ? Math.round(original[offset + 1] * .55 + 151 * .45) : original[offset + 1];
-                pixels[offset + 2] = mask[i] ? Math.round(original[offset + 2] * .55 + 55 * .45) : original[offset + 2];
-            }
-            context.putImageData(overlayPixels, 0, 0, left, top, right - left + 1, bottom - top + 1);
-            const label = `${selectedCount.toLocaleString()} pixels selected`;
-            if (cursorLabel.textContent !== label) cursorLabel.textContent = label;
+            paintOverlayNow();
         });
     };
     const rebuildOverlay = () => {
         if (!imagePixels) return;
+        if (renderFrame) { cancelAnimationFrame(renderFrame); renderFrame = 0; }
         overlayPixels = new ImageData(new Uint8ClampedArray(imagePixels.data), 256, 256);
         selectedCount = 0;
         for (let i = 0; i < mask.length; i++) if (mask[i]) selectedCount++;
         dirty = [0, 0, 255, 255];
-        render();
+        paintOverlayNow();
     };
     const paintPixel = (x, y, value) => {
         const i = y * 256 + x;
@@ -181,7 +190,7 @@
         if (busy || !session || !imagePixels || event.button !== 0) return;
         event.preventDefault(); canvas.focus(); canvas.setPointerCapture(event.pointerId);
         remember(); invalidateReview(); drawing = true; previous = point(event);
-        try { disk(...previous); render(); error(''); }
+        try { disk(...previous); render(); error(''); progress('The selected area changed. Check it and confirm your choices again.'); }
         catch (problem) { drawing = false; error(problem.message); }
     });
     canvas.addEventListener('pointermove', event => {
@@ -194,7 +203,13 @@
             previous = next; setCursor(...next); render();
         } catch (problem) { drawing = false; error(problem.message); }
     });
-    for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(name, () => { drawing = false; });
+    for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(name, () => {
+        drawing = false;
+        if (dirty) {
+            if (renderFrame) { cancelAnimationFrame(renderFrame); renderFrame = 0; }
+            paintOverlayNow();
+        }
+    });
     canvas.addEventListener('keydown', event => {
         if (busy || !session || !imagePixels) return;
         let x, y;
@@ -206,6 +221,35 @@
     });
     byId('completion-stamp').addEventListener('click', () => edit(() => disk(coordinate('completion-x'), coordinate('completion-y'))));
     byId('completion-clear').addEventListener('click', () => edit(() => mask.fill(0)));
+    byId('completion-propose')?.addEventListener('click', async () => {
+        if (busy || !session || !imagePixels) return;
+        invalidateReview(); error(''); const token = begin(), version = revision;
+        progress('Detecting covered areas.');
+        try {
+            const proposeData = new FormData(); proposeData.append('session_id', session);
+            const proposal = await post('/propose', proposeData);
+            if (!current(token, version)) return;
+            if (typeof proposal.proposal_id !== 'string' || !/^[a-f0-9]{24,64}$/.test(proposal.proposal_id)) throw new Error('Could not detect covered areas. Please try again.');
+            const proposalURL = pngURL(proposal.proposal_png);
+            const proposedValues = await decodeProposalMask(proposalURL);
+            if (!current(token, version)) return;
+            remember();
+            lastProposalId = proposal.proposal_id;
+            mask = proposedValues;
+            rebuildOverlay();
+            const hasRemoval = mask.some(Boolean) || (proposal.metadata?.proposed_mask_pixels ?? 0) > 0;
+            progress(hasRemoval
+                ? 'Auto-detected a covered area. Refine it if needed, then click Review.'
+                : 'No covering was detected automatically. Keep your restored image or paint the covered area manually.');
+        } catch (problem) {
+            if (current(token, version)) {
+                error(problem.message);
+                progress('Could not auto-detect covered areas. Paint the area manually or try again.');
+            }
+        } finally {
+            finish(token);
+        }
+    });
     byId('completion-undo').addEventListener('click', () => {
         if (busy || !session || !undo.length) return;
         mask = undo.pop(); invalidateReview(); rebuildOverlay(); error(''); progress('Your last change was undone. Check the area again.');
@@ -281,8 +325,21 @@
         for (let i = 0; i < values.length; i++) values[i] = pixels[i * 4] >= 128 ? 255 : 0;
         return values;
     };
+    const selectCompletionInput = fixed => {
+        const fullBg = typeof fixed.result.full_background_result === 'string' && fixed.result.full_background_result.length > 0
+            ? fixed.result.full_background_result
+            : null;
+        const outputEl = byId('brush-result-output');
+        const currentSrc = outputEl?.getAttribute?.('src') || outputEl?.src || '';
+        const useFullBg = Boolean(fullBg && (currentSrc === fullBg || currentSrc !== fixed.result.result));
+        return {
+            url: useFullBg ? fullBg : fixed.result.result,
+            filename: useFullBg ? 'restoration-full-bg.png' : 'restoration-result.png',
+        };
+    };
     const prepareSession = async (fixed, token, version) => {
-        const data = new FormData(); data.append('file', pngBlob(fixed.result.result), 'restoration-result.png');
+        const chosen = selectCompletionInput(fixed);
+        const data = new FormData(); data.append('file', pngBlob(chosen.url), chosen.filename);
         data.append('original', fixed.originalFile, fixed.originalFile.name); data.append('restoration_metadata', JSON.stringify(fixed.result.metadata));
         const result = await post('/prepare', data);
         if (!current(token, version)) return false;
@@ -292,7 +349,7 @@
         const image = new Image(); image.src = pngURL(result.input_png); await image.decode();
         if (!current(token, version)) return false;
         if (image.naturalWidth !== 256 || image.naturalHeight !== 256) throw new Error('The restored image has an unexpected size. Please restore it again.');
-        session = result.session_id; bounds = b.slice(); mask = new Uint8Array(256 * 256); undo = []; lastProposalId = undefined;
+        session = result.session_id; sessionInputUrl = chosen.url; bounds = b.slice(); mask = new Uint8Array(256 * 256); undo = []; lastProposalId = undefined;
         context.drawImage(image, 0, 0); imagePixels = context.getImageData(0, 0, 256, 256); rebuildOverlay();
         return true;
     };
@@ -311,10 +368,17 @@
     };
     const presentResult = async (fixed, result, hasRemoval, token, version) => {
         const output = pngURL(result.result_png), removal = pngURL(result.mask_png), evidence = zipURL(result.bundle);
-        const original = pngURL(fixed.result.original_input), input = pngURL(fixed.result.result);
+        const original = pngURL(fixed.result.original_input), input = pngURL(sessionInputUrl || fixed.result.result);
         byId('completion-original').src = original; byId('completion-original-download').href = original;
         byId('completion-input').src = input; byId('completion-input-download').href = input;
         byId('completion-result-mask').src = removal; byId('completion-mask-download').href = removal;
+        const maskHeading = byId('completion-result-mask-heading');
+        if (maskHeading) {
+            const maskSource = result.metadata?.source;
+            maskHeading.textContent = (maskSource === 'assisted_corrected' || maskSource === 'assisted_manual')
+                ? 'Edited removal mask'
+                : 'Auto-detected mask';
+        }
         byId('completion-result').src = output; byId('completion-result-download').href = output; byId('completion-bundle').href = evidence;
         const calls = result.neural_calls ?? result.metadata?.neural_calls;
         const metaCalls = result.metadata?.neural_calls;
@@ -366,8 +430,9 @@
     byId('completion-start').addEventListener('click', async () => {
         if (busy || !source) return;
         invalidateReview(); error(''); const token = begin(), version = revision, fixed = source;
+        let proposalLoaded = false;
         byId('completion-editor-section').classList.remove('hidden');
-        setGenerating(true);
+        setGenerating(true, { auto: true });
         window.dispatchEvent(new Event('completion:generating'));
         progress('Preparing your result for covering removal.');
         try {
@@ -382,6 +447,7 @@
             mask = await decodeProposalMask(proposalURL);
             if (!current(token, version)) return;
             rebuildOverlay();
+            proposalLoaded = true;
             const hasRemoval = mask.some(Boolean) || (proposal.metadata?.proposed_mask_pixels ?? 0) > 0;
             if (!hasRemoval) {
                 setGenerating(false);
@@ -412,11 +478,18 @@
         } catch (problem) {
             if (current(token, version)) {
                 clearResult();
-                byId('completion-editor-section').classList.add('hidden');
                 setGenerating(false);
-                window.dispatchEvent(new Event('completion:failed'));
-                error(problem.message);
-                progress('Could not remove covering. You can keep your result or check the error and try again.');
+                if (proposalLoaded && session && imagePixels) {
+                    byId('completion-editor-section').classList.remove('hidden');
+                    window.dispatchEvent(new Event('completion:prepared'));
+                    error(problem.message);
+                    progress('Adjust the selected area and review it before generating.');
+                } else {
+                    byId('completion-editor-section').classList.add('hidden');
+                    window.dispatchEvent(new Event('completion:failed'));
+                    error(problem.message);
+                    progress('Could not remove covering. You can keep your result or check the error and try again.');
+                }
             }
         } finally {
             if (token === operation) setGenerating(false);
@@ -500,7 +573,13 @@
     // Existing restoration invalidations remove/hide its output. Observe only;
     // do not replace its network calls, controls, state or result pixels.
     new MutationObserver(() => {
-        if (source && (byId('brush-result-output').getAttribute('src') !== source.result.result || byId('brush-results').classList.contains('hidden'))) reset();
+        if (!source) return;
+        const currentSrc = byId('brush-result-output').getAttribute('src');
+        const matchesPrimary = currentSrc === source.result.result;
+        const matchesFullBg = typeof source.result.full_background_result === 'string'
+            && source.result.full_background_result.length > 0
+            && currentSrc === source.result.full_background_result;
+        if ((!matchesPrimary && !matchesFullBg) || byId('brush-results').classList.contains('hidden')) reset();
     }).observe(byId('brush-results'), { attributes: true, attributeFilter: ['src', 'class'], subtree: true });
     update();
 })();

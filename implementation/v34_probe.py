@@ -395,10 +395,10 @@ def choose_closed_loop_mosaic_sigma(
 
     # Construct 4 tighter bounded candidates plus baseline (5 total -> one batched forward).
     if detected_period is not None and detected_period >= 4.0:
-        min_sigma = max(0.85, 0.24 * float(detected_period))
+        min_sigma = max(0.85, min(6.5, 0.24 * float(detected_period)))
     else:
         min_sigma = max(0.85, 0.36 * radius0)
-    min_sigma = min(min_sigma, radius0 * 0.90)
+    min_sigma = min(min_sigma, radius0 * 0.65)
 
     multipliers = (0.45, 0.58, 0.72, 0.85)
     cand_radii: list[float] = []
@@ -425,6 +425,8 @@ def choose_closed_loop_mosaic_sigma(
         # and keeping V3.4 exposure drift minimal.
         block_pen = 1.6 * blk_c + 0.8 * max(0.0, codec_c - 0.35)
         smooth_pen = 2.5 * max(0.0, 0.65 - sh_c) / 0.65
+        if sh_c < 0.50:
+            smooth_pen += 4.5 * ((0.50 - sh_c) / 0.50) ** 2
         exp_pen = 2.2 * max(0.0, exp_c - max(0.45, raw_exp + 0.12))
         under_blur_pen = 1.4 * max(0.0, 0.75 - blur_c)
         cost = block_pen + smooth_pen + exp_pen + under_blur_pen

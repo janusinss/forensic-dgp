@@ -27,6 +27,8 @@ from tests.test_capture_api import asgi_request
 
 class ControllerTests(unittest.TestCase):
     def setUp(self):
+        controller._frozen_frame_pixelation.cache_clear()
+        self.addCleanup(controller._frozen_frame_pixelation.cache_clear)
         self.old_state = dict(controller.STATE)
         controller.STATE.update(neural_forward_attempts=0, neural_forward_returns=0,
                                 active_worker=False, uncertain=False, last_worker_pid=None)
@@ -1849,6 +1851,219 @@ class ControllerTests(unittest.TestCase):
             )
         self.assertTrue(res_bar['metadata']['automatic_preparation'].get('synthetic_censor_bar_suspected'))
         self.assertNotIn('chroma_debleeding', res_bar['metadata']['automatic_preparation'].get('applied_stages', []))
+
+    def test_full_background_result_exposed_and_validated_without_affecting_result_contract(self):
+        """Worker optional restoration_full_bg.png is validated and returned as full_background_result."""
+        full_bg_img = np.full((256, 256, 3), [35, 90, 145], dtype=np.uint8)
+        full_bg_bytes = png(full_bg_img)
+        iso_img = np.full((256, 256, 3), [128, 128, 128], dtype=np.uint8)
+        iso_bytes = png(iso_img)
+
+        def _fake_worker_with_full_bg(command, **kwargs):
+            proc = self.fake_worker(command, **kwargs)
+            request_file = Path(command[command.index('--request') + 1])
+            result_file = Path(command[command.index('--result') + 1])
+            req = json.loads(request_file.read_bytes())
+            out_dir = Path(req['output_dir'])
+            fb_path = out_dir / 'restoration_full_bg.png'
+            fb_path.write_bytes(full_bg_bytes)
+            res = json.loads(result_file.read_bytes())
+            res['full_bg_png_path'] = str(fb_path)
+            res['metadata']['face_isolation'] = {
+                'applied': True,
+                'full_bg_file_sha256': controller.digest(full_bg_bytes),
+            }
+            result_file.write_bytes(controller.canonical(res))
+            return proc
+
+        verify, memory, _ = self.worker_patches()
+        with verify, memory, patch.object(controller.subprocess, 'Popen', side_effect=_fake_worker_with_full_bg):
+            raw_b, png_b, meta = controller.one_forward(self.contents, 'v3')
+        self.assertGreater(len(raw_b), 0)
+        self.assertGreater(len(png_b), 0)
+        self.assertEqual(controller.STATE.get('last_full_bg_png'), full_bg_bytes)
+        self.assertTrue(meta['face_isolation']['applied'])
+
+        # Tampered restoration_full_bg.png SHA-256 must fail closed.
+        def _fake_worker_tampered_bg(command, **kwargs):
+            proc = _fake_worker_with_full_bg(command, **kwargs)
+            result_file = Path(command[command.index('--result') + 1])
+            res = json.loads(result_file.read_bytes())
+            res['metadata']['face_isolation']['full_bg_file_sha256'] = '0' * 64
+            result_file.write_bytes(controller.canonical(res))
+            return proc
+
+        with verify, memory, patch.object(controller.subprocess, 'Popen', side_effect=_fake_worker_tampered_bg):
+            with self.assertRaises(ValueError):
+                controller.one_forward(self.contents, 'v3')
+        controller.STATE['uncertain'] = False
+
+        # Endpoint includes optional full_background_result when worker supplies it, and omits when absent.
+        with patch.object(
+            controller,
+            'one_forward',
+            return_value=(None, iso_bytes, {'_full_background_png_bytes': full_bg_bytes}),
+        ):
+            res_with_bg = self.restore(
+                file=self.upload(self.contents),
+                restoration='on',
+                preparation_mode='bypass',
+                input_review='picture_upload',
+            )
+        self.assertEqual(res_with_bg['result'], controller.url(iso_bytes))
+        self.assertEqual(res_with_bg['full_background_result'], controller.url(full_bg_bytes))
+        self.assertEqual(res_with_bg['metadata']['result_file_sha256'], controller.digest(iso_bytes))
+
+        with patch.object(controller, 'one_forward', return_value=(None, iso_bytes, {})):
+            res_no_bg = self.restore(
+                file=self.upload(self.contents),
+                restoration='on',
+                preparation_mode='bypass',
+                input_review='picture_upload',
+            )
+        self.assertNotIn('full_background_result', res_no_bg)
+        self.assertEqual(res_no_bg['result'], controller.url(iso_bytes))
+
+    def test_aperiodic_scanline_report_without_spacing_succeeds_without_keyerror(self):
+        """Aperiodic vertical-streak reports omit spacing_native_pixels and must not raise KeyError."""
+        from implementation import automatic_preparation
+
+        prepared = np.clip(self.rgb.astype(np.int16) + 3, 0, 255).astype(np.uint8)
+        aperiodic_report = {
+            'policy': 'vertical-streak-aperiodic-v1',
+            'mode': 'aperiodic',
+            'native_size': [int(self.rgb.shape[1]), int(self.rgb.shape[0])],
+            'full_image_sha256': controller.digest(png(prepared)),
+        }
+        evidence = {'scanline-cleaned.png': png(prepared)}
+        payloads = {}
+        _, _, _, auto_decision, _ = controller._package_artifact_stages(
+            prepared,
+            self.rgb,
+            ['scanline_cleanup'],
+            {'scanline_cleanup': aperiodic_report},
+            evidence,
+            payloads,
+        )
+        self.assertEqual(auto_decision['route'], 'scanline_cleanup')
+        self.assertEqual(auto_decision['reason'], 'strong_vertical_streak_pattern')
+        self.assertIsNone(auto_decision['spacing_native_pixels'])
+
+        iso_bytes = png(np.full((256, 256, 3), 120, dtype=np.uint8))
+        with patch.object(automatic_preparation, 'prepare_source', return_value=(prepared, aperiodic_report, evidence)), \
+             patch.object(automatic_preparation, 'prepare_macroblocking', return_value=(None, None, None, {})), \
+             patch.object(automatic_preparation, 'prepare_noise', return_value=(None, None, {})), \
+             patch.object(automatic_preparation, 'prepare_motion', return_value=(None, None, {})), \
+             patch.object(automatic_preparation, 'prepare_photometric', return_value=(None, None, None, {})), \
+             patch.object(automatic_preparation, 'prepare_composables', return_value=(None, [], {}, {})), \
+             patch.object(controller, 'one_forward', return_value=(None, iso_bytes, {})):
+            res = self.restore(
+                file=self.upload(self.contents),
+                restoration='auto',
+                preparation_mode='automatic',
+                input_review='picture_upload',
+            )
+        self.assertEqual(res['metadata']['automatic_preparation']['route'], 'scanline_cleanup')
+        self.assertEqual(res['metadata']['automatic_preparation']['reason'], 'strong_vertical_streak_pattern')
+        self.assertIsNone(res['metadata']['automatic_preparation']['spacing_native_pixels'])
+
+    def test_vertical_streak_notch_and_horizontal_scanline_emit_distinct_reasons(self):
+        """Periodic vertical-streak policy emits strong_vertical_streak_pattern while horizontal keeps horizontal reason."""
+        prepared = np.clip(self.rgb.astype(np.int16) + 2, 0, 255).astype(np.uint8)
+        vstreak_report = {
+            'policy': 'vertical-streak-notch-v1',
+            'mode': 'periodic',
+            'spacing_native_pixels': 4.0,
+            'native_size': [int(self.rgb.shape[1]), int(self.rgb.shape[0])],
+        }
+        horiz_report = {
+            'policy': 'scanline-notch-v1',
+            'spacing_native_pixels': 2.0,
+            'native_size': [int(self.rgb.shape[1]), int(self.rgb.shape[0])],
+        }
+        _, _, _, v_dec, _ = controller._package_artifact_stages(
+            prepared, self.rgb, ['scanline_cleanup'], {'scanline_cleanup': vstreak_report}, {}, {}
+        )
+        _, _, _, h_dec, _ = controller._package_artifact_stages(
+            prepared, self.rgb, ['scanline_cleanup'], {'scanline_cleanup': horiz_report}, {}, {}
+        )
+        self.assertEqual(v_dec['reason'], 'strong_vertical_streak_pattern')
+        self.assertEqual(h_dec['reason'], 'strong_horizontal_scanline_pattern')
+
+    def test_moderate_roll_under_15_deg_stays_unrotated_on_artifact_and_full_frame_mosaic_routes(self):
+        """Moderate rolls (<15 deg) without source context stay pixel-aligned to Before on artifact-stage routes."""
+        from implementation import automatic_preparation
+
+        rng = np.random.default_rng(4242)
+        scene = rng.integers(40, 215, (192, 192, 3), dtype=np.uint8)
+        stage_out = scene.copy()
+        stage_out[10:20, 10:20] = np.clip(stage_out[10:20, 10:20].astype(int) + 4, 0, 255).astype(np.uint8)
+        rolled_rec = [{
+            'box': [40, 40, 112, 112],
+            'crop': [0, 0, 192, 192],
+            'score': 0.92,
+            'roll_deg': -9.11,
+            'landmarks': [[72.0, 82.0], [120.0, 74.0], [96.0, 102.0], [78.0, 128.0], [114.0, 122.0]],
+        }]
+        dummy_out = (None, png(np.zeros((256, 256, 3), np.uint8)), {})
+        with (
+            patch.object(capture_api, 'detect_face_details', return_value=rolled_rec),
+            patch.object(automatic_preparation, 'prepare_source', return_value=(None, None, {})),
+            patch.object(automatic_preparation, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(automatic_preparation, 'prepare_noise', return_value=(None, None, {})),
+            patch.object(automatic_preparation, 'prepare_motion', return_value=(None, None, {})),
+            patch.object(automatic_preparation, 'prepare_photometric', return_value=(None, None, None, {})),
+            patch.object(
+                automatic_preparation,
+                'prepare_composables',
+                return_value=(stage_out, ['chroma_debleeding'], {'chroma_debleeding': {'policy': 'test'}}, {}),
+            ),
+            patch.object(automatic_preparation, 'prepare', return_value=(None, None, {}, {'route': 'direct', 'reason': 'no_clear_blur_gap'})),
+            patch.object(controller, 'one_forward', return_value=dummy_out),
+        ):
+            res = self.restore(
+                file=self.upload(png(scene), filename='moderate_roll.png'),
+                restoration='auto',
+                preparation_mode='automatic',
+                input_review='picture_upload',
+            )
+        meta = res['metadata']
+        self.assertEqual(meta['automatic_preparation']['route'], 'chroma_debleeding')
+        self.assertNotIn('alignment', meta)
+        bundle_bytes = base64.b64decode(res['bundle'].split(',', 1)[1])
+        with zipfile.ZipFile(io.BytesIO(bundle_bytes)) as archive:
+            derived_rgb = controller.decode_original(archive.read('derived-native.png'))
+        self.assertTrue(np.array_equal(derived_rgb, stage_out))
+
+    def test_invoke_unhandled_exception_returns_json_500(self):
+        """Unexpected exceptions inside invoke() must raise JSON HTTP 500, never plain-text 500."""
+        from fastapi import HTTPException
+        from fastapi.exception_handlers import http_exception_handler
+        from implementation import automatic_preparation
+
+        def _boom():
+            raise KeyError('spacing_native_pixels')
+
+        with self.assertRaises(HTTPException) as ctx:
+            controller.invoke(_boom)
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertIn('unexpected processing error', ctx.exception.detail.lower())
+
+        with patch.object(automatic_preparation, 'prepare_source', side_effect=KeyError('spacing_native_pixels')):
+            with self.assertRaises(HTTPException) as route_ctx:
+                self.restore(
+                    file=self.upload(self.contents),
+                    restoration='auto',
+                    preparation_mode='automatic',
+                    input_review='picture_upload',
+                )
+        self.assertEqual(route_ctx.exception.status_code, 500)
+        response = asyncio.run(http_exception_handler(None, route_ctx.exception))
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.media_type, 'application/json')
+        body = json.loads(response.body.decode('utf-8'))
+        self.assertIn('detail', body)
+        self.assertIn('unexpected processing error', body['detail'].lower())
 
 
 class Phase2FiqaRankingTests(unittest.TestCase):
