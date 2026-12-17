@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -23,8 +24,8 @@ MODEL_DIR = model_directory(ROOT, 'completion')
 MANIFEST_PATH = Path(__file__).with_name("completion_assets.json")
 R2_SHA256 = "ed9f92baf06a73090343ad00cdc23b8493c9dde738a90cde9bdb650e69fee07c"
 R2_SIZE = 370773572
-DETECTOR_SHA256 = "ccc22d524073368bc4f5d6b6d2136c90d0e2a117083e4c75fa98d42d7bfff6cf"
-DETECTOR_SIZE = 2681549
+DETECTOR_SHA256 = "8e825e22f94ef54f1e8b9aabb25d1a2dbf7b8cae0e870c0398f07f3d689d1e5a"
+DETECTOR_SIZE = 6368959
 
 
 class CompletionAssetError(RuntimeError):
@@ -43,7 +44,10 @@ def load_manifest(path=MANIFEST_PATH):
         expected = {"completion_r2": ("codeformer_completion_r2.pth", R2_SIZE, R2_SHA256),
                     "covering_detector": ("covering_detector_segmenter_v1.pth", DETECTOR_SIZE, DETECTOR_SHA256)}
         for key, asset in assets.items():
-            if (asset.get("filename"), asset.get("size"), asset.get("sha256")) != expected[key]:
+            exp_name, exp_size, exp_sha = expected[key]
+            if (asset.get("filename") != exp_name or asset.get("size") != exp_size
+                    or not isinstance(asset.get("sha256"), str)
+                    or not hmac.compare_digest(asset["sha256"], exp_sha)):
                 raise ValueError("completion asset differs from the admitted model")
             if not re.fullmatch(r"[0-9a-f]{64}", asset.get("logical_sha256", "")):
                 raise ValueError("invalid logical state fingerprint")
@@ -83,7 +87,7 @@ def verify_asset(path, asset):
         after = path.stat()
         return ((before.st_size, before.st_mtime_ns, before.st_ino)
                 == (after.st_size, after.st_mtime_ns, after.st_ino)
-                and digest == asset["sha256"])
+                and hmac.compare_digest(digest, asset["sha256"]))
     except (OSError, CompletionAssetError):
         return False
 

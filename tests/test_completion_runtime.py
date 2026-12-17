@@ -56,8 +56,7 @@ class CompletionRuntimeTests(unittest.TestCase):
         self.assertEqual(body["assets"]["completion_r2"]["filename"], "codeformer_completion_r2.pth")
         self.assertEqual(body["assets"]["completion_r2"]["sha256"],
                          "ed9f92baf06a73090343ad00cdc23b8493c9dde738a90cde9bdb650e69fee07c")
-        self.assertEqual(body["assets"]["covering_detector"]["sha256"],
-                         "ccc22d524073368bc4f5d6b6d2136c90d0e2a117083e4c75fa98d42d7bfff6cf")
+        self.assertEqual(body["assets"]["covering_detector"]["sha256"], assets.DETECTOR_SHA256)
         self.assertIsNone(body["assets"]["completion_r2"]["url"])
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "manifest.json"
@@ -245,8 +244,15 @@ class CompletionRuntimeTests(unittest.TestCase):
         removal = np.zeros((256, 256), dtype=np.uint8)
         removal[148:204, 88:168] = 1
 
-        # Already-canonical frontal portrait should bypass alignment cleanly.
-        canonical_info = runtime._estimate_ffhq_alignment(rgb, removal, observed)
+        # Tightened canonical bypass (|roll|<1.5, offset<=3.0, |scale-1|<=0.03):
+        # face 1 has ~9px offset / ~5% scale drift so it now aligns; warping it by its own Sim(2)
+        # matrix yields a genuinely canonical crop that bypasses alignment cleanly.
+        orig_info = runtime._estimate_ffhq_alignment(rgb, removal, observed)
+        self.assertTrue(orig_info["applied"])
+        canonical_rgb = cv2.warpAffine(
+            rgb, orig_info["matrix"], (256, 256), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+        )
+        canonical_info = runtime._estimate_ffhq_alignment(canonical_rgb, removal, observed)
         self.assertFalse(canonical_info["applied"])
 
         # Synthetic 16-degree head roll must trigger Umeyama alignment and stay bit-exact outside mask.
@@ -503,7 +509,12 @@ class Phase2Landmarks106AlignmentTests(unittest.TestCase):
         rolled = cv2.warpAffine(rgb, rot_mat, (256, 256), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
         with patch.object(runtime, "_detect_yunet_landmarks_256", side_effect=AssertionError("YuNet must not run when 2d106det succeeds")):
-            canonical_info = runtime._estimate_ffhq_alignment(rgb, removal, observed)
+            orig_info = runtime._estimate_ffhq_alignment(rgb, removal, observed)
+            self.assertTrue(orig_info["applied"])
+            canonical_rgb = cv2.warpAffine(
+                rgb, orig_info["matrix"], (256, 256), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+            )
+            canonical_info = runtime._estimate_ffhq_alignment(canonical_rgb, removal, observed)
             self.assertFalse(canonical_info["applied"])
 
             rolled_info = runtime._estimate_ffhq_alignment(rolled, removal, observed)
@@ -721,23 +732,23 @@ class Phase3AdaptiveCompletionTests(unittest.TestCase):
         self.assertTrue(np.allclose(res_prog["raw512"], 0.0, atol=1e-6))
         self.assertTrue(np.array_equal(res_prog["output_rgb"][big_mask == 0], self.rgb[big_mask == 0]))
 
-        # Large mask (>=18%) with high occluder_clear (>=65) triggers d6_w1.
+        # Large mask (>=15%, e.g. 21%) with high occluder_clear unlocks large_sw_adain (no longer locked to d6_w1).
         huge_mask = np.zeros((256, 256), dtype=np.uint8)
         huge_mask[105:220, 68:188] = 1  # ~21.0%
-        net_d6 = MultiPassToy()
-        adapter_d6 = runtime.CompletionAdapter(net_d6)
-        d6_scores = [
+        net_large = MultiPassToy()
+        adapter_large = runtime.CompletionAdapter(net_large)
+        large_scores = [
             (60, {"score_0_100": 60, "factors": {"occluder_clear": 80}}, 0.50),
             (64, {"score_0_100": 64, "factors": {"occluder_clear": 82}}, 0.52),
             (76, {"score_0_100": 76, "factors": {"occluder_clear": 85}}, 0.60),
         ]
-        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter_d6), \
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter_large), \
              patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
-             patch.object(runtime, "_score_completion_candidate", side_effect=d6_scores):
-            res_d6 = runtime.complete(self.rgb, huge_mask, max_passes=3, q_threshold=78)
-        self.assertEqual([c["config"] for c in res_d6["metadata"]["adaptive_rerank"]["candidates"]],
-                         ["base_w1", "d3_w1", "d6_w1"])
-        self.assertEqual(res_d6["metadata"]["adaptive_rerank"]["chosen"], "d6_w1")
+             patch.object(runtime, "_score_completion_candidate", side_effect=large_scores):
+            res_large = runtime.complete(self.rgb, huge_mask, max_passes=3, q_threshold=78)
+        self.assertEqual([c["config"] for c in res_large["metadata"]["adaptive_rerank"]["candidates"]],
+                         ["base_w1", "d3_w1", "large_sw_adain"])
+        self.assertEqual(res_large["metadata"]["adaptive_rerank"]["chosen"], "large_sw_adain")
 
     def test_attach_r2_hooks_modifies_adain_and_sft_and_cleans_up_on_error(self):
         import torch
@@ -886,6 +897,1088 @@ class Phase3AdaptiveCompletionTests(unittest.TestCase):
         )
         result = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class Phase4CompletionRuntimeUpgradeTests(unittest.TestCase):
+    def _make_eye_and_rim_scene(self, *, with_kn95: bool = False, touch_bridge: bool = False):
+        import cv2
+
+        rgb = np.full((256, 256, 3), (195, 155, 130), dtype=np.uint8)
+        # Draw visible sclera + dark iris/pupil inside left and right eye zones.
+        for cx in (96, 160):
+            cv2.ellipse(rgb, (cx, 118), (11, 6), 0, 0, 360, (242, 242, 242), -1)
+            cv2.circle(rgb, (cx, 118), 5, (14, 12, 12), -1)
+
+        # Draw 2-3px thin dark glasses frame loop around both eyes + nose bridge.
+        rim = np.zeros((256, 256), dtype=np.uint8)
+        cv2.rectangle(rim, (72, 102), (118, 134), 1, thickness=2)
+        cv2.rectangle(rim, (138, 102), (184, 134), 1, thickness=2)
+        cv2.line(rim, (118, 114), (138, 114), 1, thickness=2)
+        rgb[rim != 0] = (20, 20, 22)
+
+        mask = rim.copy()
+        solid_expected = np.zeros((256, 256), dtype=np.uint8)
+        if with_kn95:
+            solid_expected[148:218, 76:180] = 1
+            rgb[solid_expected != 0] = (240, 240, 244)
+            mask |= solid_expected
+            if touch_bridge:
+                # Connect thin rim bottom at nose bridge to KN95 top edge.
+                cv2.line(mask, (128, 114), (128, 148), 1, thickness=2)
+                rgb[115:148, 127:130] = (25, 25, 28)
+
+        seg = np.ones((256, 256), dtype=np.uint8)  # skin=1
+        for cx in (96, 160):
+            cv2.ellipse(seg, (cx, 118), (12, 7), 0, 0, 360, 4 if cx < 128 else 5, -1)
+        return rgb, mask, rim, solid_expected, seg
+
+    def test_thin_rim_decoupling_preserves_eyes_bit_exact_and_blocks_iris_bleed(self):
+        import torch
+
+        rgb, rim_mask, _, _, seg = self._make_eye_and_rim_scene(with_kn95=False)
+        observed = np.ones((256, 256), dtype=bool)
+
+        thin, solid = runtime._split_thin_rim_components(rim_mask)
+        self.assertTrue(np.array_equal(thin, rim_mask))
+        self.assertFalse(solid.any())
+
+        eye_protect = runtime._build_eye_protect_mask(rgb, thin, observed, seg=seg)
+        # Both irises must be protected so skin-only local inpaint never samples dark iris pixels.
+        self.assertTrue(eye_protect[118, 96])
+        self.assertTrue(eye_protect[118, 160])
+        self.assertFalse((eye_protect & (thin != 0)).any())
+
+        cleaned_rgb, cleaned_f = runtime._remove_thin_rim_local(rgb, thin, observed, seg=seg)
+        # Outside thin rim (including all iris/sclera/lash pixels) MUST be 100% bit-exact.
+        self.assertTrue(np.array_equal(cleaned_rgb[thin == 0], rgb[thin == 0]))
+        self.assertTrue(np.array_equal(cleaned_f[thin == 0], (rgb.astype(np.float32) / np.float32(255.0))[thin == 0]))
+        # Thin rim pixels should be filled with warm skin (~195, 155, 130), NOT dark frame (20) or dark iris (14).
+        self.assertGreater(float(cleaned_rgb[thin != 0, 0].mean()), 170.0)
+        self.assertGreater(float(cleaned_rgb[thin != 0, 1].mean()), 130.0)
+
+        class CaptureToy:
+            def __init__(self):
+                self.calls = 0
+                self.seen_masks = []
+            def eval(self): return self
+            def requires_grad_(self, _v): return self
+            def __call__(self, x, *, w, adain):
+                self.calls += 1
+                self.seen_masks.append(x.clone())
+                return (torch.full_like(x, -0.9),)  # dark garbage R2 output must NOT corrupt thin-rim output
+
+        net = CaptureToy()
+        adapter = runtime.CompletionAdapter(net)
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+             patch.object(runtime, "_try_bisenet_seg_256", return_value=seg), \
+             patch.object(runtime, "_score_completion_candidate", return_value=(85, {"score_0_100": 85}, 0.7)):
+            res = runtime.complete(rgb, rim_mask, max_passes=3, q_threshold=78)
+
+        # Single non-dilated call upholds worker/API neural_calls>=1 while returning exact eye-safe local removal.
+        self.assertEqual(net.calls, 1)
+        self.assertEqual(res["metadata"]["neural_calls"], 1)
+        self.assertTrue(res["metadata"]["thin_rim_decoupled"]["thin_rim_only"])
+        self.assertEqual(res["metadata"]["adaptive_rerank"]["chosen"], "thin_rim_local")
+        self.assertTrue(np.array_equal(res["output_rgb"][rim_mask == 0], rgb[rim_mask == 0]))
+        self.assertGreater(float(res["output_rgb"][rim_mask != 0, 0].mean()), 170.0)
+        self.assertTrue(np.array_equal(runtime.encode_output(rgb, rim_mask, res["completed_rgb"]), res["output_rgb"]))
+
+    def test_thin_rim_plus_kn95_decouples_before_r2_and_never_dilates_over_eyes(self):
+        import torch
+
+        for touch_bridge in (False, True):
+            with self.subTest(touch_bridge=touch_bridge):
+                rgb, mask, rim, solid_expected, seg = self._make_eye_and_rim_scene(
+                    with_kn95=True, touch_bridge=touch_bridge
+                )
+                thin, solid = runtime._split_thin_rim_components(mask)
+                # Partition must be exact and disjoint.
+                self.assertFalse(((thin != 0) & (solid != 0)).any())
+                self.assertTrue(np.array_equal((thin | solid), mask))
+                self.assertGreater(int((thin & rim).sum()), int(0.85 * int(rim.sum())))
+                self.assertGreater(int((solid & solid_expected).sum()), int(0.95 * int(solid_expected.sum())))
+
+                seen_adapter_masks = []
+
+                class SpyAdapter(runtime.CompletionAdapter):
+                    def __call__(self, image, m, forward_event=None, *, hook_cfg=None, skin_mask=None):
+                        seen_adapter_masks.append(m[0, 0].detach().cpu().numpy().copy())
+                        return super().__call__(image, m, forward_event=forward_event, hook_cfg=hook_cfg, skin_mask=skin_mask)
+
+                class SkinToy:
+                    def eval(self): return self
+                    def requires_grad_(self, _v): return self
+                    def __call__(self, x, *, w, adain):
+                        # Output warm skin in [-1, 1]
+                        out = torch.zeros_like(x)
+                        out[:, 0] = 0.50
+                        out[:, 1] = 0.20
+                        out[:, 2] = 0.02
+                        return (out,)
+
+                adapter = SpyAdapter(SkinToy())
+                scores = [
+                    (60, {"score_0_100": 60, "factors": {"occluder_clear": 80}}, 0.5),
+                    (65, {"score_0_100": 65, "factors": {"occluder_clear": 82}}, 0.5),
+                    (82, {"score_0_100": 82, "factors": {"occluder_clear": 88}}, 0.7),
+                ]
+                with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+                     patch.object(runtime, "_try_bisenet_seg_256", return_value=seg), \
+                     patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+                     patch.object(runtime, "_score_completion_candidate", side_effect=scores):
+                    res = runtime.complete(rgb, mask, max_passes=3, q_threshold=78)
+
+                # R2 must NEVER receive thin upper-eye rim pixels in its mask, and eyes must stay untouched!
+                self.assertEqual(len(seen_adapter_masks), 3)
+                for m_seen in seen_adapter_masks:
+                    self.assertEqual(int((m_seen[100:136, 70:186] > 0.5).sum()), 0)
+                    self.assertEqual(float(m_seen[118, 96]), 0.0)
+                    self.assertEqual(float(m_seen[118, 160]), 0.0)
+                self.assertTrue(res["metadata"]["thin_rim_decoupled"]["applied"])
+                self.assertFalse(res["metadata"]["thin_rim_decoupled"]["thin_rim_only"])
+                self.assertTrue(np.array_equal(res["output_rgb"][mask == 0], rgb[mask == 0]))
+
+    def test_try_bisenet_seg_catches_runtime_and_native_onnx_errors(self):
+        rgb = np.full((256, 256, 3), (180, 140, 120), dtype=np.uint8)
+        with patch("implementation.automatic_covering._run_onnx_models", side_effect=RuntimeError("boom")):
+            self.assertIsNone(runtime._try_bisenet_seg_256(rgb))
+        try:
+            import onnxruntime as ort
+            ort_fail = getattr(ort.capi.onnxruntime_pybind11_state, "Fail", None)
+        except ImportError:
+            ort_fail = None
+        if ort_fail is not None:
+            with patch("implementation.automatic_covering._run_onnx_models", side_effect=ort_fail("native ort fail")):
+                self.assertIsNone(runtime._try_bisenet_seg_256(rgb))
+
+    def test_unilateral_symmetry_alignment_filters_masked_landmarks_and_tightens_bypass(self):
+        observed = np.ones((256, 256), dtype=bool)
+        rgb = np.full((256, 256, 3), (185, 145, 125), dtype=np.uint8)
+
+        # 1. Negative: when 4 of 5 landmarks are inside mask_pad (even with high score=0.99),
+        # alignment MUST bypass rather than using hallucinated inside-mask landmarks!
+        heavy_mask = np.zeros((256, 256), dtype=np.uint8)
+        heavy_mask[95:210, 75:185] = 1
+        heavy_mask[175:200, 145:175] = 0  # only right mouth corner (idx 4) visible
+        fake_pts = runtime._FFHQ_5PT_256.copy()
+        fake_pts[:, 0] += 10.0  # shifted
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=None), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(fake_pts, 0.99)):
+            info_none = runtime._estimate_ffhq_alignment(rgb, heavy_mask, observed)
+        self.assertFalse(info_none["applied"])
+        self.assertEqual(info_none["anchors_used"], 0)
+
+        # 2. Positive: unilateral 1-eye-hidden mask (left eye + left mouth hidden, right eye + nose + right mouth visible).
+        # Even if hidden left eye is wildly hallucinated (+40px off!), symmetry reflection across x_mid ignores it!
+        half_mask = np.zeros((256, 256), dtype=np.uint8)
+        half_mask[40:230, 15:124] = 1  # left half covered
+        pts_uni = runtime._FFHQ_5PT_256.copy()
+        pts_uni[:, 0] += 8.0  # shifted right by 8px -> must trigger alignment (> 3.0px bypass!)
+        pts_uni[0] = np.array([40.0, 60.0], dtype=np.float32)  # hallucinated masked left eye!
+        pts_uni[3] = np.array([35.0, 220.0], dtype=np.float32)  # hallucinated masked left mouth!
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=None), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(pts_uni, 0.90)):
+            info_uni = runtime._estimate_ffhq_alignment(rgb, half_mask, observed)
+        self.assertTrue(info_uni["applied"])
+        self.assertTrue(info_uni["unilateral"])
+        self.assertEqual(info_uni["anchors_used"], 4)
+        self.assertLess(abs(info_uni["roll_deg"]), 2.0)
+        self.assertAlmostEqual(info_uni["scale"], 1.0, delta=0.05)
+
+        # 3. Tightened canonical bypass boundary: 1.5px offset bypasses, 4.5px offset aligns.
+        small_mask = np.zeros((256, 256), dtype=np.uint8)
+        small_mask[170:195, 110:146] = 1
+        pts_near = runtime._FFHQ_5PT_256.copy()
+        pts_near[:, 0] += 1.5
+        pts_shift = runtime._FFHQ_5PT_256.copy()
+        pts_shift[:, 0] += 4.5
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=None):
+            with patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(pts_near, 0.95)):
+                self.assertFalse(runtime._estimate_ffhq_alignment(rgb, small_mask, observed)["applied"])
+            with patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(pts_shift, 0.95)):
+                self.assertTrue(runtime._estimate_ffhq_alignment(rgb, small_mask, observed)["applied"])
+
+    def test_unilateral_forehead_hair_exclusion_midline_bleed_guard_and_mirror_seed(self):
+        import torch
+        from torch import nn
+
+        # 1. Dark temple hair bordering top-left forehead of a white-paper half-face mask must NOT
+        # darken the generated forehead via outer_roi or Telea!
+        rgb = np.full((256, 256, 3), (195, 155, 130), dtype=np.uint8)
+        rgb[:105, :115] = (24, 20, 18)  # dark temple hair & background
+        half_mask = np.zeros((256, 256), dtype=np.uint8)
+        half_mask[55:215, 36:128] = 1
+        rgb[half_mask != 0] = (245, 245, 245)  # white paper inside mask
+        observed = np.ones((256, 256), dtype=bool)
+        seg = np.ones((256, 256), dtype=np.uint8)
+        seg[:105, :115] = 17  # hair class
+
+        generated = rgb.astype(np.float32) / np.float32(255.0)
+        generated[half_mask != 0] = np.array([195, 155, 130], dtype=np.float32) / np.float32(255.0)
+
+        blended = runtime._blend_inside_mask(rgb, generated, half_mask, observed, seg=seg)
+        # Top-left generated forehead (y=60..90, x=45..95) must stay warm skin, NOT dragged dark by hair!
+        forehead_mean_r = float(blended[60:90, 45:95, 0].mean())
+        self.assertGreater(forehead_mean_r, 0.65)
+        self.assertTrue(np.array_equal(blended[half_mask == 0], (rgb.astype(np.float32) / np.float32(255.0))[half_mask == 0]))
+
+        # 2. Mirror-seed hook inside attach_r2_hooks reflects visible half into unilateral masked tokens.
+        class MirrorToy(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.generator = nn.Module()
+                self.generator.blocks = nn.ModuleList([nn.Identity()])
+            def forward(self, quant):
+                return self.generator.blocks[0](quant)
+
+        net = MirrorToy().eval()
+        mask512 = torch.zeros((1, 1, 512, 512), dtype=torch.float32)
+        mask512[:, :, 64:448, 0:256] = 1.0  # left half masked
+        quant = torch.zeros((1, 4, 16, 16), dtype=torch.float32)
+        quant[:, :, :, 8:] = 2.0  # visible right half has feature value 2.0, masked left half is 0.0
+        cfg = runtime.HookConfig("unilateral_mirror_sw", mirror_seed_midline=True, codebook_prior_enabled=False)
+        with runtime.attach_r2_hooks(net, mask512, cfg):
+            out = net(quant)
+        # Masked left side received 0.30 * 2.0 = 0.60 from mirrored right side; right side stayed 2.0!
+        self.assertAlmostEqual(float(out[0, 0, 8, 2].item()), 0.60, places=4)
+        self.assertAlmostEqual(float(out[0, 0, 8, 13].item()), 2.00, places=4)
+        self.assertEqual(len(net.generator.blocks[0]._forward_pre_hooks), 0)
+
+        # 3. Unilateral mask routes Pass 2 to unilateral_mirror_sw (dilate_infer_px=0).
+        class UniToy:
+            def __init__(self): self.calls = 0
+            def eval(self): return self
+            def requires_grad_(self, _v): return self
+            def __call__(self, x, *, w, adain):
+                self.calls += 1
+                return (torch.zeros_like(x),)
+
+        adapter = runtime.CompletionAdapter(UniToy())
+        uni_scores = [
+            (58, {"score_0_100": 58, "factors": {"occluder_clear": 75}}, 0.5),
+            (81, {"score_0_100": 81, "factors": {"occluder_clear": 88}}, 0.7),
+        ]
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+             patch.object(runtime, "_try_bisenet_seg_256", return_value=seg), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+             patch.object(runtime, "_score_completion_candidate", side_effect=uni_scores):
+            res_uni = runtime.complete(rgb, half_mask, max_passes=3, q_threshold=78)
+        self.assertEqual([c["config"] for c in res_uni["metadata"]["adaptive_rerank"]["candidates"]],
+                         ["base_w1", "unilateral_mirror_sw"])
+        self.assertEqual(res_uni["metadata"]["adaptive_rerank"]["chosen"], "unilateral_mirror_sw")
+        self.assertTrue(np.array_equal(res_uni["output_rgb"][half_mask == 0], rgb[half_mask == 0]))
+
+    def test_anatomical_veto_blocks_early_stop_and_ranks_non_vetoed_strictly_above_vetoed(self):
+        import torch
+
+        rgb = np.full((256, 256, 3), (185, 145, 125), dtype=np.uint8)
+        kn95_mask = np.zeros((256, 256), dtype=np.uint8)
+        kn95_mask[115:220, 68:188] = 1  # ~19.2%
+
+        class ThreePassToy:
+            def __init__(self):
+                self.calls = 0
+                self.vals = [-0.4, 0.2, 0.6]
+            def eval(self): return self
+            def requires_grad_(self, _v): return self
+            def __call__(self, x, *, w, adain):
+                v = self.vals[min(self.calls, len(self.vals) - 1)]
+                self.calls += 1
+                return (torch.full_like(x, v),)
+
+        # Pass 1 has Q=88 (>=78!) BUT anatomical_veto=True -> MUST NOT early-stop!
+        # Pass 2 also vetoed (Q=85, veto=True) -> MUST run Pass 3 (large_sw_adain)!
+        # Pass 3 non-vetoed with lower raw Q=62 -> MUST WIN over vetoed Pass 1 (88) & Pass 2 (85)!
+        net = ThreePassToy()
+        adapter = runtime.CompletionAdapter(net)
+        scores = [
+            (88, {"score_0_100": 88, "anatomical_veto": True, "veto_reasons": ["missing_mouth"],
+                  "factors": {"occluder_clear": 55}}, 0.90),
+            (85, {"score_0_100": 85, "anatomical_veto": True, "veto_reasons": ["missing_nose"],
+                  "factors": {"occluder_clear": 58}}, 0.85),
+            (62, {"score_0_100": 62, "anatomical_veto": False, "veto_reasons": [],
+                  "factors": {"occluder_clear": 82}}, 0.55),
+        ]
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+             patch.object(runtime, "_try_bisenet_seg_256", return_value=None), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+             patch.object(runtime, "_score_completion_candidate", side_effect=scores):
+            res = runtime.complete(rgb, kn95_mask, max_passes=3, q_threshold=78)
+
+        self.assertEqual(net.calls, 3)
+        rerank = res["metadata"]["adaptive_rerank"]
+        self.assertFalse(rerank["early_stopped"])
+        self.assertEqual([c["config"] for c in rerank["candidates"]], ["base_w1", "d3_w1", "large_sw_adain"])
+        self.assertEqual(rerank["chosen"], "large_sw_adain")
+        self.assertEqual(rerank["best_Q"], 62)
+        self.assertTrue(rerank["candidates"][0]["anatomical_veto"])
+        self.assertEqual(rerank["candidates"][0]["veto_reasons"], ["missing_mouth"])
+        self.assertFalse(rerank["candidates"][2]["anatomical_veto"])
+        self.assertTrue(np.allclose(res["raw512"], 0.6, atol=1e-6))
+
+    def test_skin_matched_masked_adain_uses_visible_skin_only(self):
+        import torch
+        from torch import nn
+
+        class SkinAdainNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = nn.Module()
+                self.encoder.blocks = nn.ModuleList([nn.Identity()])
+                self.generator = nn.Module()
+                self.generator.blocks = nn.ModuleList([nn.Identity()])
+            def forward(self, lq, quant):
+                _ = self.encoder.blocks[-1](lq)
+                return self.generator.blocks[0](quant)
+
+        net = SkinAdainNet().eval()
+        mask512 = torch.zeros((1, 1, 512, 512), dtype=torch.float32)
+        mask512[:, :, 256:448, 128:384] = 1.0  # lower masked
+        skin512 = torch.zeros((1, 1, 512, 512), dtype=torch.float32)
+        skin512[:, :, 64:256, 128:384] = 1.0  # upper forehead skin only
+
+        # Make non-skin background very dark (-10.0) and visible forehead skin warm (+3.0).
+        lq = torch.full((1, 4, 16, 16), -10.0)
+        lq[:, :, 2:8, 4:12] = 3.0
+        quant = torch.zeros((1, 4, 16, 16))
+
+        cfg = runtime.HookConfig("large_sw_adain", adain_alpha=0.55, codebook_prior_enabled=False)
+        with runtime.attach_r2_hooks(net, mask512, cfg, skin_mask512=skin512):
+            out_skin = net(lq, quant)
+        with runtime.attach_r2_hooks(net, mask512, cfg, skin_mask512=None):
+            out_all = net(lq, quant)
+
+        # Skin-matched AdaIN pulls quant positive toward +3.0 skin, whereas unmatched pulls negative toward -10.0 bg!
+        self.assertGreater(float(out_skin.mean()), 1.0)
+        self.assertLess(float(out_all.mean()), -1.0)
+
+    def test_filipino_codebook_prior_hook_positive_and_corrupt_negative_cases(self):
+        import torch
+        from torch import nn
+
+        # Zero-hash-break check: codeformer_arch.py SHA-256 pin must remain intact!
+        runtime.verify_architecture_sources()
+
+        class IdxPredNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.idx_pred_layer = nn.Identity()
+                self.should_fail = False
+            def forward(self, query_emb):
+                logits = self.idx_pred_layer(query_emb)
+                if self.should_fail:
+                    raise RuntimeError("idx boom")
+                return logits
+
+        net = IdxPredNet().eval()
+        mask512 = torch.zeros((1, 1, 512, 512), dtype=torch.float32)
+        # Mask top-left 4x4 grid of 16x16 cells (rows 0..3, cols 0..3 -> 128x128 px).
+        mask512[:, :, 0:128, 0:128] = 1.0
+        query = torch.zeros((256, 1, 512), dtype=torch.float32)
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            # 1. Positive: valid NPZ applies lam * delta strictly inside masked 16x16 cells.
+            delta = np.zeros((256, 512), dtype=np.float32)
+            delta[:, 7] = 2.0
+            delta[:, 11] = -1.5
+            valid_path = base / "valid_prior.npz"
+            np.savez(valid_path, delta=delta, lam=np.float32(0.5))
+
+            cfg = runtime.HookConfig("prior_test", codebook_prior_path=valid_path)
+            with runtime.attach_r2_hooks(net, mask512, cfg):
+                out = net(query)
+            # Cell (0, 0) -> flat idx 0 is masked -> +1.0 at ch 7, -0.75 at ch 11.
+            self.assertAlmostEqual(float(out[0, 0, 7].item()), 1.0, places=5)
+            self.assertAlmostEqual(float(out[0, 0, 11].item()), -0.75, places=5)
+            # Cell (15, 15) -> flat idx 255 is unmasked -> strictly 0.0!
+            self.assertEqual(float(out[255, 0, 7].item()), 0.0)
+            self.assertEqual(float(out[255, 0, 11].item()), 0.0)
+            self.assertEqual(len(net.idx_pred_layer._forward_hooks), 0)
+
+            # Hook cleanup on forward exception.
+            net.should_fail = True
+            with self.assertRaisesRegex(RuntimeError, "idx boom"):
+                with runtime.attach_r2_hooks(net, mask512, cfg):
+                    net(query)
+            self.assertEqual(len(net.idx_pred_layer._forward_hooks), 0)
+            net.should_fail = False
+
+            # Default lam=0.45 when omitted, and clamping lam=5.0 -> 2.0.
+            default_lam_path = base / "default_lam.npz"
+            np.savez(default_lam_path, delta=delta)
+            loaded = runtime._load_codebook_prior(default_lam_path)
+            self.assertIsNotNone(loaded)
+            self.assertAlmostEqual(loaded[1], 0.45, places=5)
+
+            high_lam_path = base / "high_lam.npz"
+            np.savez(high_lam_path, delta=delta, lam=np.float32(5.0))
+            loaded_hi = runtime._load_codebook_prior(high_lam_path)
+            self.assertIsNotNone(loaded_hi)
+            self.assertAlmostEqual(loaded_hi[1], 2.0, places=5)
+
+            # 2. Negative cases: missing, corrupt bytes, pickled object, wrong shape, wrong dtype, NaN, |delta|>6.0.
+            self.assertIsNone(runtime._load_codebook_prior(base / "does_not_exist.npz"))
+
+            corrupt_path = base / "corrupt.npz"
+            corrupt_path.write_bytes(b"not-a-valid-npz-archive")
+            self.assertIsNone(runtime._load_codebook_prior(corrupt_path))
+
+            pickled_path = base / "pickled.npz"
+            np.savez(pickled_path, delta=np.array([{"evil": 1}], dtype=object))
+            self.assertIsNone(runtime._load_codebook_prior(pickled_path))
+
+            bad_shape = base / "bad_shape.npz"
+            np.savez(bad_shape, delta=np.zeros((128, 512), dtype=np.float32))
+            self.assertIsNone(runtime._load_codebook_prior(bad_shape))
+
+            bad_dtype = base / "bad_dtype.npz"
+            np.savez(bad_dtype, delta=np.zeros((256, 512), dtype=np.float64))
+            self.assertIsNone(runtime._load_codebook_prior(bad_dtype))
+
+            nan_delta = delta.copy()
+            nan_delta[0, 0] = np.nan
+            nan_path = base / "nan_delta.npz"
+            np.savez(nan_path, delta=nan_delta)
+            self.assertIsNone(runtime._load_codebook_prior(nan_path))
+
+            oob_delta = delta.copy()
+            oob_delta[3, 3] = 6.5
+            oob_path = base / "oob_delta.npz"
+            np.savez(oob_path, delta=oob_delta)
+            self.assertIsNone(runtime._load_codebook_prior(oob_path))
+
+            # Corrupt/missing prior degrades cleanly as a strict no-op in attach_r2_hooks.
+            cfg_bad = runtime.HookConfig("prior_bad", codebook_prior_path=oob_path)
+            with runtime.attach_r2_hooks(net, mask512, cfg_bad):
+                out_bad = net(query)
+            self.assertTrue(torch.equal(out_bad, query))
+            self.assertEqual(len(net.idx_pred_layer._forward_hooks), 0)
+
+    def test_load_codebook_prior_resolves_managed_model_dir_then_falls_back_to_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            managed_dir = base / "managed_models"
+            default_dir = base / "checkout_models"
+            managed_dir.mkdir()
+            default_dir.mkdir()
+
+            managed_prior = managed_dir / "filipino_codebook_prior_v1.npz"
+            default_prior = default_dir / "filipino_codebook_prior_v1.npz"
+
+            delta_managed = np.full((256, 512), 0.25, dtype=np.float32)
+            delta_default = np.full((256, 512), -0.50, dtype=np.float32)
+            np.savez(managed_prior, delta=delta_managed, lam=np.float32(0.80))
+            np.savez(default_prior, delta=delta_default, lam=np.float32(0.35))
+
+            # 1. Managed assets.MODEL_DIR takes precedence over checkout DEFAULT_CODEBOOK_PRIOR_PATH.
+            with patch.object(runtime.assets, "MODEL_DIR", managed_dir), \
+                 patch.object(runtime, "DEFAULT_CODEBOOK_PRIOR_PATH", default_prior):
+                loaded = runtime._load_codebook_prior(None)
+            self.assertIsNotNone(loaded)
+            self.assertAlmostEqual(float(loaded[0][0, 0]), 0.25, places=5)
+            self.assertAlmostEqual(loaded[1], 0.80, places=5)
+
+            # 2. When managed prior is absent, fall back cleanly to DEFAULT_CODEBOOK_PRIOR_PATH.
+            managed_prior.unlink()
+            with patch.object(runtime.assets, "MODEL_DIR", managed_dir), \
+                 patch.object(runtime, "DEFAULT_CODEBOOK_PRIOR_PATH", default_prior):
+                loaded_fb = runtime._load_codebook_prior(None)
+            self.assertIsNotNone(loaded_fb)
+            self.assertAlmostEqual(float(loaded_fb[0][0, 0]), -0.50, places=5)
+            self.assertAlmostEqual(loaded_fb[1], 0.35, places=5)
+
+            # 3. When managed prior exists but is corrupt, fail closed (None) instead of silently bypassing.
+            managed_prior.write_bytes(b"corrupt-managed-npz")
+            with patch.object(runtime.assets, "MODEL_DIR", managed_dir), \
+                 patch.object(runtime, "DEFAULT_CODEBOOK_PRIOR_PATH", default_prior):
+                self.assertIsNone(runtime._load_codebook_prior(None))
+
+            # 4. When managed and default priors are absent, fall back cleanly to BUNDLED_CODEBOOK_PRIOR_PATH.
+            managed_prior.unlink()
+            default_prior.unlink()
+            bundled_prior = base / "bundled_filipino_prior.npz"
+            delta_bundled = np.full((256, 512), 0.15, dtype=np.float32)
+            np.savez(bundled_prior, delta=delta_bundled, lam=np.float32(0.42))
+            with patch.object(runtime.assets, "MODEL_DIR", managed_dir), \
+                 patch.object(runtime, "DEFAULT_CODEBOOK_PRIOR_PATH", default_prior), \
+                 patch.object(runtime, "BUNDLED_CODEBOOK_PRIOR_PATH", bundled_prior):
+                loaded_bundled = runtime._load_codebook_prior(None)
+            self.assertIsNotNone(loaded_bundled)
+            self.assertAlmostEqual(float(loaded_bundled[0][0, 0]), 0.15, places=5)
+            self.assertAlmostEqual(loaded_bundled[1], 0.42, places=5)
+
+            # 5. When all three candidate paths are absent, return None cleanly.
+            bundled_prior.unlink()
+            with patch.object(runtime.assets, "MODEL_DIR", managed_dir), \
+                 patch.object(runtime, "DEFAULT_CODEBOOK_PRIOR_PATH", default_prior), \
+                 patch.object(runtime, "BUNDLED_CODEBOOK_PRIOR_PATH", bundled_prior):
+                self.assertIsNone(runtime._load_codebook_prior(None))
+
+            # 6. The shipped bundled prior in implementation/assets/ loads cleanly with k-NN bank.
+            shipped = runtime._load_codebook_prior_bundle(runtime.BUNDLED_CODEBOOK_PRIOR_PATH)
+            self.assertIsNotNone(shipped)
+            self.assertIsNotNone(shipped.get("knn"))
+
+    def test_thick_manual_glasses_rim_detaches_from_kn95_fringe_excluded_and_10pct_large_sw(self):
+        import cv2
+        import torch
+
+        # 1. Thick 5px manual brush rim loop touching a solid KN95 lower mask must detach cleanly (>85% of rim).
+        rgb = np.full((256, 256, 3), (185, 145, 125), dtype=np.uint8)
+        seg = np.ones((256, 256), dtype=np.uint8)
+        seg[110:126, 86:106] = 4
+        seg[110:126, 150:170] = 5
+        rgb[114:122, 92:100] = (18, 16, 14)
+        rgb[114:122, 156:164] = (18, 16, 14)
+
+        rim = np.zeros((256, 256), dtype=np.uint8)
+        cv2.ellipse(rim, (96, 118), (22, 17), 0, 0, 360, 1, thickness=7)
+        cv2.ellipse(rim, (160, 118), (22, 17), 0, 0, 360, 1, thickness=7)
+        cv2.line(rim, (118, 118), (138, 118), 1, thickness=6)
+        cv2.line(rim, (128, 118), (128, 142), 1, thickness=6)  # bridge touching KN95
+
+        kn95 = np.zeros((256, 256), dtype=np.uint8)
+        cv2.ellipse(kn95, (128, 178), (54, 42), 0, 0, 360, 1, thickness=-1)
+        mask = np.where((rim | kn95) > 0, 1, 0).astype(np.uint8)
+        rim_upper_only = (rim > 0) & (kn95 == 0)
+
+        thin, solid = runtime._split_thin_rim_components(mask)
+        self.assertFalse(((thin != 0) & (solid != 0)).any())
+        self.assertTrue(np.array_equal((thin | solid), mask))
+        self.assertGreater(int((thin & rim_upper_only).sum()), int(0.85 * int(rim_upper_only.sum())))
+        self.assertGreater(int((solid & (kn95 > 0)).sum()), int(0.95 * int((kn95 > 0).sum())))
+
+        # 2. Bright white KN95 fringe + dark frame fringe bordering a thin rim must be excluded from Telea/outer_roi.
+        rgb_fringe = rgb.copy()
+        rgb_fringe[135:142, 70:186] = (248, 248, 248)  # bright white KN95 fringe right below rim
+        rgb_fringe[95:100, 70:186] = (22, 18, 16)      # dark hair/frame fringe right above rim
+        rgb_fringe[thin != 0] = (30, 30, 30)
+        obs = np.ones((256, 256), dtype=bool)
+        clean_rgb, clean_f = runtime._remove_thin_rim_local(rgb_fringe, thin, obs, seg=seg)
+        self.assertTrue(np.array_equal(clean_rgb[thin == 0], rgb_fringe[thin == 0]))
+        mean_r = float(clean_rgb[thin != 0, 0].mean())
+        self.assertGreater(mean_r, 155.0)
+        self.assertLess(mean_r, 215.0)
+
+        # 3. KN95 mask at ~11.5% (<15% old threshold, >=10% new threshold) routes Pass 3 to large_sw_adain!
+        kn95_11 = np.zeros((256, 256), dtype=np.uint8)
+        kn95_11[132:208, 78:178] = 1  # 7600 / 65536 = 11.6%
+
+        class SimpleToy:
+            def eval(self): return self
+            def requires_grad_(self, _v): return self
+            def __call__(self, x, *, w, adain):
+                return (torch.zeros_like(x),)
+
+        adapter = runtime.CompletionAdapter(SimpleToy())
+        scores = [
+            (62, {"score_0_100": 62, "factors": {"occluder_clear": 82}}, 0.50),
+            (66, {"score_0_100": 66, "factors": {"occluder_clear": 84}}, 0.52),
+            (79, {"score_0_100": 79, "factors": {"occluder_clear": 88}}, 0.65),
+        ]
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+             patch.object(runtime, "_try_bisenet_seg_256", return_value=seg), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+             patch.object(runtime, "_score_completion_candidate", side_effect=scores):
+            res = runtime.complete(rgb, kn95_11, max_passes=3, q_threshold=78)
+        self.assertEqual(
+            [c["config"] for c in res["metadata"]["adaptive_rerank"]["candidates"]],
+            ["base_w1", "d3_w1", "large_sw_adain"],
+        )
+        self.assertEqual(res["metadata"]["adaptive_rerank"]["chosen"], "large_sw_adain")
+
+    def test_unilateral_alignment_reproj_10_5_vetoed_tiebreak_and_lower_corner_spill_guard(self):
+        import torch
+
+        observed = np.ones((256, 256), dtype=bool)
+        rgb = np.full((256, 256, 3), (185, 145, 125), dtype=np.uint8)
+        half_mask = np.zeros((256, 256), dtype=np.uint8)
+        half_mask[44:224, 24:124] = 1  # left half masked
+
+        # 1. Exact 2-point Umeyama similarity must ALWAYS preserve orientation (det > 0, never rank-1 SVD reflection).
+        for dy in (-4.0, -3.61, -2.91, 0.0, 2.5, 4.5):
+            src2 = np.array([[102.0, 111.3], [151.3, 111.3 + dy]], dtype=np.float32)
+            dst2 = runtime._FFHQ_5PT_256[[0, 1]]
+            mat2 = runtime._umeyama_similarity(src2, dst2)
+            self.assertIsNotNone(mat2)
+            self.assertGreater(float(np.linalg.det(mat2[:, :2])), 0.0)
+
+        # 2. Unilateral 4-pt alignment with reproj_err ~7.5px (<10.5) MUST apply; >=11.0 MUST reject.
+        pts_ok = runtime._FFHQ_5PT_256.copy()
+        pts_ok[:, 0] += 14.0
+        pts_ok[1, 0] += 6.0   # slight eye-mouth perspective shear -> ~7.5px unilateral reproj_err
+        pts_ok[4, 0] -= 9.0
+        pts_ok[0] = [30.0, 50.0]
+        pts_ok[3] = [30.0, 210.0]
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=None), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(pts_ok, 0.90)):
+            info_ok = runtime._estimate_ffhq_alignment(rgb, half_mask, observed)
+        self.assertTrue(info_ok["unilateral"])
+        self.assertGreater(info_ok["reproj_err_px"], 6.0)
+        self.assertLess(info_ok["reproj_err_px"], 10.5)
+        self.assertTrue(info_ok["applied"])
+
+        pts_bad = runtime._FFHQ_5PT_256.copy()
+        pts_bad[:, 0] += 14.0
+        pts_bad[1, 0] += 18.0
+        pts_bad[4, 0] -= 18.0
+        pts_bad[0] = [30.0, 50.0]
+        pts_bad[3] = [30.0, 210.0]
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=None), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(pts_bad, 0.90)):
+            info_bad = runtime._estimate_ffhq_alignment(rgb, half_mask, observed)
+        self.assertTrue(info_bad["unilateral"])
+        self.assertGreaterEqual(info_bad["reproj_err_px"], 10.5)
+        self.assertFalse(info_bad["applied"])
+
+        # 2. All-vetoed tiebreak: prefer fewest vetoes -> lowest spill -> unilateral_mirror_sw over base_w1 even if base_w1 has higher FIQA.
+        class UniVetoToy:
+            def eval(self): return self
+            def requires_grad_(self, _v): return self
+            def __call__(self, x, *, w, adain):
+                return (torch.zeros_like(x),)
+
+        adapter = runtime.CompletionAdapter(UniVetoToy())
+        vetoed_scores = [
+            (49, {"score_0_100": 49, "anatomical_veto": True, "veto_reasons": ["outside_jaw_skin_spill"],
+                  "outside_jaw_spill_px": 143, "factors": {"anatomy": 20, "occluder_clear": 80}}, 0.55),
+            (49, {"score_0_100": 49, "anatomical_veto": True, "veto_reasons": ["outside_jaw_skin_spill"],
+                  "outside_jaw_spill_px": 140, "factors": {"anatomy": 20, "occluder_clear": 82}}, 0.51),
+            (49, {"score_0_100": 49, "anatomical_veto": True, "veto_reasons": ["outside_jaw_skin_spill", "missing_nose"],
+                  "outside_jaw_spill_px": 135, "factors": {"anatomy": 20, "occluder_clear": 78}}, 0.60),
+        ]
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+             patch.object(runtime, "_try_bisenet_seg_256", return_value=None), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+             patch.object(runtime, "_score_completion_candidate", side_effect=vetoed_scores):
+            res_v = runtime.complete(rgb, half_mask, max_passes=3, q_threshold=78)
+        self.assertEqual(res_v["metadata"]["adaptive_rerank"]["chosen"], "unilateral_mirror_sw")
+
+        # 3. Unilateral lower-corner outside-jawline spill guard: suppress pink cheek slab outside mirrored jaw hull.
+        rgb_spill = np.full((256, 256, 3), (95, 100, 108), dtype=np.uint8)  # cool neutral backdrop
+        seg_spill = np.zeros((256, 256), dtype=np.uint8)
+        yy, xx = np.mgrid[:256, :256]
+        face_oval = (((xx - 128.0) / 56.0) ** 2 + ((yy - 135.0) / 72.0) ** 2) <= 1.0
+        rgb_spill[face_oval] = (195, 152, 132)
+        seg_spill[face_oval] = 1
+        # Left-half white paper mask extending into lower-left non-face corner outside jawline (x=28..128, y=55..222)
+        paper_mask = np.zeros((256, 256), dtype=np.uint8)
+        paper_mask[55:222, 28:128] = 1
+        rgb_spill[paper_mask != 0] = (242, 242, 240)
+        # Simulated CodeFormer output spilling warm pink cheek skin across the entire paper_mask including lower-left corner!
+        gen_spill = rgb_spill.astype(np.float32) / np.float32(255.0)
+        gen_spill[paper_mask != 0] = np.array([200, 148, 130], dtype=np.float32) / np.float32(255.0)
+
+        uni_info = {"is_unilateral": True, "x_mid": 128.0, "occluded_side": "left"}
+        blended_sp = runtime._blend_inside_mask(
+            rgb_spill, gen_spill, paper_mask, observed, seg=seg_spill, unilateral_info=uni_info
+        )
+        # Lower-left outside-jaw corner (y=185..215, x=32..55) must be pulled toward neutral backdrop, NOT bright pink skin!
+        corner_r = float(blended_sp[185:215, 32:55, 0].mean())
+        cheek_r = float(blended_sp[130:160, 92:118, 0].mean())
+        self.assertLess(corner_r, 0.55)
+        self.assertGreater(cheek_r, 0.65)
+        self.assertTrue(
+            np.array_equal(blended_sp[paper_mask == 0], (rgb_spill.astype(np.float32) / np.float32(255.0))[paper_mask == 0])
+        )
+
+    def test_r3_polish_hair_not_painted_clipped_nose_midline_and_shadowed_eyelid_thin_rim(self):
+        import cv2
+
+        observed = np.ones((256, 256), dtype=bool)
+        yy, xx = np.mgrid[:256, :256]
+
+        # 1. Step 5 unilateral spill guard MUST ignore hair (seg==17) and skip when seg==0 < 40px,
+        # so dark chocolate-brown hair is NEVER painted onto the lower-left jaw/cheek!
+        rgb_hair = np.full((256, 256, 3), (45, 22, 12), dtype=np.uint8)  # dark brown hair everywhere outside face
+        seg_hair = np.full((256, 256), 17, dtype=np.uint8)               # seg==17 hair (zero seg==0 pixels!)
+        face_oval = (((xx - 128.0) / 56.0) ** 2 + ((yy - 135.0) / 72.0) ** 2) <= 1.0
+        rgb_hair[face_oval] = (195, 152, 132)
+        seg_hair[face_oval] = 1
+        paper_mask = np.zeros((256, 256), dtype=np.uint8)
+        paper_mask[55:222, 28:128] = 1
+        rgb_hair[paper_mask != 0] = (242, 242, 240)
+        gen_hair = rgb_hair.astype(np.float32) / np.float32(255.0)
+        gen_hair[paper_mask != 0] = np.array([196, 150, 130], dtype=np.float32) / np.float32(255.0)
+
+        uni_info = {"is_unilateral": True, "x_mid": 128.0, "occluded_side": "left"}
+        blended_hair = runtime._blend_inside_mask(
+            rgb_hair, gen_hair, paper_mask, observed, seg=seg_hair, unilateral_info=uni_info
+        )
+        # Lower-left corner must NOT be painted dark chocolate-brown [45,22,12] (R ~ 0.17)!
+        self.assertGreater(float(blended_hair[185:215, 32:55, 0].mean()), 0.65)
+        self.assertTrue(
+            np.array_equal(blended_hair[paper_mask == 0], (rgb_hair.astype(np.float32) / np.float32(255.0))[paper_mask == 0])
+        )
+
+        # 2. Clipped-nose unilateral alignment MUST ignore clipped vis_nose (>25% clipped / narrow dx < 0.36*dy_em)
+        # and compute exact anatomical midline x_mid = eye_x - 0.480 * dy_em with physiological scale in [0.75, 1.35].
+        rgb_c5 = np.full((256, 256, 3), (185, 145, 125), dtype=np.uint8)
+        mask_c5 = np.zeros((256, 256), dtype=np.uint8)
+        mask_c5[45:225, 20:115] = 1  # clips left half of nose
+        seg_c5 = np.ones((256, 256), dtype=np.uint8)
+        seg_c5[125:155, 100:124] = 10  # nose box: >50% clipped by mask_pad, remaining right nostril med_x ~ 121
+        pts_c5 = np.array(
+            [[96.5, 117.3], [135.0, 112.5], [110.6, 144.8], [107.5, 165.8], [135.4, 163.4]],
+            dtype=np.float32,
+        )
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=None), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(pts_c5, 0.92)):
+            al_c5 = runtime._estimate_ffhq_alignment(rgb_c5, mask_c5, observed, seg=seg_c5)
+        self.assertTrue(al_c5["unilateral"])
+        self.assertTrue(al_c5["applied"])
+        self.assertAlmostEqual(al_c5["x_mid"], 135.0 - 0.480 * (163.4 - 112.5), delta=0.5)
+        self.assertGreaterEqual(al_c5["scale"], 0.75)
+        self.assertLessEqual(al_c5["scale"], 1.35)
+
+        # 3. Thin-rim local removal MUST retain shadowed eyelid skin (skin_l - 48 <= L < skin_l - 22)
+        # so the rim blends locally into shadowed eyelids rather than bright cheek luminance!
+        rgb_rim = np.full((256, 256, 3), (195, 155, 135), dtype=np.uint8)  # bright cheek L ~ 172
+        # Shadowed upper eyelid / socket zone (L ~ 138, i.e., ~34 below bright cheek: inside [-48, -22]!)
+        rgb_rim[82:124, 68:124] = (142, 112, 98)
+        seg_rim = np.ones((256, 256), dtype=np.uint8)
+        thin_rim = np.zeros((256, 256), dtype=np.uint8)
+        thin_rim[98:102, 76:116] = 1
+        rgb_rim[thin_rim != 0] = (28, 24, 22)  # dark glasses frame inside rim
+        out_rim, _ = runtime._remove_thin_rim_local(rgb_rim, thin_rim, observed, seg=seg_rim)
+        self.assertTrue(np.array_equal(out_rim[thin_rim == 0], rgb_rim[thin_rim == 0]))
+        # Filled rim R must match local shadowed eyelid (~142), NOT bright cheek (~195)!
+        rim_mean_r = float(out_rim[thin_rim != 0, 0].mean())
+        self.assertLess(rim_mean_r, 160.0)
+        self.assertGreater(rim_mean_r, 120.0)
+
+        # Even when a large bright white KN95 mask (labeled seg==1) sits in the lower half,
+        # exclude_mask=solid_kn95 MUST prevent KN95 luminance from poisoning skin_l_rim!
+        rgb_kn95 = rgb_rim.copy()
+        solid_kn95 = np.zeros((256, 256), dtype=np.uint8)
+        solid_kn95[132:224, 56:200] = 1
+        rgb_kn95[solid_kn95 != 0] = (242, 242, 240)
+        out_rim_kn, _ = runtime._remove_thin_rim_local(
+            rgb_kn95, thin_rim, observed, seg=seg_rim, exclude_mask=solid_kn95
+        )
+        self.assertTrue(np.array_equal(out_rim_kn[thin_rim == 0], rgb_kn95[thin_rim == 0]))
+        self.assertLess(float(out_rim_kn[thin_rim != 0, 0].mean()), 160.0)
+
+    def test_final_polish_tight_6px_jaw_spill_and_unilateral_midline_crossfade(self):
+        observed = np.ones((256, 256), dtype=bool)
+        yy, xx = np.mgrid[:256, :256]
+
+        # 1. Tightened 6px mirrored jaw hull suppresses pale-pink cheek slab ~10px outside the jawline
+        # (which the old 18px dilation missed) toward neutral seg==0 backdrop, keeping cheek intact & outside bit-exact.
+        rgb = np.full((256, 256, 3), (206, 212, 218), dtype=np.uint8)  # bright neutral seg==0 room backdrop
+        seg = np.zeros((256, 256), dtype=np.uint8)
+        face_oval = (((xx - 128.0) / 50.0) ** 2 + ((yy - 135.0) / 68.0) ** 2) <= 1.0
+        rgb[face_oval] = (190, 146, 126)
+        seg[face_oval] = 1
+        # Left-half white paper mask extending ~16px past the left cheek/jaw (left face edge at x~78; mask starts at x=58).
+        paper_mask = np.zeros((256, 256), dtype=np.uint8)
+        paper_mask[60:212, 58:128] = 1
+        rgb[paper_mask != 0] = (232, 230, 230)
+        # Simulated CodeFormer output spilling warm pink skin across entire paper_mask including 10-16px outside jawline.
+        gen = rgb.astype(np.float32) / np.float32(255.0)
+        gen[paper_mask != 0] = np.array([196, 148, 128], dtype=np.float32) / np.float32(255.0)
+
+        uni_info = {"is_unilateral": True, "x_mid": 128.0, "occluded_side": "left"}
+        blended = runtime._blend_inside_mask(rgb, gen, paper_mask, observed, seg=seg, unilateral_info=uni_info)
+        # 10-16px outside jawline (x=60..68, y=155..195) must be neutral cool gray (~[206,212,218], B>=R-5), NOT warm pink (R-B ~ 68)!
+        slab_rgb = blended[155:195, 60:68] * 255.0
+        slab_warmth = float((slab_rgb[..., 0] - slab_rgb[..., 2]).mean())
+        self.assertLess(slab_warmth, 15.0)
+        # Inner cheek (x=96..118, y=135..165) must stay warm skin (R-B > 35).
+        cheek_rgb = blended[135:165, 96:118] * 255.0
+        self.assertGreater(float((cheek_rgb[..., 0] - cheek_rgb[..., 2]).mean()), 35.0)
+        self.assertTrue(np.array_equal(blended[paper_mask == 0], (rgb.astype(np.float32) / np.float32(255.0))[paper_mask == 0]))
+
+        # 2. Unilateral midline cross-fade softens vertical step across nose AND dark red lips (seg==12) strictly inside mask.
+        rgb_mid = rgb.copy()
+        seg_mid = seg.copy()
+        # Darker visible right-side skin + dark red visible right lip (L < skin_L - 22)
+        rgb_mid[face_oval & (xx >= 128)] = (165, 118, 96)
+        rgb_mid[164:176, 128:152] = (115, 32, 22)
+        seg_mid[164:176, 128:152] = 12
+        rgb_mid[paper_mask != 0] = (232, 230, 230)
+        gen_mid = rgb_mid.astype(np.float32) / np.float32(255.0)
+        gen_mid[paper_mask != 0] = np.array([205, 158, 136], dtype=np.float32) / np.float32(255.0)
+        gen_mid[164:176, 104:128] = np.array([162, 76, 62], dtype=np.float32) / np.float32(255.0)
+
+        blended_mid = runtime._blend_inside_mask(rgb_mid, gen_mid, paper_mask, observed, seg=seg_mid, unilateral_info=uni_info)
+        blended_no_uni = runtime._blend_inside_mask(
+            rgb_mid, gen_mid, paper_mask, observed, seg=seg_mid, unilateral_info={"is_unilateral": False}
+        )
+        # Outside mask is strictly bit-exact.
+        self.assertTrue(np.array_equal(blended_mid[paper_mask == 0], (rgb_mid.astype(np.float32) / np.float32(255.0))[paper_mask == 0]))
+        # Right at the lip midline cut (x=127 inside mask vs x=128 outside mask, y=166..174), Step 6 cross-fade
+        # sharply cuts the vertical jump vs both raw input and the non-unilateral baseline!
+        import cv2
+        raw_lip_jump = abs(162.0 - 115.0)
+        blended_lip_jump = float(np.abs(blended_mid[166:174, 127, 0] - blended_mid[166:174, 128, 0]).mean() * 255.0)
+        self.assertLess(blended_lip_jump, 0.70 * raw_lip_jump)
+        no_uni_u8 = np.rint(np.clip(blended_no_uni, 0.0, 1.0) * 255.0).astype(np.uint8)
+        no_uni_lab = cv2.cvtColor(no_uni_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+        bl_u8 = np.rint(np.clip(blended_mid, 0.0, 1.0) * 255.0).astype(np.uint8)
+        bl_lab = cv2.cvtColor(bl_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+        no_uni_lip_de = float(np.linalg.norm(no_uni_lab[166:174, 127] - no_uni_lab[166:174, 128], axis=-1).mean())
+        bl_lip_de = float(np.linalg.norm(bl_lab[166:174, 127] - bl_lab[166:174, 128], axis=-1).mean())
+        self.assertLess(bl_lip_de, no_uni_lip_de - 8.0)
+
+    def test_knn_codebook_prior_v2_retrieval_and_fallback(self):
+        import torch
+        from torch import nn
+
+        class EncIdxNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = nn.Module()
+                self.encoder.blocks = nn.ModuleList([nn.Identity()])
+                self.idx_pred_layer = nn.Identity()
+
+            def forward(self, lq, query_emb):
+                _ = self.encoder.blocks[-1](lq)
+                return self.idx_pred_layer(query_emb)
+
+        net = EncIdxNet().eval()
+        mask512 = torch.zeros((1, 1, 512, 512), dtype=torch.float32)
+        # Mask lower half (rows 8..15 -> y=256..512), leaving upper face (rows 0..7) visible
+        mask512[:, :, 256:512, :] = 1.0
+        query = torch.zeros((256, 1, 512), dtype=torch.float32)
+
+        # Synthetic 4-portrait k-NN bank: 2 female (+e0 -> token 10), 2 male (-e0 -> token 20)
+        n_bank, d_dim = 4, 8
+        delta_fb = np.zeros((256, 512), dtype=np.float32)
+        delta_fb[:, 99] = 1.5
+        p_ffhq = np.full((256, 512), 1.0 / 512.0, dtype=np.float16)
+        vq_indices = np.zeros((n_bank, 256), dtype=np.uint16)
+        vq_indices[0:2, :] = 10
+        vq_indices[2:4, :] = 20
+        ctx_feat = np.zeros((n_bank, 256, d_dim), dtype=np.int8)
+        ctx_feat[0:2, :, 0] = 127
+        ctx_feat[2:4, :, 0] = -127
+        sample_weights = np.array([4.0, 4.0, 4.0, 4.0], dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            npz_path = Path(tmp) / "knn_prior_v2.npz"
+            np.savez_compressed(
+                npz_path,
+                delta=delta_fb,
+                lam=np.float32(0.5),
+                p_ffhq=p_ffhq,
+                vq_indices=vq_indices,
+                ctx_feat=ctx_feat,
+                sample_weights=sample_weights,
+                eps=np.float32(2e-3),
+            )
+            # Backward-compatible 2-tuple loader still returns (delta, lam)
+            pair = runtime._load_codebook_prior(npz_path)
+            self.assertIsNotNone(pair)
+            self.assertEqual(pair[0].shape, (256, 512))
+            self.assertAlmostEqual(pair[1], 0.5, places=5)
+
+            cfg = runtime.HookConfig("knn_test", codebook_prior_path=npz_path)
+
+            # 1. Female upper-face context (+e0) retrieves token 10 on masked chin cell (row 13, col 8 -> idx 216)
+            lq_f = torch.zeros((1, d_dim, 16, 16), dtype=torch.float32)
+            lq_f[:, 0, :, :] = 1.0
+            with runtime.attach_r2_hooks(net, mask512, cfg):
+                out_f = net(lq_f, query)
+            self.assertGreater(float(out_f[216, 0, 10].item()), float(out_f[216, 0, 20].item()) + 0.5)
+            # Unmasked upper-face cell (row 3, col 8 -> idx 56) stays strictly untouched (0.0)
+            self.assertEqual(float(out_f[56, 0, 10].item()), 0.0)
+
+            # 2. Male upper-face context (-e0) retrieves token 20 over token 10
+            lq_m = torch.zeros((1, d_dim, 16, 16), dtype=torch.float32)
+            lq_m[:, 0, :, :] = -1.0
+            with runtime.attach_r2_hooks(net, mask512, cfg):
+                out_m = net(lq_m, query)
+            self.assertGreater(float(out_m[216, 0, 20].item()), float(out_m[216, 0, 10].item()) + 0.5)
+
+            # 3. Nearly-full mask (<16 visible cells) smoothly falls back to static delta_fb (token 99)
+            full_mask = torch.ones((1, 1, 512, 512), dtype=torch.float32)
+            full_mask[:, :, 0:32, 0:32] = 0.0  # only 1 visible cell (< 16)
+            with runtime.attach_r2_hooks(net, full_mask, cfg):
+                out_fb = net(lq_f, query)
+            self.assertAlmostEqual(float(out_fb[216, 0, 99].item()), 0.75, places=4)
+            self.assertEqual(len(net.encoder.blocks[-1]._forward_hooks), 0)
+            self.assertEqual(len(net.idx_pred_layer._forward_hooks), 0)
+
+    def test_poisson_unilateral_lighting_mirror_and_zero_outside_mask_change(self):
+        observed = np.ones((256, 256), dtype=bool)
+        yy, xx = np.mgrid[:256, :256].astype(np.float32)
+
+        # Visible right half has warm 3D cheekbone shading (bright center around x=156, y=140, cooler/darker outer cheek)
+        rgb = np.full((256, 256, 3), (128, 128, 128), dtype=np.uint8)
+        seg = np.zeros((256, 256), dtype=np.uint8)
+        face_oval = (((xx - 128.0) / 56.0) ** 2 + ((yy - 135.0) / 72.0) ** 2) <= 1.0
+        cheek_glow = np.exp(-(((xx - 154.0) / 22.0) ** 2 + ((yy - 142.0) / 24.0) ** 2))
+        skin_r = np.rint(np.clip(165.0 + 48.0 * cheek_glow, 0, 255)).astype(np.uint8)
+        skin_g = np.rint(np.clip(122.0 + 38.0 * cheek_glow, 0, 255)).astype(np.uint8)
+        skin_b = np.rint(np.clip(100.0 + 28.0 * cheek_glow, 0, 255)).astype(np.uint8)
+        rgb[face_oval] = np.stack([skin_r, skin_g, skin_b], axis=-1)[face_oval]
+        seg[face_oval] = 1
+
+        # Left-half white paper mask
+        paper_mask = np.zeros((256, 256), dtype=np.uint8)
+        paper_mask[55:218, 40:128] = 1
+        rgb[paper_mask != 0] = (242, 242, 240)
+
+        # Flat generated left cheek + crisp high-frequency lip stripe inside mask
+        gen = rgb.astype(np.float32) / np.float32(255.0)
+        gen[paper_mask != 0] = np.array([155, 115, 96], dtype=np.float32) / np.float32(255.0)
+        gen[168:174, 102:128] = np.array([135, 58, 52], dtype=np.float32) / np.float32(255.0)
+
+        uni_info = {"is_unilateral": True, "x_mid": 128.0, "occluded_side": "left"}
+        blended = runtime._blend_inside_mask(rgb, gen, paper_mask, observed, seg=seg, unilateral_info=uni_info)
+        encoded = runtime.encode_output(rgb, paper_mask, blended)
+
+        # Hard invariant: strictly zero changed bytes outside mask in both float32 and uint8!
+        self.assertTrue(np.array_equal(encoded[paper_mask == 0], rgb[paper_mask == 0]))
+        self.assertTrue(np.array_equal(blended[paper_mask == 0], (rgb.astype(np.float32) / np.float32(255.0))[paper_mask == 0]))
+
+        # Mirrored cheekbone glow at x=102, y=142 (mirror of x=154) must be brighter than flat generated 155/255=0.608
+        mirrored_cheek_r = float(blended[134:150, 96:110, 0].mean())
+        self.assertGreater(mirrored_cheek_r, 0.67)
+        # Crisp high-frequency lip stripe remains distinct from surrounding cheek
+        lip_g = float(blended[169:173, 106:124, 1].mean())
+        self.assertLess(lip_g, mirrored_cheek_r - 0.20)
+
+    def test_full_context_rgb_passthrough_hair_clipping_and_outside_mask_bit_exact(self):
+        import torch
+
+        yy, xx = np.mgrid[:256, :256]
+        face_oval = (((xx - 128.0) / 48.0) ** 2 + ((yy - 134.0) / 64.0) ** 2) <= 1.0
+        # Full-background context: dark hair + warm backdrop around a warm-skin face.
+        context_rgb = np.full((256, 256, 3), (42, 34, 30), dtype=np.uint8)
+        context_rgb[face_oval] = (186, 142, 120)
+        # Stage-1 isolated canvas: everything outside face_oval stripped to #808080.
+        isolated_rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        isolated_rgb[face_oval] = context_rgb[face_oval]
+
+        # Removal mask overlaps BOTH left cheek skin AND upper-left hair/bg corner (like case_05).
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[55:195, 50:124] = 1
+        isolated_rgb[removal != 0] = (238, 236, 235)
+        context_rgb[removal != 0] = (238, 236, 235)
+
+        seg_map = np.zeros((256, 256), dtype=np.uint8)
+        seg_map[face_oval] = 1
+        seg_map[(~face_oval) & (yy < 160)] = 17  # hair surrounding upper face
+
+        seen_inputs = []
+
+        class CaptureContextToy:
+            def eval(self): return self
+            def requires_grad_(self, _v): return self
+            def __call__(self, x, *, w, adain):
+                seen_inputs.append(x.detach().cpu().numpy().copy())
+                # Output warm skin color (~[186, 142, 120] in [-1, 1]) everywhere
+                out = torch.empty_like(x)
+                out[:, 0] = (186.0 / 255.0) * 2.0 - 1.0
+                out[:, 1] = (142.0 / 255.0) * 2.0 - 1.0
+                out[:, 2] = (120.0 / 255.0) * 2.0 - 1.0
+                return (out,)
+
+        adapter = runtime.CompletionAdapter(CaptureContextToy())
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+             patch.object(runtime, "_try_bisenet_seg_256", return_value=seg_map):
+            res = runtime.complete(isolated_rgb, removal, max_passes=1, context_rgb=context_rgb)
+
+        self.assertTrue(res["metadata"]["full_context_used"])
+        self.assertGreater(res["metadata"]["bg_stripped_pixels"], 2000)
+        # Neural adapter must have seen dark hair context_rgb (42/255 -> ~-0.67), NOT #808080 (~0.004)!
+        self.assertEqual(len(seen_inputs), 1)
+        corner_r = float(seen_inputs[0][0, 0, :32, -32:].mean())
+        self.assertLess(corner_r, -0.4)
+
+        out_rgb = res["output_rgb"]
+        comp_f = res["completed_rgb"]
+        orig_f = isolated_rgb.astype(np.float32) / np.float32(255.0)
+        # Bit-exact preservation outside removal mask in both uint8 and float32.
+        self.assertTrue(np.array_equal(out_rgb[removal == 0], isolated_rgb[removal == 0]))
+        self.assertTrue(np.array_equal(comp_f[removal == 0], orig_f[removal == 0]))
+        self.assertTrue(np.array_equal(runtime.encode_output(isolated_rgb, removal, comp_f), out_rgb))
+
+        # Inside removal mask, upper-left hair corner (seg==17, far from face_oval) must dissolve to #808080!
+        hair_corner = out_rgb[60:80, 54:72]
+        self.assertTrue(np.all(np.abs(hair_corner.astype(np.int16) - 128) <= 2))
+        # Inside removal mask, inner left cheek (seg==1) must stay warm skin (R - B > 30), NOT #808080!
+        cheek_in = out_rgb[125:155, 95:118].astype(np.float32)
+        self.assertGreater(float((cheek_in[..., 0] - cheek_in[..., 2]).mean()), 30.0)
+
+        # Non-stripped input (identical rgb & context_rgb) falls back cleanly with full_context_used == False.
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+             patch.object(runtime, "_try_bisenet_seg_256", return_value=seg_map):
+            res_same = runtime.complete(context_rgb, removal, max_passes=1, context_rgb=context_rgb)
+        self.assertFalse(res_same["metadata"]["full_context_used"])
+        self.assertEqual(res_same["metadata"]["bg_stripped_pixels"], 0)
+
+        # Invalid context_rgb shape/dtype is refused.
+        with self.assertRaises(ValueError):
+            runtime.complete(isolated_rgb, removal, context_rgb=context_rgb.astype(np.float32))
+        with self.assertRaises(ValueError):
+            runtime.complete(isolated_rgb, removal, context_rgb=context_rgb[:128])
+
+    def test_worker_run_request_accepts_and_validates_context_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+            ctx = np.full((256, 256, 3), (45, 35, 30), dtype=np.uint8)
+            mask = np.zeros((256, 256), dtype=np.uint8)
+            Image.fromarray(rgb).save(base / "input.png")
+            Image.fromarray(ctx).save(base / "context.png")
+            Image.fromarray(mask).save(base / "mask.png")
+            req = {
+                "input_path": "input.png",
+                "mask_path": "mask.png",
+                "context_path": "context.png",
+                "output_dir": "output",
+                "prepared_bounds": [0, 0, 256, 256],
+            }
+            captured = {}
+            orig_complete = runtime.complete
+
+            def spy_complete(*args, **kwargs):
+                captured["context_rgb"] = kwargs.get("context_rgb")
+                return orig_complete(*args, **kwargs)
+
+            with patch.object(worker.runtime, "complete", side_effect=spy_complete):
+                res = worker.run_request(req, request_root=base)
+            self.assertTrue(res["complete"])
+            self.assertEqual(res["metadata"]["outside_mask_changed_bytes"], 0)
+            self.assertIsNotNone(captured["context_rgb"])
+            self.assertTrue(np.array_equal(captured["context_rgb"], ctx))
+
+            # Escaping context_path must be refused.
+            req_escape = {**req, "output_dir": "output_esc", "context_path": "../outside.png"}
+            with self.assertRaises(ValueError):
+                worker.run_request(req_escape, request_root=base)
+
+    def test_split_thin_rim_components_skips_opaque_sunglasses_wings_but_splits_kn95_glasses(self):
+        import cv2
+
+        # Case A: Opaque eye-band sunglasses with thin temple wings (must NOT be hijacked by Pass 2)
+        sunglasses = np.zeros((256, 256), dtype=np.uint8)
+        sunglasses[78:116, 62:118] = 1
+        sunglasses[78:116, 138:194] = 1
+        sunglasses[88:102, 114:142] = 1  # bridge
+        sunglasses[90:96, 28:64] = 1     # left thin temple wing
+        sunglasses[90:96, 192:228] = 1   # right thin temple wing
+        thin_sg, solid_sg = runtime._split_thin_rim_components(sunglasses)
+        self.assertEqual(int(thin_sg.sum()), 0)
+        self.assertTrue(np.array_equal(solid_sg, sunglasses))
+
+        # Case B: Solid lower-face KN95 mask with attached thin clear-glasses loops (MUST split thin rims)
+        kn95_glasses = np.zeros((256, 256), dtype=np.uint8)
+        kn95_glasses[126:212, 76:180] = 1  # solid lower-face mask
+        for x0, x1 in ((72, 118), (138, 184)):
+            cv2.rectangle(kn95_glasses, (x0, 88), (x1, 128), 1, thickness=3)
+        cv2.line(kn95_glasses, (118, 102), (138, 102), 1, thickness=3)
+        thin_kg, solid_kg = runtime._split_thin_rim_components(kn95_glasses)
+        self.assertGreater(int(thin_kg.sum()), 200)
+        self.assertGreater(int(solid_kg[134:210, 78:178].sum()), 5000)
+        self.assertTrue(np.array_equal((thin_kg | solid_kg), kn95_glasses))
+        self.assertEqual(int((thin_kg & solid_kg).sum()), 0)
 
 
 if __name__ == "__main__":

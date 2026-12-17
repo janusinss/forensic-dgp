@@ -202,8 +202,15 @@ def _face_safe_dcp(
     return np.clip(recovered, 0.0, 1.0)
 
 
-def _evaluate_gates(pm: dict[str, float]) -> tuple[bool, bool]:
-    cast_fire = (pm["cast_D"] >= CAST_D_MIN) and (pm["cast_factor"] >= CAST_K_MIN)
+def _evaluate_gates(pm: dict[str, float], *, allow_dark_cast: bool = True) -> tuple[bool, bool]:
+    luma_scale = max(0.35, float(pm.get("luma_mean", 128.0)) / 128.0)
+    dark_cast_fire = (
+        allow_dark_cast
+        and float(pm.get("luma_mean", 128.0)) < 115.0
+        and (float(pm["cast_D"]) / luma_scale >= CAST_D_MIN)
+        and (float(pm["cast_factor"]) >= 2.20)
+    )
+    cast_fire = ((pm["cast_D"] >= CAST_D_MIN) and (pm["cast_factor"] >= CAST_K_MIN)) or dark_cast_fire
     dc = pm.get("haze_dark_channel_mean", pm["dark_channel_mean"]) / 255.0
     sat_val = pm.get("haze_sat_mean", pm["sat_mean"])
     sat_cap = HAZE_SAT_MAX + max(0.0, (dc - HAZE_DC_MIN) * 90.0)
@@ -212,6 +219,17 @@ def _evaluate_gates(pm: dict[str, float]) -> tuple[bool, bool]:
         and (sat_val < sat_cap)
         and (pm["clip_shadow_pct"] < 1.0)
     )
+    # Colored atmospheric fog inflates HSV saturation above sat_cap; allow strong dark-channel
+    # veil + coherent color cast to trigger joint cast_dehaze so WB neutralizes the fog before DCP.
+    colored_haze_fire = (
+        (dc >= 0.45)
+        and (pm["cast_factor"] >= 1.80)
+        and (pm["cast_D"] >= 20.0)
+        and (pm["clip_shadow_pct"] < 1.0)
+    )
+    if colored_haze_fire:
+        cast_fire = True
+        haze_fire = True
     return bool(cast_fire), bool(haze_fire)
 
 
@@ -252,6 +270,7 @@ def prepare_cast_dehaze(
     mask: np.ndarray | None = None,
     force_mode: str | None = None,
     damping: float = 1.0,
+    allow_dark_cast: bool = True,
 ) -> tuple[np.ndarray | None, np.ndarray | None, str | None, dict]:
     """Run D1-Tight color-cast white balance and/or face-safe dark-channel dehazing.
 
@@ -302,7 +321,7 @@ def prepare_cast_dehaze(
         )
 
     pm_before = photometric_metrics(src, mask=active if mask is not None else None)
-    cast_fire, haze_fire = _evaluate_gates(pm_before)
+    cast_fire, haze_fire = _evaluate_gates(pm_before, allow_dark_cast=allow_dark_cast)
     if force_mode == "cast":
         cast_fire = True
     elif force_mode == "haze":
@@ -331,7 +350,37 @@ def prepare_cast_dehaze(
 
     img_f = src.astype(np.float32) / 255.0
     if cast_fire:
-        img_f = _damped_shades_of_gray(img_f, alpha=0.55 * damp, mask=active if mask is not None else None)
+        luma_scale = max(0.35, float(pm_before.get("luma_mean", 128.0)) / 128.0)
+        is_dark_cast = (
+            allow_dark_cast
+            and float(pm_before.get("luma_mean", 128.0)) < 115.0
+            and (float(pm_before["cast_D"]) / luma_scale >= CAST_D_MIN)
+            and (float(pm_before["cast_factor"]) >= 2.20)
+        )
+        # V34PhotoCorrectNet lifts dark exposure (g_photo~1.0) without removing strong color casts
+        # or additive dark-haze veils. Anchor any elevated dark veil before Shades-of-Gray WB.
+        if is_dark_cast:
+            act_px = img_f[active] if (mask is not None and bool(active.any())) else img_f.reshape(-1, 3)
+            p2 = np.percentile(act_px, 2.0, axis=0).astype(np.float32)
+            if float(p2.min()) >= 0.08:
+                anchor = np.clip(p2 - np.float32(0.02), np.float32(0.0), np.float32(0.25)) * np.float32(0.85)
+                img_f = np.clip(
+                    (img_f - anchor[None, None, :]) / np.maximum(np.float32(0.25), np.float32(1.0) - anchor[None, None, :]),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+            wb_alpha = 0.68
+        else:
+            wb_alpha = 0.55 * damp
+        img_f = _damped_shades_of_gray(img_f, alpha=wb_alpha, mask=active if mask is not None else None)
+        if not haze_fire and force_mode != "cast":
+            # Re-check haze gate after neutralizing colored fog, which can drop haze_sat_mean into window.
+            bal_u8 = np.clip(np.rint(img_f * 255.0), 0, 255).astype(np.uint8)
+            pm_bal = photometric_metrics(bal_u8, mask=active if mask is not None else None)
+            _, post_wb_haze = _evaluate_gates(pm_bal, allow_dark_cast=False)
+            if post_wb_haze and float(pm_bal.get("luma_mean", 0.0)) >= 135.0:
+                haze_fire = True
+                route = _route_for_gates(cast_fire, haze_fire)
     if haze_fire:
         img_f = _face_safe_dcp(img_f, omega=0.68 * damp, t0=0.28 + 0.14 * (1.0 - damp))
 
@@ -385,7 +434,7 @@ def _core_exposure_stats(rgb: np.ndarray, active: np.ndarray) -> dict[str, float
     f = rgb.astype(np.float32)
     y = 0.299 * f[..., 0] + 0.587 * f[..., 1] + 0.114 * f[..., 2]
     inner = np.zeros((h, w), dtype=bool)
-    inner[int(h * 0.18):int(h * 0.82), int(w * 0.18):int(w * 0.82)] = True
+    inner[int(h * 0.18):int(h * 0.85), int(w * 0.18):int(w * 0.82)] = True
     core = active & inner
     if int(core.sum()) < 64:
         core = active
@@ -394,7 +443,9 @@ def _core_exposure_stats(rgb: np.ndarray, active: np.ndarray) -> dict[str, float
     p5_c, p10_c, p15_c, p50_c, p90_c, p95_c = [float(v) for v in np.percentile(y_core, [5, 10, 15, 50, 90, 95])]
     p5_a, p10_a, p50_a, p90_a, p95_a = [float(v) for v in np.percentile(y_all, [5, 10, 50, 90, 95])]
     clip_shadow_core = float((rgb.min(axis=2)[core] <= 8).mean() * 100.0)
-    clip_high_all = float((rgb.max(axis=2)[active] >= 250).mean() * 100.0)
+    max_rgb = rgb.max(axis=2)
+    clip_high_all = float((max_rgb[active] >= 250).mean() * 100.0)
+    clip_high_core = float((max_rgb[core] >= 245).mean() * 100.0)
     return {
         "p5_core": round(p5_c, 2),
         "p10_core": round(p10_c, 2),
@@ -411,6 +462,7 @@ def _core_exposure_stats(rgb: np.ndarray, active: np.ndarray) -> dict[str, float
         "luma_std_core": round(float(y_core.std()), 2),
         "clip_shadow_core_pct": round(clip_shadow_core, 2),
         "clip_high_pct": round(clip_high_all, 2),
+        "clip_high_core_pct": round(clip_high_core, 2),
     }
 
 
@@ -461,10 +513,18 @@ def detect_low_light_glare(
     # Dark skin under proper studio exposure has normal highlight headroom (p90_core >= 105)
     # and clean V3.4 exposure score (< 0.25), so it will NOT trigger this gate.
     crushed_dark = (
-        st["p50_core"] < 58.0
-        and st["p90_core"] < 102.0
-        and (st["clip_shadow_core_pct"] >= 2.0 or st["dr_core"] < 82.0)
-        and (v34_exp is None or v34_exp >= 0.28 or st["p90_core"] < 82.0)
+        (
+            st["p50_core"] < 58.0
+            and st["p90_core"] < 102.0
+            and (st["clip_shadow_core_pct"] >= 2.0 or st["dr_core"] < 82.0)
+            and (v34_exp is None or v34_exp >= 0.28 or st["p90_core"] < 82.0)
+        )
+        or (
+            st["dr_core"] < 50.0
+            and st["p90_core"] < 92.0
+            and v34_exp is not None
+            and v34_exp >= 0.55
+        )
     )
     # Gate 2: Harsh backlit silhouette (dark face core surrounded by bright window/background).
     backlit_dark = (
@@ -512,13 +572,45 @@ def detect_low_light_glare(
             )
         )
     )
-    specular_clip = (
-        not low_light_fire
-        and st["clip_high_pct"] >= 7.0
+    # Evaluate p5 and specular clipping on the central face region when dark outer
+    # car-cabin/vignette borders pull full-frame p5_all below 24.0.
+    p5_glare = st["p5_core"] if st["p5_all"] < 24.0 else st["p5_all"]
+    specular_clip_full = (
+        st["clip_high_pct"] >= 7.0
         and 24.0 <= st["p5_all"] <= 65.0
-        and st["dr_core"] < 175.0
+        and (
+            st["dr_core"] < 175.0
+            or (
+                st["dr_core"] < 200.0
+                and st["clip_high_core_pct"] >= 12.0
+                and st["p5_core"] >= 45.0
+            )
+        )
         and (v34_clean is None or v34_clean < 0.25)
     )
+    specular_clip_face_core = (
+        st["p5_all"] < 24.0
+        and 28.0 <= p5_glare <= 82.0
+        and st["dr_core"] < 192.0
+        and (st["clip_high_pct"] >= 4.0 or st["clip_high_core_pct"] >= 4.5)
+        and (
+            (
+                v34_probe is not None
+                and v34_clean is not None
+                and v34_clean < 0.25
+                and (
+                    (v34_blur is not None and v34_blur >= 0.50)
+                    or (v34_exp is not None and v34_exp >= 0.15)
+                )
+            )
+            or (
+                v34_probe is None
+                and st["clip_high_pct"] >= 7.0
+                and st["clip_high_core_pct"] >= 5.5
+            )
+        )
+    )
+    specular_clip = not low_light_fire and (specular_clip_full or specular_clip_face_core)
     glare_fire = bool(glare_veiling or specular_clip)
 
     if not (low_light_fire or glare_fire):
@@ -573,23 +665,41 @@ def _apply_retinex_low_light(img_f: np.ndarray, damping: float = 1.0) -> np.ndar
 
 
 def _apply_glare_shoulder_recovery(img_f: np.ndarray, stats: dict[str, float], damping: float = 1.0) -> np.ndarray:
-    """LAB L* soft-knee highlight compression and gentle veiling-glare black-floor anchoring."""
+    """LAB L* soft-knee highlight compression, veiling black-floor anchor, and chromatic flare attenuation."""
     u8 = np.clip(np.rint(img_f * 255.0), 0, 255).astype(np.uint8)
     lab = cv2.cvtColor(u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(u8, cv2.COLOR_RGB2HSV).astype(np.float32)
     L = lab[..., 0]
 
-    # Gentle black-floor anchoring removes milky veiling glare without clipping shadows.
-    p5 = float(stats.get("p5_all", 0.0))
-    veil_shift = float(np.clip((p5 - 16.0) * 0.45, 0.0, 22.0)) * damping
+    # Gentle black-floor anchoring removes milky veiling glare without darkening already well-lit faces
+    # (skip black-floor downward shift when dark cabin borders pulled p5_all < 24 and only highlights clip).
+    p5_all = float(stats.get("p5_all", 0.0))
+    veil_shift = float(np.clip((p5_all - 18.0) * 0.38, 0.0, 20.0)) * damping if p5_all >= 24.0 else 0.0
     if veil_shift >= 2.0:
-        t_hi = np.clip((L - p5) / max(40.0, 235.0 - p5), 0.0, 1.0)
+        t_hi = np.clip((L - p5_all) / max(40.0, 235.0 - p5_all), 0.0, 1.0)
         L = np.clip(L - veil_shift * (1.0 - 0.65 * t_hi), 0.0, 255.0)
+
+    # Attenuate abnormal high-L chromatic yellow/green specular lens-flare blooms (HSV H in 18..88).
+    H = hsv[..., 0]
+    S = hsv[..., 1]
+    V = hsv[..., 2]
+    hue_center = 50.0
+    hue_w = np.clip(1.0 - np.abs(H - hue_center) / 36.0, 0.0, 1.0)
+    val_w = np.clip((V - 185.0) / 45.0, 0.0, 1.0)
+    sat_w = np.clip((S - 36.0) / 54.0, 0.0, 1.0)
+    flare_w = hue_w * val_w * sat_w
+    if float(flare_w.max()) > 0.05:
+        flare_w = cv2.GaussianBlur(flare_w.astype(np.float32), (0, 0), 1.4)
+        chroma_atten = np.clip(0.62 * damping * flare_w, 0.0, 0.78)
+        lab[..., 1] = 128.0 + (lab[..., 1] - 128.0) * (1.0 - chroma_atten)
+        lab[..., 2] = 128.0 + (lab[..., 2] - 128.0) * (1.0 - chroma_atten)
+        L = np.clip(L - (20.0 * damping * flare_w * np.clip((L - 185.0) / 55.0, 0.0, 1.0)), 0.0, 255.0)
 
     # Soft-knee highlight compression above L > 215 preserves natural hue in a*, b*.
     knee = 215.0
     over = np.maximum(0.0, L - knee)
     if float(over.max()) > 1.0:
-        compressed = knee + (40.0 * over) / (40.0 + over * (0.45 * damping))
+        compressed = knee + (38.0 * over) / (38.0 + over * (0.55 * damping))
         L = np.where(L > knee, compressed, L)
 
     # Mild local contrast recovery on washed midtones (bounded CLAHE blend).

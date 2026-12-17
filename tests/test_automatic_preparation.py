@@ -1256,6 +1256,46 @@ class Phase3HotPathTests(unittest.TestCase):
             with app_mod._STEP1_FACE_RECORDS_LOCK:
                 app_mod._STEP1_FACE_RECORDS.pop('audit-key', None)
 
+    def test_v4_period_coupled_fine_mosaic_hex_chroma_and_aliasing_guard(self):
+        from pathlib import Path
+        import cv2
+        face1_path = Path(__file__).resolve().parents[2] / 'test_images' / 'face 1 - default.jpg'
+        face3_path = Path(__file__).resolve().parents[2] / 'test_images' / 'face 3 - default.jpg'
+        with Image.open(face1_path) as im1:
+            im1 = im1.convert('RGB')
+            im1.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            f1 = np.asarray(im1, dtype=np.uint8)
+        with Image.open(face3_path) as im3:
+            im3 = im3.convert('RGB')
+            im3.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            f3 = np.asarray(im3, dtype=np.uint8)
+
+        # 1) Full-frame fine 6px mosaic uses period-coupled sigma (<= 3.0, not over-blurred 6.0)
+        h3, w3 = f3.shape[:2]
+        small6 = cv2.resize(f3, (w3 // 6, h3 // 6), interpolation=cv2.INTER_AREA)
+        mosaic6 = cv2.resize(small6, (w3, h3), interpolation=cv2.INTER_NEAREST)
+        mask_full = np.ones((h3, w3), dtype=bool)
+        prep6, rep6, _ = automatic.apply_pixelation_mask(mosaic6, mask_full, (w3, h3), 0)
+        self.assertIsNotNone(prep6)
+        self.assertLessEqual(rep6['native_Gaussian_radius'], 3.1)
+        self.assertGreaterEqual(rep6['native_Gaussian_radius'], 2.0)
+
+        # 2) 0.45x nearest-neighbor staircase aliasing is NOT misclassified as a 20px regular_grid mosaic
+        h1, w1 = f1.shape[:2]
+        small_a = cv2.resize(f1, (int(w1 * 0.45), int(h1 * 0.45)), interpolation=cv2.INTER_NEAREST)
+        aliased = cv2.resize(small_a, (w1, h1), interpolation=cv2.INTER_NEAREST)
+        sig_a = automatic.pixelation_signal(aliased, (0, 0, w1, h1))
+        self.assertFalse(sig_a['suspected'])
+
+        # 3) Irregular/hex mosaic apply_uniform_crop_gaussian applies chroma median pre-smoothing
+        hex_like = mosaic6.copy()
+        hex_like[::4, ::4, 0] = 250
+        hex_like[::4, ::4, 2] = 10
+        out_irr = automatic.apply_uniform_crop_gaussian(hex_like, 4.0, geometric_pattern='irregular')
+        out_reg = automatic.apply_uniform_crop_gaussian(hex_like, 4.0, geometric_pattern='diamond')
+        self.assertEqual(out_irr.shape, hex_like.shape)
+        self.assertFalse(np.array_equal(out_irr, out_reg))
+
 
 
 

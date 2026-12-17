@@ -379,7 +379,7 @@
             const [targetResult, original, output, prepared] = await Promise.all([
                 targetPromise,
                 pixels(result.original_input),
-                pixels(result.result),
+                pixels(result.full_background_result || result.result),
                 hasPrepared ? pixels(result.prepared_input) : Promise.resolve(null),
             ]);
             const target = targetResult.data;

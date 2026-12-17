@@ -436,12 +436,14 @@ test('supports empty-MIME PNG/JPEG extension fallback and rejects invalid types,
   });
   assertReference256(ok);
 
-  for (const badFile of [
+  const badFiles = [
     { type: 'image/webp', name: 'ref.webp', size: 512 },
     { type: '', name: 'ref.bmp', size: 512 },
     { type: 'image/png', name: 'empty.png', size: 0 },
     { type: 'image/png', name: 'huge.png', size: 10 * 1024 ** 2 + 1 },
-  ]) {
+  ];
+  assert.ok(badFiles.length > 0);
+  for (const badFile of badFiles) {
     await assert.rejects(scoreVideoReference(badFile, result), /PNG or JPEG reference under 10 MB/i);
   }
 
@@ -529,7 +531,9 @@ test('rejects transparent non-256x256 PNG references before gray padding masks a
     ['out.png', { width: 256, height: 256, pixels: paddedRgba(bounds, [120, 120, 120, 255]) }],
   ]);
   const { scoreVideoReference } = loadReferenceHarness(images);
-  for (const alpha of [0, 128]) {
+  const alphas = [0, 128];
+  assert.ok(alphas.length > 0);
+  for (const alpha of alphas) {
     const transparentCrop = {
       type: 'image/png',
       name: `alpha_${alpha}.png`,
@@ -619,10 +623,12 @@ test('uses /face/restoration/reference when fetch succeeds, scores prepared_inpu
     size: 2048,
     _image: { width: 100, height: 120, pixels: solidRgba(100, 120, [110, 110, 110, 255]) },
   };
-  for (const fetchImpl of [
+  const fallbackFetches = [
     async () => ({ ok: false, status: 404, json: async () => ({ detail: 'Not Found' }) }),
     async () => { throw new Error('network down'); },
-  ]) {
+  ];
+  assert.ok(fallbackFetches.length > 0);
+  for (const fetchImpl of fallbackFetches) {
     const fallback = loadReferenceHarness(images, { fetch: fetchImpl });
     const fbScores = await fallback.scoreVideoReference(localRef, {
       ...result,
@@ -934,4 +940,38 @@ test('omits reference_256 gracefully when canvas.toDataURL is unavailable in loc
   });
   assert.equal('reference_256' in scores, false);
   assert.equal(revoked.length, 1);
+});
+
+test('prefers full_background_result over isolated result for GT MAE/PSNR/Accuracy scoring when present', async () => {
+  const bounds = [28, 12, 228, 244];
+  const images = new Map([
+    ['orig.png', { width: 256, height: 256, pixels: paddedRgba(bounds, [90, 90, 90, 255]) }],
+    ['iso.png', { width: 256, height: 256, pixels: paddedRgba(bounds, [128, 128, 128, 255]) }],
+    ['full_bg.png', { width: 256, height: 256, pixels: paddedRgba(bounds, [100, 100, 100, 255]) }],
+  ]);
+  const { scoreVideoReference } = loadReferenceHarness(images);
+  const refFile = {
+    type: 'image/png',
+    name: 'ref.png',
+    size: 2048,
+    _image: { width: 256, height: 256, pixels: paddedRgba(bounds, [100, 100, 100, 255]) },
+  };
+  const scoresWithFullBg = await scoreVideoReference(refFile, {
+    original_input: 'orig.png',
+    result: 'iso.png',
+    full_background_result: 'full_bg.png',
+    metadata: { geometry: { observed_bounds_256: bounds, native_size: [200, 232] } },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(scoresWithFullBg.after)), {
+    mae: '0.00',
+    psnr: '∞',
+    accuracy: '100.00%',
+  });
+
+  const scoresWithoutFullBg = await scoreVideoReference(refFile, {
+    original_input: 'orig.png',
+    result: 'iso.png',
+    metadata: { geometry: { observed_bounds_256: bounds, native_size: [200, 232] } },
+  });
+  assert.equal(scoresWithoutFullBg.after.mae, '28.00');
 });

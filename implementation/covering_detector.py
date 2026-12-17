@@ -16,12 +16,14 @@ from .model_store import model_directory
 
 ROOT = Path(__file__).resolve().parents[1]
 DETECTOR_PATH = model_directory(ROOT, 'completion') / 'covering_detector_segmenter_v1.pth'
-DETECTOR_BYTES = 2681549
-DETECTOR_SHA256 = 'ccc22d524073368bc4f5d6b6d2136c90d0e2a117083e4c75fa98d42d7bfff6cf'
-DETECTOR_STATE = '888250f7a54aa95dac5789943bb09a8c3763ca9e986940421ed9aa400986dd0f'
-PARENT_SHA256 = 'c2d4cd180226413af63bcfc2a3e17461cfa95f87aff9a8998b893fc3afc42e93'
+DETECTOR_BYTES = 6368959
+DETECTOR_SHA256 = '8e825e22f94ef54f1e8b9aabb25d1a2dbf7b8cae0e870c0398f07f3d689d1e5a'
+DETECTOR_STATE = 'ca9d6dbb5136683c342560ecac29037cb631f073b92c4e2660980fc441be408a'
+PARENT_SHA256 = 'ca9d6dbb5136683c342560ecac29037cb631f073b92c4e2660980fc441be408a'
 THRESHOLD = 0.5
 PROPOSAL_MARGIN = 3
+_IN_PROCESS_LOCK = None
+_IN_PROCESS_CACHE: dict[str, object] = {}
 
 
 def need(ok, message):
@@ -39,12 +41,12 @@ def file_sha(path):
 
 def provenance():
     return {
-        'backend': 'project-epoch2-covering-segmenter',
+        'backend': 'project-v2-resunet-covering-segmenter',
         'weights_sha256': DETECTOR_SHA256, 'weights_bytes': DETECTOR_BYTES,
         'source_checkpoint_sha256': PARENT_SHA256,
         'logical_state_sha256': DETECTOR_STATE,
-        'source_epoch': 2, 'source_width': 24, 'input_size': [256, 256],
-        'tensor_count': 50, 'device': 'cpu', 'precision': 'float32',
+        'source_epoch': 49, 'source_width': 24, 'input_size': [256, 256],
+        'tensor_count': 158, 'device': 'cpu', 'precision': 'float32',
         'threshold': THRESHOLD, 'proposal_margin_pixels_at_256': PROPOSAL_MARGIN,
         'proposal_margin_policy': 'Fixed 3-pixel square dilation, clipped to observed support; editable before confirmation.',
         'automatic_covering_quality_qualified': False,
@@ -99,6 +101,103 @@ def build_segmenter(torch):
     return GatedUNet(3, 1, 24)
 
 
+def build_segmenter_v2(torch, width: int = 24):
+    """Multi-scale ResUNetV2 with ASPP context (pure torch.nn, no external deps)."""
+    nn = torch.nn
+    F = torch.nn.functional
+
+    class ResBlockV2(nn.Module):
+        def __init__(self, c_in, c_out, stride=1):
+            super().__init__()
+            self.conv1 = nn.Conv2d(c_in, c_out, 3, stride, 1, bias=False)
+            self.bn1 = nn.BatchNorm2d(c_out)
+            self.conv2 = nn.Conv2d(c_out, c_out, 3, 1, 1, bias=False)
+            self.bn2 = nn.BatchNorm2d(c_out)
+            if stride != 1 or c_in != c_out:
+                self.skip = nn.Sequential(
+                    nn.Conv2d(c_in, c_out, 1, stride, bias=False),
+                    nn.BatchNorm2d(c_out),
+                )
+            else:
+                self.skip = nn.Identity()
+
+        def forward(self, x):
+            h = F.silu(self.bn1(self.conv1(x)), inplace=True)
+            h = self.bn2(self.conv2(h))
+            return F.silu(h + self.skip(x), inplace=True)
+
+    class ResUNetV2(nn.Module):
+        def __init__(self, in_ch=3, out_ch=1, w=24):
+            super().__init__()
+            self.width = int(w)
+            self.stem = nn.Sequential(
+                nn.Conv2d(in_ch, w, 3, 2, 1, bias=False),
+                nn.BatchNorm2d(w),
+                nn.SiLU(inplace=True),
+            )
+            self.enc1 = ResBlockV2(w, w, 1)
+            self.enc2 = ResBlockV2(w, w * 2, 2)
+            self.enc3 = ResBlockV2(w * 2, w * 4, 2)
+            self.enc4 = ResBlockV2(w * 4, w * 8, 2)
+            self.aspp1 = nn.Sequential(nn.Conv2d(w * 8, w * 4, 1, bias=False), nn.BatchNorm2d(w * 4), nn.SiLU(inplace=True))
+            self.aspp2 = nn.Sequential(nn.Conv2d(w * 8, w * 4, 3, 1, 2, dilation=2, bias=False), nn.BatchNorm2d(w * 4), nn.SiLU(inplace=True))
+            self.aspp3 = nn.Sequential(nn.Conv2d(w * 8, w * 4, 3, 1, 4, dilation=4, bias=False), nn.BatchNorm2d(w * 4), nn.SiLU(inplace=True))
+            self.mid_proj = nn.Sequential(nn.Conv2d(w * 12, w * 8, 1, bias=False), nn.BatchNorm2d(w * 8), nn.SiLU(inplace=True))
+            self.dec3 = ResBlockV2(w * 12, w * 4)
+            self.dec2 = ResBlockV2(w * 6, w * 2)
+            self.dec1 = ResBlockV2(w * 3, w)
+            self.head = nn.Sequential(
+                nn.Conv2d(w + in_ch, w, 3, 1, 1, bias=False),
+                nn.BatchNorm2d(w),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(w, out_ch, 1),
+            )
+
+        def forward(self, x):
+            s1 = self.enc1(self.stem(x))
+            s2 = self.enc2(s1)
+            s3 = self.enc3(s2)
+            s4 = self.enc4(s3)
+            m = self.mid_proj(torch.cat([self.aspp1(s4), self.aspp2(s4), self.aspp3(s4)], dim=1))
+            d3 = self.dec3(torch.cat([F.interpolate(m, size=s3.shape[-2:], mode='bilinear', align_corners=False), s3], dim=1))
+            d2 = self.dec2(torch.cat([F.interpolate(d3, size=s2.shape[-2:], mode='bilinear', align_corners=False), s2], dim=1))
+            d1 = self.dec1(torch.cat([F.interpolate(d2, size=s1.shape[-2:], mode='bilinear', align_corners=False), s1], dim=1))
+            up = F.interpolate(d1, size=x.shape[-2:], mode='bilinear', align_corners=False)
+            return self.head(torch.cat([up, x], dim=1))
+
+    return ResUNetV2(3, 1, int(width))
+
+
+def load_segmenter_v2_unpinned(path):
+    """Load a portable covering-segmenter-portable-v2 checkpoint for offline evaluation/gating."""
+    import torch
+    state = torch.load(Path(path), map_location='cpu', weights_only=True)
+    need(isinstance(state, dict) and state.get('format') == 'covering-segmenter-portable-v2'
+         and state.get('arch') == 'resunet-v2' and state.get('size') == 256,
+         'Unexpected v2 detector checkpoint format.')
+    params = state['segmenter']
+    need(isinstance(params, dict) and len(params) > 0
+         and all(isinstance(k, str) and isinstance(v, torch.Tensor) and v.device.type == 'cpu'
+                 and torch.isfinite(v).all().item() for k, v in params.items()),
+         'Expected finite CPU tensors in v2 detector checkpoint.')
+    model = build_segmenter_v2(torch, width=int(state['width']))
+    model.load_state_dict(params, strict=True)
+    return model.cpu().float().eval().requires_grad_(False)
+
+
+def predict_probability_from_model(model, rgb256: np.ndarray) -> np.ndarray:
+    """Run frozen segmenter on RGB256 uint8 and return finite float32 (256, 256) probabilities in [0, 1]."""
+    need(isinstance(rgb256, np.ndarray) and rgb256.dtype == np.uint8 and rgb256.shape == (256, 256, 3),
+         'Expected RGB256 uint8 image.')
+    import torch
+    x = torch.from_numpy(rgb256.astype(np.float32) / np.float32(255.0)).permute(2, 0, 1).unsqueeze(0)
+    with torch.inference_mode():
+        logits = model(x)
+        prob = torch.sigmoid(logits)[0, 0].cpu().numpy().astype(np.float32)
+    prob = np.nan_to_num(prob, nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(prob, np.float32(0.0), np.float32(1.0))
+
+
 def logical_state(params):
     h = hashlib.sha256()
     for name, tensor in sorted(params.items()):
@@ -129,18 +228,19 @@ def load_frozen_detector(path=DETECTOR_PATH):
          'Covering detector size/SHA-256 differs. Existing files were preserved.')
     import torch
     state = torch.load(path, map_location='cpu', weights_only=True)
-    need(type(state) is dict and set(state) == {'format', 'width', 'size', 'source_checkpoint_sha256', 'segmenter'},
+    need(type(state) is dict and state.get('format') in ('covering-segmenter-portable-v1', 'covering-segmenter-portable-v2'),
          'Unexpected detector checkpoint schema.')
-    need(state['format'] == 'covering-segmenter-portable-v1' and state['width'] == 24
-         and state['size'] == 256 and state['source_checkpoint_sha256'] == PARENT_SHA256,
+    fmt = state['format']
+    need(state.get('width') == 24 and state.get('size') == 256 and state.get('source_checkpoint_sha256') == PARENT_SHA256,
          'Detector source/configuration differs.')
-    params = state['segmenter']
-    need(type(params) is dict and len(params) == 50
+    params = state.get('segmenter')
+    expected_tensors = 158 if fmt == 'covering-segmenter-portable-v2' else 50
+    need(type(params) is dict and len(params) == expected_tensors
          and all(type(k) is str and isinstance(v, torch.Tensor) and v.device.type == 'cpu'
                  and v.dtype == torch.float32 and torch.isfinite(v).all().item() for k, v in params.items()),
-         'Expected 50 finite FP32 detector tensors.')
+         f'Expected {expected_tensors} finite FP32 detector tensors.')
     need(logical_state(params) == DETECTOR_STATE, 'Detector logical state differs.')
-    model = build_segmenter(torch)
+    model = build_segmenter_v2(torch, width=24) if fmt == 'covering-segmenter-portable-v2' else build_segmenter(torch)
     model.load_state_dict(params, strict=True)
     model = model.cpu().float().eval().requires_grad_(False)
     need(not model.training and not any(p.requires_grad for p in model.parameters()),
@@ -148,6 +248,29 @@ def load_frozen_detector(path=DETECTOR_PATH):
     need(path.stat().st_size == DETECTOR_BYTES and file_sha(path) == DETECTOR_SHA256,
          'Detector asset changed while loading.')
     return model
+
+
+def predict_in_process_v2(rgb256: np.ndarray, path=DETECTOR_PATH) -> np.ndarray | None:
+    """Thread-safe cached in-process v2 covering probability prediction; returns None on any load/runtime failure."""
+    global _IN_PROCESS_LOCK
+    if _IN_PROCESS_LOCK is None:
+        import threading
+        _IN_PROCESS_LOCK = threading.Lock()
+    key = str(Path(path).resolve())
+    with _IN_PROCESS_LOCK:
+        model = _IN_PROCESS_CACHE.get(key)
+        if model is None and key not in _IN_PROCESS_CACHE:
+            try:
+                model = load_frozen_detector(path)
+            except (OSError, ValueError, RuntimeError):
+                model = False
+            _IN_PROCESS_CACHE[key] = model
+    if not model:
+        return None
+    try:
+        return predict_probability_from_model(model, rgb256)
+    except (ValueError, RuntimeError):
+        return None
 
 
 def proposal_from_probability(probability, observed):

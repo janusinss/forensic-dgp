@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -173,6 +174,14 @@ def invoke(function, *args):
         raise HTTPException(422, str(error)) from error
     except (RuntimeError, OSError) as error:
         raise HTTPException(503, str(error)) from error
+    except Exception as exc:
+        logging.getLogger(__name__).error(
+            'Unhandled processing error in %s: %s: %s',
+            getattr(function, '__name__', 'unknown'),
+            type(exc).__name__,
+            str(exc)[:300],
+        )
+        raise HTTPException(500, 'An unexpected processing error occurred. Inspect retained logs and retry.') from exc
     finally:
         LOCK.release()
 
@@ -191,6 +200,7 @@ def one_forward(contents, model):
     request_file.write_bytes(canonical(job))
     process = None
     STATE['active_worker'] = True
+    STATE['last_full_bg_png'] = None
     try:
         with (request_dir / 'worker.log').open('wb') as log:
             process = subprocess.Popen([sys.executable, '-B', '-m', 'implementation.model_worker',
@@ -236,6 +246,18 @@ def one_forward(contents, model):
              and hmac.compare_digest(str(metadata['raw_rgb_sha256']), digest(raw.tobytes()))
              and hmac.compare_digest(str(metadata['PNG_RGB8_sha256']), digest(pixels.tobytes()))
              and hmac.compare_digest(str(metadata['PNG_file_sha256']), digest(png_bytes)), 'Worker delivery hashes differ.')
+        full_bg_file = output / 'restoration_full_bg.png'
+        if full_bg_file.is_file() and not full_bg_file.is_symlink():
+            if 'full_bg_png_path' in result:
+                need(Path(result['full_bg_png_path']).resolve() == full_bg_file.resolve(), 'Worker full-background output path differs.')
+            full_bg_bytes = full_bg_file.read_bytes()
+            need(0 < len(full_bg_bytes) < 1024**2, 'Worker full-background output exceeds bounds.')
+            with Image.open(io.BytesIO(full_bg_bytes)) as fb_img:
+                need(fb_img.mode == 'RGB' and fb_img.size == (256, 256), 'Expected RGB256 full-background output.')
+            iso_meta = metadata.get('face_isolation')
+            if isinstance(iso_meta, dict) and iso_meta.get('full_bg_file_sha256'):
+                need(hmac.compare_digest(str(iso_meta['full_bg_file_sha256']), digest(full_bg_bytes)), 'Worker full-background hash differs.')
+            STATE['last_full_bg_png'] = full_bg_bytes
         return raw_bytes, png_bytes, metadata
     except BaseException:
         STATE['uncertain'] = True
@@ -591,8 +613,13 @@ def _package_artifact_stages(current_rgb, native, applied_stages, stage_reports,
         scanline_report = stage_reports['scanline_cleanup']
         preparation = {**scanline_report, 'applied_stages': ['scanline_cleanup'],
                        'crop_changed_native_pixels': changed_pixels, 'derived_native_sha256': selected_sha}
-        auto_decision = {'route': 'scanline_cleanup', 'reason': 'strong_horizontal_scanline_pattern',
-                         'spacing_native_pixels': scanline_report['spacing_native_pixels'],
+        is_vertical_streak = (
+            str(scanline_report.get('policy', '')).startswith('vertical-streak')
+            or scanline_report.get('mode') == 'aperiodic'
+        )
+        auto_decision = {'route': 'scanline_cleanup',
+                         'reason': 'strong_vertical_streak_pattern' if is_vertical_streak else 'strong_horizontal_scanline_pattern',
+                         'spacing_native_pixels': scanline_report.get('spacing_native_pixels'),
                          'applied_stages': ['scanline_cleanup']}
     elif len(applied_stages) == 1:
         stage = applied_stages[0]
@@ -1261,21 +1288,45 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             clean_fast_path = False
             prescreen = None
 
+            unpatched_scans = (
+                getattr(prepare_source, '__module__', '') == auto_prep_mod.__name__
+                and getattr(prepare_source, '__name__', '') == 'prepare_source'
+                and getattr(picture_pixelation, '__module__', '') == auto_prep_mod.__name__
+                and getattr(picture_pixelation, '__name__', '') == 'picture_pixelation'
+            )
             if capture_id:
-                source_rgb, (smoothed_image, regional_report, region_evidence) = _frozen_frame_pixelation(payloads['capture/frame.png'])
                 selected_rectangle = json.loads(payloads['capture/metadata.json'])['rectangle']
-                if regional_report is not None:
-                    regional_report = {**regional_report, 'frame_sha256': digest(payloads['capture/frame.png'])}
+                frame_rgb = np.asarray(capture_api._image(payloads['capture/frame.png'])) if unpatched_scans else None
+                if unpatched_scans and frame_rgb is not None:
+                    prescreen = structural_mosaic_prescreen(
+                        frame_rgb, native, selected_rectangle, v34_probe=raw_v34_probe
+                    )
+                if (
+                    unpatched_scans
+                    and frame_rgb is not None
+                    and prescreen is not None
+                    and max(frame_rgb.shape[:2]) >= 256
+                    and censor_bar_mask is None
+                    and is_clean_control_probe(raw_v34_probe)
+                    and not prescreen['need_heavy_mosaic']
+                    and not prescreen['any_suspected']
+                    and not prescreen['blk_noise']
+                    and not prescreen['irr_hint']
+                    and not prescreen['paste_hint']
+                    and detect_scanlines(native) is None
+                    and detect_motion_blur(native) is None
+                ):
+                    clean_fast_path = True
+                    source_rgb = frame_rgb
+                    smoothed_image, regional_report, region_evidence = None, None, {}
+                else:
+                    source_rgb, (smoothed_image, regional_report, region_evidence) = _frozen_frame_pixelation(payloads['capture/frame.png'])
+                    if regional_report is not None:
+                        regional_report = {**regional_report, 'frame_sha256': digest(payloads['capture/frame.png'])}
             else:
                 source_rgb = decode_original(contents)
                 # System 1 Fast-Path: run cheap <=384px structural prescreen (~15-25ms) so clean portraits
                 # exit fast with 0 FP and non-mosaic degraded frames skip exhaustive full-frame mosaic scans.
-                unpatched_scans = (
-                    getattr(prepare_source, '__module__', '') == auto_prep_mod.__name__
-                    and getattr(prepare_source, '__name__', '') == 'prepare_source'
-                    and getattr(picture_pixelation, '__module__', '') == auto_prep_mod.__name__
-                    and getattr(picture_pixelation, '__name__', '') == 'picture_pixelation'
-                )
                 if unpatched_scans:
                     prescreen = structural_mosaic_prescreen(
                         source_rgb, native, selected_rectangle, v34_probe=raw_v34_probe
@@ -1422,7 +1473,17 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                                 chosen = _pick_target_face(matches)
                                 if chosen is not None:
                                     chosen_box = chosen['box'] if isinstance(chosen, dict) else chosen
-                                    if pixelation_signal(source_rgb, chosen_box)['suspected']:
+                                    if (
+                                        isinstance(chosen_box, (list, tuple))
+                                        and len(chosen_box) == 4
+                                        and chosen_box[2] > 0
+                                        and chosen_box[3] > 0
+                                        and chosen_box[0] < source_rgb.shape[1]
+                                        and chosen_box[1] < source_rgb.shape[0]
+                                        and chosen_box[0] + chosen_box[2] > 0
+                                        and chosen_box[1] + chosen_box[3] > 0
+                                        and pixelation_signal(source_rgb, chosen_box)['suspected']
+                                    ):
                                         items = [chosen]
                                         method = 'smoothed_detection_copy_with_block_signal'
                                         break
@@ -1442,7 +1503,7 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                 _face_cache.update(done=True, face=detected, method=method, record=picked_rec)
                 return detected, method
 
-            def _upright_roll_params():
+            def _upright_roll_params(min_abs_roll=15.0):
                 rec = _face_cache.get('record')
                 if not isinstance(rec, dict) or float(rec.get('score', 0.0)) < 0.55:
                     return None
@@ -1450,15 +1511,27 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                 if roll_deg is None or not math.isfinite(float(roll_deg)):
                     return None
                 roll_val = float(roll_deg)
-                if abs(roll_val) < 5.0 or abs(roll_val) > 45.0:
+                if abs(roll_val) < float(min_abs_roll) or abs(roll_val) > 45.0:
                     return None
                 return rec, roll_val
 
             _last_roll_warp = None
 
-            def _apply_upright_roll_if_needed(rgb_arr, *, allow_source_context=False):
+            def _has_source_context_for(rgb_arr):
+                if selected_rectangle is None or source_rgb is None:
+                    return False
+                rw_c, rh_c = int(selected_rectangle[2]), int(selected_rectangle[3])
+                src_h_c, src_w_c = source_rgb.shape[:2]
+                return tuple(rgb_arr.shape[:2]) == (rh_c, rw_c) and (src_w_c > rw_c or src_h_c > rh_c)
+
+            def _apply_upright_roll_if_needed(rgb_arr, *, allow_source_context=False, min_abs_roll=15.0):
                 nonlocal alignment_info, _last_roll_warp
-                params = _upright_roll_params()
+                effective_min_roll = (
+                    5.0
+                    if (allow_source_context and _has_source_context_for(rgb_arr))
+                    else float(min_abs_roll)
+                )
+                params = _upright_roll_params(min_abs_roll=effective_min_roll)
                 if params is None:
                     _last_roll_warp = None
                     return rgb_arr
@@ -1615,7 +1688,6 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             if (
                 region_input is None
                 and not clean_fast_path
-                and not capture_id
                 and (prescreen is None or prescreen['need_heavy_mosaic'])
                 and selected_rectangle is not None
                 and scanline_report is None
@@ -1641,12 +1713,18 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                         'full_image_sha256': digest(full_sm_png),
                         'mask_sha256': digest(full_mask_png),
                     }
-                    picture_regions = regional_report
                     region_evidence = {
                         'full-image-smoothed.png': full_sm_png,
                         'full-image-pixelation-mask.png': full_mask_png,
                     }
-                    payloads.update(region_evidence)
+                    if capture_id:
+                        regional_report = {**regional_report, 'frame_sha256': digest(payloads['capture/frame.png'])}
+                        frame_regions = regional_report
+                        smoothed_frame_png = full_sm_png
+                        payloads['capture/frame-pixelation-mask.png'] = full_mask_png
+                    else:
+                        picture_regions = regional_report
+                        payloads.update(region_evidence)
 
             if region_input is None and scanline_report is None and not clean_fast_path:
                 region_input, tiny_report, tiny_evidence = tiny_crop_pixelation(native)
@@ -1833,9 +1911,13 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     if surround_match_summary is not None:
                         preparation['surround_match'] = surround_match_summary
                 if scanline_report is not None:
+                    is_vertical_streak = (
+                        str(scanline_report.get('policy', '')).startswith('vertical-streak')
+                        or scanline_report.get('mode') == 'aperiodic'
+                    )
                     auto_decision = {'route': 'scanline_mosaic_coordinated',
-                                     'reason': 'strong_horizontal_scanline_pattern',
-                                     'spacing_native_pixels': scanline_report['spacing_native_pixels']}
+                                     'reason': 'strong_vertical_streak_pattern' if is_vertical_streak else 'strong_horizontal_scanline_pattern',
+                                     'spacing_native_pixels': scanline_report.get('spacing_native_pixels')}
                 elif tiny_report is not None:
                     auto_decision = {'route': 'tiny_mosaic_gaussian', 'reason': 'strong_grid_in_tiny_crop',
                                      'tiny_grid_period_native': tiny_report['tiny_grid_period_native'],
@@ -1871,10 +1953,8 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                 payloads.update({'derived-native.png': selected, 'processing.json': canonical(preparation)})
             elif clean_fast_path:
                 face, detection_method = _detect_single_face()
-                aligned_rgb = _apply_upright_roll_if_needed(native, allow_source_context=True)
-                if alignment_info is not None:
-                    selected = png(aligned_rgb)
-                    prepared, _, _, _ = prepare_crop(aligned_rgb)
+                # model_worker performs canonical FFHQ Sim(2) align -> restore -> inverse-warp;
+                # keep selected unrotated on direct/clean fast path so original and restored stay aligned.
                 auto_decision = {
                     'route': 'direct',
                     'reason': 'clean_control_v34_fast_path',
@@ -2006,7 +2086,7 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     # Apply full-range upright roll BEFORE prepare_automatically when needed so
                     # effective-Protect-native.png and original-decoded-rgb.png stay 100% aligned
                     # and derived-native.png[protect_mask] stays bit-exact (e.g. wild5 +8.91 deg).
-                    roll_before_blur = _upright_roll_params() is not None
+                    roll_before_blur = _upright_roll_params(min_abs_roll=5.0) is not None
                     blur_native_in = current_rgb
                     blur_face = list(face)
                     blur_rect = selected_rectangle
@@ -2014,6 +2094,7 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                         blur_native_in = _apply_upright_roll_if_needed(
                             current_rgb,
                             allow_source_context=(not applied_stages),
+                            min_abs_roll=5.0,
                         )
                         blur_source = blur_native_in
                         if selected_rectangle is not None:
@@ -2114,7 +2195,8 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                                     payloads['processing.json'] = canonical(preparation)
                             prepared, _, _, _ = prepare_crop(aligned_rgb)
                     elif applied_stages:
-                        aligned_rgb = blur_native_in if roll_before_blur else _apply_upright_roll_if_needed(current_rgb)
+                        alignment_info = None
+                        aligned_rgb = _apply_upright_roll_if_needed(current_rgb, min_abs_roll=15.0)
                         selected, prepared, preparation, auto_decision, macroblock_report = _package_artifact_stages(
                             aligned_rgb, native, applied_stages, stage_reports, stage_evidence, payloads
                         )
@@ -2122,14 +2204,11 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                         blur_decision['face_detection'] = detection_method
                         auto_decision = blur_decision
                         payloads.update(auto_evidence)
-                        aligned_rgb = blur_native_in if roll_before_blur else _apply_upright_roll_if_needed(
-                            current_rgb, allow_source_context=True
-                        )
-                        if alignment_info is not None:
-                            selected = png(aligned_rgb)
-                            prepared, _, _, _ = prepare_crop(aligned_rgb)
+                        # No blur/artifact prep was applied; let model_worker perform canonical
+                        # FFHQ Sim(2) align -> restore -> inverse-warp without pre-rotating selected.
+                        alignment_info = None
                 elif applied_stages:
-                    aligned_rgb = _apply_upright_roll_if_needed(current_rgb)
+                    aligned_rgb = _apply_upright_roll_if_needed(current_rgb, min_abs_roll=15.0)
                     selected, prepared, preparation, auto_decision, macroblock_report = _package_artifact_stages(
                         aligned_rgb, native, applied_stages, stage_reports, stage_evidence, payloads
                     )
@@ -2173,9 +2252,14 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             payloads.update(prepared_payloads)
             selected, preparation = prepared_payloads['derived-native.png'], response['metadata']
             prepared, _, _, _ = prepare_crop(decode_original(selected))
-        raw_bytes, output, worker = None, png(original), None
+        raw_bytes, output, worker, full_bg_png = None, png(original), None, None
         if applied:
+            STATE['last_full_bg_png'] = None
             raw_bytes, output, worker = one_forward(selected, model)
+            if isinstance(worker, dict) and '_full_background_png_bytes' in worker:
+                full_bg_png = worker.pop('_full_background_png_bytes', None)
+            if full_bg_png is None:
+                full_bg_png = STATE.pop('last_full_bg_png', None)
         output_signals = quality_signals(decode_original(output), (~observed).astype(np.uint8)) if applied else signals
         mask_u8 = (~observed).astype(np.uint8)
         before_diag = {name: signals[name] for name in ('blur_variance', 'noise_sigma_255')}
@@ -2244,6 +2328,8 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             payloads['restoration-raw-float32.npy'] = raw_bytes
         result = {'original_input': url(png(original)), 'prepared_input': url(png(prepared)),
                   'result': url(output), 'metadata': metadata}
+        if full_bg_png is not None:
+            result['full_background_result'] = url(full_bg_png)
         if picture_regions is not None:
             result['smoothed_full_picture'] = url(payloads['full-image-smoothed.png'])
         if smoothed_frame_png is not None and include_smoothed_frame:

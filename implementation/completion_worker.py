@@ -24,7 +24,7 @@ from . import completion_runtime as runtime
 MAX_INPUT_BYTES = 8 * 1024**2
 MAX_SECONDS = 120
 _REQUIRED_REQUEST_KEYS = {"input_path", "mask_path", "output_dir", "prepared_bounds"}
-_ALLOWED_REQUEST_KEYS = _REQUIRED_REQUEST_KEYS | {"max_passes"}
+_ALLOWED_REQUEST_KEYS = _REQUIRED_REQUEST_KEYS | {"max_passes", "context_path"}
 
 
 def _pin(path):
@@ -83,7 +83,7 @@ def run_request(request, *, request_root=None):
         type(request) is dict
         and _REQUIRED_REQUEST_KEYS.issubset(request)
         and set(request).issubset(_ALLOWED_REQUEST_KEYS),
-        "Expected input_path, mask_path, output_dir, prepared_bounds, and optional max_passes only.",
+        "Expected input_path, mask_path, output_dir, prepared_bounds, and optional max_passes/context_path only.",
     )
     max_passes = request.get("max_passes", 3)
     runtime.need(
@@ -117,6 +117,10 @@ def run_request(request, *, request_root=None):
         mask_path = _path(request["mask_path"], base)
         rgb, image_pin = _load_png(image_path, "RGB")
         mask8, mask_pin = _load_png(mask_path, "L")
+        context_path, context_rgb, context_pin = None, None, None
+        if "context_path" in request and request["context_path"] is not None:
+            context_path = _path(request["context_path"], base)
+            context_rgb, context_pin = _load_png(context_path, "RGB")
         runtime.need(np.isin(mask8, [0, 255]).all(), "Removal PNG must contain only0/255 pixels.")
         mask = (mask8 == 255).astype(np.uint8)
         status("loading")
@@ -129,15 +133,19 @@ def run_request(request, *, request_root=None):
             runtime.need(counters[key] <= max_passes, f"{max_passes} R2 forwards maximum.")
             status("forward_entered" if event == "entered" else "forward_returned")
 
+        complete_kwargs = {"forward_event": forward_event, "max_passes": max_passes}
+        if context_rgb is not None:
+            complete_kwargs["context_rgb"] = context_rgb
         result = runtime.complete(
             rgb,
             mask,
             request["prepared_bounds"],
-            forward_event=forward_event,
-            max_passes=max_passes,
+            **complete_kwargs,
         )
         runtime.need(time.monotonic() - started <= MAX_SECONDS, "Completion exceeded its120-second cooperative limit.")
         runtime.need(_pin(image_path) == image_pin and _pin(mask_path) == mask_pin, "Completion request source changed.")
+        if context_path is not None:
+            runtime.need(_pin(context_path) == context_pin, "Completion request source changed.")
         final, completed = result["output_rgb"], result["completed_rgb"]
         runtime.need(np.array_equal(final[mask == 0], rgb[mask == 0]), "Completion changed visible canvas bytes.")
         with (output / "raw.npy").open("xb") as stream:

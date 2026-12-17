@@ -18,7 +18,7 @@ from .runtime import ROOT, ordinary_file
 CHECKPOINT = 'fbcnn_color.pth'
 CHECKPOINT_BYTES = 287755111
 CHECKPOINT_SHA256 = '8b0e4ef23d59cf7ac934a342cb31a17619e4fa4a0b3374a9d78c5174312387e8'
-MAX_SIDE = 384
+MAX_SIDE = 768
 JPEG_MAX_SIDE = 768
 MAX_PNG_BYTES = 2 * 1024 * 1024
 LOGGER = logging.getLogger(__name__)
@@ -160,7 +160,7 @@ def _feather_regional_mask(regional_mask, shape):
 
 
 def prepare_fbcnn_deblocking(rgb, origin=(0, 0), regional_mask=None, dc=None, require_seams=True):
-    """Deblock any 96..384 uint8 RGB crop (PNG, EXIF-rotated JPEG, Video frame) via FBCNN."""
+    """Deblock any 96..768 uint8 RGB crop (PNG, EXIF-rotated JPEG, Video frame) via FBCNN."""
     if not isinstance(rgb, np.ndarray) or rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
         return None, None
     height, width = rgb.shape[:2]
