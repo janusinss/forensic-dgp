@@ -938,6 +938,53 @@ class SafetyAndZeroFalsePositiveInvariantTests(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertTrue(any("outside the selected removal area" in w for w in res["warnings"]))
 
+    def test_l4_corrupt_managed_onnx_fails_closed_without_repo_fallthrough(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        from implementation import managed_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_app = Path(tmp)
+            managed_app = local_app / "DGP" / "app"
+            managed_occ = managed_app / "data" / "models" / "occlusion"
+            managed_occ.mkdir(parents=True, exist_ok=True)
+            (managed_app / "owner.json").write_text(json.dumps(managed_paths.MARKER), encoding="utf-8")
+
+            repo_occ = local_app / "repo_occ"
+            repo_occ.mkdir(parents=True, exist_ok=True)
+            repo_lms = repo_occ / ac._LMS106_FILENAME
+            repo_parser = repo_occ / ac._BISENET_QDQ_FILENAME
+            repo_ofiq = repo_occ / ac._OFIQ_QDQ_FILENAME
+            for p in (repo_lms, repo_parser, repo_ofiq):
+                p.write_bytes(b"valid-repo-placeholder")
+
+            env = {"LOCALAPPDATA": str(local_app), "DGP_MANAGED_ROOT": str(managed_app)}
+            valid_repo_paths = {os.path.normcase(os.path.abspath(p)) for p in (repo_lms, repo_parser, repo_ofiq)}
+
+            def _fake_verify(path: Path, expected_bytes: int, expected_sha256: str) -> bool:
+                return os.path.normcase(os.path.abspath(path)) in valid_repo_paths
+
+            with patch.dict(os.environ, env), \
+                 patch.object(ac, "_candidate_occlusion_dirs", return_value=[managed_occ, repo_occ]), \
+                 patch.object(ac, "_verify_onnx_file", side_effect=_fake_verify):
+                # 1) Absent in managed dir -> falls through cleanly to verified repo copy.
+                self.assertEqual(ac._resolve_landmarks106_path(), repo_lms)
+                self.assertEqual(ac._resolve_occlusion_model_dir(), repo_occ)
+
+                # 2) Corrupt managed 2d106det.onnx -> MUST fail closed (None), never fall through to repo.
+                bad_lms = managed_occ / ac._LMS106_FILENAME
+                bad_lms.write_bytes(b"corrupt-managed-lms")
+                self.assertIsNone(ac._resolve_landmarks106_path())
+                bad_lms.unlink()
+
+                # 3) Corrupt managed BiSeNet QDQ -> MUST fail closed (None), never fall through to repo.
+                bad_bise = managed_occ / ac._BISENET_QDQ_FILENAME
+                bad_bise.write_bytes(b"corrupt-managed-bisenet")
+                self.assertIsNone(ac._resolve_occlusion_model_dir())
+                bad_bise.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

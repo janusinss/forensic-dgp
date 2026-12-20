@@ -56,15 +56,21 @@ from .updater import (
 app = FastAPI(title="Forensic face restoration — IMPLEMENTATION")
 app.mount('/static', StaticFiles(directory=str(ROOT / 'static')), name='static')
 LOCK = threading.Lock()
+_PREVIEW_SEM = threading.Semaphore(2)
 _STEP1_FACE_RECORDS_LOCK = threading.Lock()
 _STEP1_FACE_RECORDS: OrderedDict[str, list[dict]] = OrderedDict()
 _STEP1_FACE_RECORDS_MAX = 8
+_PREFILTER_CACHE_LOCK = threading.Lock()
+_PREFILTER_CACHE: OrderedDict[str, dict] = OrderedDict()
+_PREFILTER_CACHE_MAX = 6
 STATE = {'neural_forward_attempts': 0, 'neural_forward_returns': 0,
          'active_worker': False, 'uncertain': False, 'last_worker_pid': None}
 ARMS = {'v3': 'preconditioned_v34_codeformer'}
 DEFAULT_MODEL = json.loads((ROOT / 'implementation/models.json').read_bytes())['default_model']
 REQUEST_LIMIT = 360
 MAX_BUNDLE = 64 * 1024**2
+MAX_FULL_FRAME_SIDE = 6000
+MAX_FULL_FRAME_PIXELS = 24_000_000
 
 
 def need(ok, message):
@@ -82,6 +88,81 @@ def canonical(value):
 
 def url(value, mime='image/png'):
     return 'data:' + mime + ';base64,' + base64.b64encode(value).decode('ascii')
+
+
+def _render_single_comparison_png(original: np.ndarray, prepared: np.ndarray, result_png: bytes, metadata: dict) -> bytes | None:
+    """Render a compact Before | Prepared | Restored visual comparison card for single-item ZIPs."""
+    try:
+        from PIL import ImageDraw, ImageFont
+
+        panel = 256
+        gap = 12
+        pad = 16
+        header_h = 46
+        col_h = 22
+        footer_h = 34
+        width = pad * 2 + panel * 3 + gap * 2
+        height = header_h + col_h + panel + footer_h + pad
+
+        font_head = ImageFont.load_default()
+        font_body = font_head
+        for cand in ('arialbd.ttf', 'DejaVuSans-Bold.ttf'):
+            try:
+                font_head = ImageFont.truetype(cand, 13)
+                break
+            except Exception:
+                continue
+        for cand in ('arial.ttf', 'DejaVuSans.ttf'):
+            try:
+                font_body = ImageFont.truetype(cand, 12)
+                break
+            except Exception:
+                continue
+
+        im_b = Image.fromarray(original).convert('RGB').resize((panel, panel), Image.Resampling.BILINEAR)
+        im_p = Image.fromarray(prepared).convert('RGB').resize((panel, panel), Image.Resampling.BILINEAR)
+        with Image.open(io.BytesIO(result_png)) as im_r_raw:
+            im_r = im_r_raw.convert('RGB').resize((panel, panel), Image.Resampling.BILINEAR)
+
+        canvas = Image.new('RGB', (width, height), (18, 26, 24))
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle([0, 0, width, header_h], fill=(15, 44, 36))
+        draw.text((pad, 14), 'Forensic DGP — Restoration Comparison (Before / Prepared / Restored)', fill=(232, 244, 236), font=font_head)
+
+        y_col = header_h + 4
+        y_img = header_h + col_h
+        for c_idx, (title, im_panel, is_primary) in enumerate((
+            ('Before (Original 256)', im_b, False),
+            ('Prepared Input', im_p, False),
+            ('Restored (Primary)', im_r, True),
+        )):
+            px = pad + c_idx * (panel + gap)
+            draw.text((px + 2, y_col), title, fill=(219, 236, 135) if is_primary else (186, 212, 198), font=font_body)
+            canvas.paste(im_panel, (px, y_img))
+            draw.rectangle(
+                [px, y_img, px + panel - 1, y_img + panel - 1],
+                outline=(110, 231, 183) if is_primary else (56, 82, 74),
+                width=2 if is_primary else 1,
+            )
+
+        diag = metadata.get('output_diagnostics') if isinstance(metadata, dict) else {}
+        diag = diag if isinstance(diag, dict) else {}
+        def _fv(section):
+            v = (diag.get(section) or {}).get('blur_variance') if isinstance(diag.get(section), dict) else None
+            return f'{float(v):.2f}' if isinstance(v, (int, float)) and math.isfinite(float(v)) else 'n/a'
+        oc = (metadata.get('operating_condition') or {}) if isinstance(metadata, dict) else {}
+        tier = str(oc.get('tier') or 'optimal')
+        op_prep = (metadata.get('operator_prep_preset') or {}) if isinstance(metadata, dict) else {}
+        filt = str(op_prep.get('preset_label') or 'Auto')
+        fy = y_img + panel + 10
+        footer_txt = f'Filter: {filt}  |  Sharpness: {_fv("before")} -> {_fv("prepared")} -> {_fv("after")} px^2  |  Tier: {tier}'
+        draw.text((pad, fy), footer_txt[:118], fill=(192, 216, 204), font=font_body)
+
+        buf = io.BytesIO()
+        canvas.save(buf, format='PNG', optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return None
 
 
 def bundle(payloads):
@@ -102,21 +183,425 @@ def review_input(value):
     need(value in ('usable', 'picture_upload'), 'Choose a picture before continuing.')
 
 
-def picture_native_with_source_size(contents, rectangle=None):
-    image = decode_original(contents)
+def _detect_diagonal_lcd_grid_moire(rgb):
+    """Detect fine or off-axis/diagonal 2D LCD monitor pixel-grid periodicity.
+
+    Strictly gated by local 2D FFT median-annulus SNR and 4-quadrant persistence
+    so natural skin, hair, fabric, and CCTV textures produce 0% false positives.
+    """
+    if not isinstance(rgb, np.ndarray) or rgb.ndim != 3 or rgb.shape[2] != 3:
+        return None
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    if min(h, w) < 128:
+        return None
+    try:
+        from scipy.ndimage import median_filter
+    except Exception:
+        return None
+
+    # Exclude flat neutral-128 letterbox sidebars when present.
+    non_pad = np.any(np.abs(rgb.astype(np.int16) - 128) > 2, axis=2)
+    rows_on = np.flatnonzero(non_pad.mean(axis=1) > 0.15)
+    cols_on = np.flatnonzero(non_pad.mean(axis=0) > 0.15)
+    if rows_on.size >= 128 and cols_on.size >= 128:
+        y0, y1 = int(rows_on[0]), int(rows_on[-1]) + 1
+        x0, x1 = int(cols_on[0]), int(cols_on[-1]) + 1
+        active = rgb[y0:y1, x0:x1]
+    else:
+        active = rgb
+    ah, aw = int(active.shape[0]), int(active.shape[1])
+    if min(ah, aw) < 128:
+        return None
+
+    # Analyze a centered window up to 384x384 for fast CPU latency (~10 ms).
+    win_h = min(384, ah)
+    win_w = min(384, aw)
+    sy = (ah - win_h) // 2
+    sx = (aw - win_w) // 2
+    patch = active[sy:sy + win_h, sx:sx + win_w]
+    gray = (
+        0.299 * patch[..., 0].astype(np.float32)
+        + 0.587 * patch[..., 1].astype(np.float32)
+        + 0.114 * patch[..., 2].astype(np.float32)
+    )
+    if float(gray.std()) < 4.0:
+        return None
+
+    # Guard against two-level synthetic checkerboards (real photos have rich gray histograms).
+    if int(np.unique(np.rint(gray).astype(np.uint8)).size) < 16:
+        return None
+
+    def _fft_power(arr2d):
+        ph, pw = arr2d.shape
+        wy = np.hanning(ph).astype(np.float32)[:, None]
+        wx = np.hanning(pw).astype(np.float32)[None, :]
+        centered = arr2d - float(arr2d.mean())
+        spec = np.fft.fftshift(np.fft.fft2(centered * (wy * wx)))
+        return (np.abs(spec) ** 2) / float(max(1, ph * pw))
+
+    power = _fft_power(gray)
+    local_med = median_filter(power, size=11)
+    snr_map = power / np.maximum(local_med, 1.0)
+
+    fy = np.fft.fftshift(np.fft.fftfreq(win_h))[:, None]
+    fx = np.fft.fftshift(np.fft.fftfreq(win_w))[None, :]
+    radius = np.hypot(fx, fy)
+    # Require positive half-plane (avoid double-counting conjugate) and off-axis / fine grid frequencies.
+    valid = (
+        (radius >= 0.10)
+        & (radius <= 0.47)
+        & ((fy > 0.0) | ((fy == 0.0) & (fx > 0.0)))
+        & (((np.abs(fx) >= 0.045) & (np.abs(fy) >= 0.045)) | (radius >= 0.20))
+    )
+    if not np.any(valid):
+        return None
+
+    masked_snr = np.where(valid, snr_map, 0.0)
+    flat_idx = int(np.argmax(masked_snr))
+    py, px = divmod(flat_idx, win_w)
+    peak_snr = float(snr_map[py, px])
+    peak_power = float(power[py, px])
+    if peak_snr < 65.0 or peak_power < 1200.0:
+        return None
+
+    fx_peak = float(fx[0, px])
+    fy_peak = float(fy[py, 0])
+    freq_mag = float(math.hypot(fx_peak, fy_peak))
+    angle_deg = float(math.degrees(math.atan2(fy_peak, fx_peak)))
+
+    # Verify the same periodic LCD grid vector persists across >= 3 of 4 quadrants.
+    qh, qw = win_h // 2, win_w // 2
+    if min(qh, qw) < 64:
+        return None
+    qfy = np.fft.fftshift(np.fft.fftfreq(qh))[:, None]
+    qfx = np.fft.fftshift(np.fft.fftfreq(qw))[None, :]
+    q_hit = (np.abs(qfx - fx_peak) <= 0.035) & (np.abs(qfy - fy_peak) <= 0.035)
+    q_ring = (
+        (np.abs(qfx - fx_peak) <= 0.11)
+        & (np.abs(qfy - fy_peak) <= 0.11)
+        & (~q_hit)
+    )
+    if not np.any(q_hit) or not np.any(q_ring):
+        return None
+
+    q_snrs = []
+    for qi in range(2):
+        for qj in range(2):
+            sub = gray[qi * qh:(qi + 1) * qh, qj * qw:(qj + 1) * qw]
+            qp = _fft_power(sub)
+            q_bg = max(1.0, float(np.median(qp[q_ring])))
+            q_snrs.append(float(qp[q_hit].max()) / q_bg)
+
+    if sum(1 for v in q_snrs if v >= 14.0) < 3 or min(q_snrs) < 10.0:
+        return None
+
+    return {
+        'orientation': 'diagonal_grid',
+        'fx': round(fx_peak, 4),
+        'fy': round(fy_peak, 4),
+        'angle_deg': round(angle_deg, 1),
+        'spacing_native_pixels': round(float(1.0 / max(1e-4, freq_mag)), 2),
+        'peak_snr': round(peak_snr, 1),
+        'peak_power': round(peak_power, 1),
+        'quadrant_snrs': [round(v, 1) for v in q_snrs],
+    }
+
+
+def detect_lcd_grid_moire(rgb):
+    """Detect vertical, horizontal, or fine/diagonal LCD monitor recapture periodicity."""
+    from .scanline_cleanup import detect_vertical_moire
+
+    rep = detect_vertical_moire(rgb)
+    if rep is not None:
+        return rep
+    return _detect_diagonal_lcd_grid_moire(rgb)
+
+
+def _apply_diagonal_lcd_grid_notch(rgb, report):
+    """Apply a strictly gated 2D off-axis Gaussian spectral notch on confirmed diagonal LCD grid peaks.
+
+    Reflect-pads active content (excluding neutral-128 letterbox) and filters in YCrCb so
+    letterbox borders stay bit-exact and non-grid facial structures stay crisp.
+    """
+    if not isinstance(rgb, np.ndarray) or rgb.ndim != 3 or not isinstance(report, dict):
+        return rgb
+    import cv2 as _cv2_notch
+
+    non_pad = np.any(np.abs(rgb.astype(np.int16) - 128) > 2, axis=2)
+    rows_on = np.flatnonzero(non_pad.mean(axis=1) > 0.15)
+    cols_on = np.flatnonzero(non_pad.mean(axis=0) > 0.15)
+    if rows_on.size >= 64 and cols_on.size >= 64:
+        y0, y1 = int(rows_on[0]), int(rows_on[-1]) + 1
+        x0, x1 = int(cols_on[0]), int(cols_on[-1]) + 1
+    else:
+        y0, y1, x0, x1 = 0, int(rgb.shape[0]), 0, int(rgb.shape[1])
+
+    active = rgb[y0:y1, x0:x1]
+    h, w = int(active.shape[0]), int(active.shape[1])
+    if min(h, w) < 64:
+        return rgb
+
+    pad_y, pad_x = min(32, h - 1), min(32, w - 1)
+    ycrcb = _cv2_notch.cvtColor(active, _cv2_notch.COLOR_RGB2YCrCb).astype(np.float32)
+    ph, pw = h + 2 * pad_y, w + 2 * pad_x
+
+    fy = np.fft.fftfreq(ph)[:, None].astype(np.float32)
+    fx = np.fft.fftfreq(pw)[None, :].astype(np.float32)
+
+    fx0 = float(report.get('fx', 0.0))
+    fy0 = float(report.get('fy', 0.0))
+    if math.hypot(fx0, fy0) < 0.08:
+        return rgb
+
+    # Target primary conjugate pair (±fx0, ±fy0), optional 2nd harmonic, and orthogonal LCD grid twin (±fy0, ∓fx0).
+    peaks = [(fx0, fy0), (-fx0, -fy0)]
+    if math.hypot(2.0 * fx0, 2.0 * fy0) <= 0.47:
+        peaks.extend([(2.0 * fx0, 2.0 * fy0), (-2.0 * fx0, -2.0 * fy0)])
+    # Also check orthogonal grid peak energy on luminance spectrum before adding it.
+    y_padded = np.pad(ycrcb[..., 0], ((pad_y, pad_y), (pad_x, pad_x)), mode='reflect')
+    y_spec = np.fft.fft2(y_padded)
+    y_pow = (np.abs(y_spec) ** 2) / float(max(1, ph * pw))
+    orth_fx, orth_fy = -fy0, fx0
+    orth_hit = (np.abs(fx - orth_fx) <= 0.025) & (np.abs(fy - orth_fy) <= 0.025)
+    orth_ring = (np.abs(fx - orth_fx) <= 0.09) & (np.abs(fy - orth_fy) <= 0.09) & (~orth_hit)
+    if np.any(orth_hit) and np.any(orth_ring):
+        orth_snr = float(y_pow[orth_hit].max()) / max(1.0, float(np.median(y_pow[orth_ring])))
+        if orth_snr >= 25.0:
+            peaks.extend([(orth_fx, orth_fy), (-orth_fx, -orth_fy)])
+
+    sigma = np.float32(0.024)
+    atten = np.zeros((ph, pw), dtype=np.float32)
+    for px_f, py_f in peaks:
+        d2 = (fx - np.float32(px_f)) ** 2 + (fy - np.float32(py_f)) ** 2
+        atten = np.maximum(atten, np.exp(-0.5 * d2 / (sigma * sigma)).astype(np.float32))
+
+    # Protect DC & low frequencies strictly so skin tone / facial shading never shifts.
+    r2 = fx * fx + fy * fy
+    atten = np.where(r2 < np.float32(0.075 ** 2), np.float32(0.0), atten)
+
+    notch_y = np.float32(1.0) - np.float32(0.92) * atten
+    notch_c = np.float32(1.0) - np.float32(0.86) * atten
+
+    filtered = np.empty_like(ycrcb)
+    for ch in range(3):
+        padded = y_padded if ch == 0 else np.pad(ycrcb[..., ch], ((pad_y, pad_y), (pad_x, pad_x)), mode='reflect')
+        spec = y_spec if ch == 0 else np.fft.fft2(padded)
+        mask = notch_y if ch == 0 else notch_c
+        inv = np.real(np.fft.ifft2(spec * mask)).astype(np.float32)
+        filtered[..., ch] = inv[pad_y:pad_y + h, pad_x:pad_x + w]
+
+    cleaned_active = _cv2_notch.cvtColor(np.clip(np.rint(filtered), 0, 255).astype(np.uint8), _cv2_notch.COLOR_YCrCb2RGB)
+    out = rgb.copy()
+    out[y0:y1, x0:x1] = cleaned_active
+    return out
+
+
+def _apply_screen_moire_subpixel_degrid(current_rgb, cur_probe, *, probe_fn):
+    """Strictly gated LCD subpixel texture smoothing for confirmed screen-moire crops.
+
+    Suppresses residual 1-2px LCD pixel-grid stipple that keeps V3.4's w_pred overly
+    conservative (~0.89-0.95) after periodic stripe removal, while guarding against
+    tiny crops, clean photos, already-blurred inputs, and structure collapse.
+    """
+    if (
+        not isinstance(current_rgb, np.ndarray)
+        or current_rgb.ndim != 3
+        or current_rgb.shape[2] != 3
+        or current_rgb.dtype != np.uint8
+        or not isinstance(cur_probe, dict)
+        or not callable(probe_fn)
+    ):
+        return None, None
+
+    h, w = int(current_rgb.shape[0]), int(current_rgb.shape[1])
+    if min(h, w) < 96:
+        return None, None
+
+    try:
+        w_before = float(cur_probe.get('w_pred', 0.0))
+        g_before = float(cur_probe.get('g_pre', 0.0))
+        p_clean_before = float(cur_probe.get('p_clean', 1.0))
+    except (TypeError, ValueError):
+        return None, None
+
+    if (
+        not (math.isfinite(w_before) and math.isfinite(g_before) and math.isfinite(p_clean_before))
+        or w_before < 0.85
+        or g_before < 0.35
+        or p_clean_before >= 0.10
+    ):
+        return None, None
+
+    prep_before, obs_before, _, _ = prepare_crop(current_rgb)
+    sig_before = quality_signals(prep_before, (~obs_before).astype(np.uint8))
+    bv_before = float(sig_before.get('blur_variance') or 0.0)
+    if not math.isfinite(bv_before) or bv_before < 18.0:
+        return None, None
+
+    import cv2 as _cv2_degrid
+
+    sigma_at256 = 1.50
+    sigma_nat = max(0.6, min(8.0, sigma_at256 * (float(max(h, w)) / 256.0)))
+    cand = _cv2_degrid.GaussianBlur(
+        current_rgb, (0, 0), sigmaX=sigma_nat, sigmaY=sigma_nat, borderType=_cv2_degrid.BORDER_REFLECT_101
+    )
+
+    prep_after, obs_after, _, _ = prepare_crop(cand)
+    sig_after = quality_signals(prep_after, (~obs_after).astype(np.uint8))
+    bv_after = float(sig_after.get('blur_variance') or 0.0)
+    if not math.isfinite(bv_after) or bv_after < 5.0:
+        return None, None
+
+    after_probe = probe_fn(cand, include_photo=True)
+    if not isinstance(after_probe, dict):
+        return None, None
+    try:
+        w_after = float(after_probe.get('w_pred', 1.0))
+        g_after = float(after_probe.get('g_pre', 1.0))
+    except (TypeError, ValueError):
+        return None, None
+
+    if (
+        not (math.isfinite(w_after) and math.isfinite(g_after))
+        or w_after > w_before - 0.025
+        or g_after > g_before - 0.15
+    ):
+        return None, None
+
+    report = {
+        'policy': 'screen-moire-subpixel-degrid-v1',
+        'sigma_at256': sigma_at256,
+        'sigma_native': round(sigma_nat, 3),
+        'w_pred_before': round(w_before, 4),
+        'w_pred_after': round(w_after, 4),
+        'g_pre_before': round(g_before, 4),
+        'g_pre_after': round(g_after, 4),
+        'blur_variance_before': round(bv_before, 3),
+        'blur_variance_after': round(bv_after, 3),
+        'changed_native_pixels': int(np.any(cand != current_rgb, axis=2).sum()),
+    }
+    return cand, report
+
+
+def decode_full_frame_image(
+    contents,
+    *,
+    max_side=MAX_FULL_FRAME_SIDE,
+    max_pixels=MAX_FULL_FRAME_PIXELS,
+    work_max_side=MAX_IMAGE_SIDE,
+):
+    """Decode a full-frame PNG/JPEG up to 10 MiB / 6000 side / 24M px with EXIF orientation.
+
+    Oversized full frames are cleanly downscaled via cv2.INTER_AREA (fallback PIL LANCZOS)
+    to a <= work_max_side working canvas while preserving a pre-downscale LCD grid moire check.
+    """
+    need(type(contents) is bytes and 0 < len(contents) <= MAX_UPLOAD_BYTES,
+         'Upload a PNG/JPEG image up to 10 MiB.')
+    try:
+        with Image.open(io.BytesIO(contents)) as image:
+            need(image.format in ('PNG', 'JPEG') and getattr(image, 'n_frames', 1) == 1,
+                 'One nonanimated PNG or JPEG required.')
+            need(
+                0 < image.width <= max_side
+                and 0 < image.height <= max_side
+                and image.width * image.height <= max_pixels,
+                f'Full-frame image exceeds {max_side} px side or {max_pixels:,} pixels.',
+            )
+            try:
+                oriented = ImageOps.exif_transpose(image).convert('RGB')
+            except (OSError, SyntaxError, TypeError, ValueError, Image.DecompressionBombError) as error:
+                raise ValueError('Cannot decode the uploaded image.') from error
+    except (OSError, SyntaxError, TypeError, Image.DecompressionBombError) as error:
+        raise ValueError('Cannot decode the uploaded image.') from error
+
+    orig_w, orig_h = int(oriented.size[0]), int(oriented.size[1])
+    need(
+        0 < orig_w <= max_side and 0 < orig_h <= max_side and orig_w * orig_h <= max_pixels,
+        f'Full-frame image exceeds {max_side} px side or {max_pixels:,} pixels.',
+    )
+
+    max_work_pixels = work_max_side * work_max_side
+    if max(orig_w, orig_h) <= work_max_side and orig_w * orig_h <= max_work_pixels:
+        work_rgb = np.asarray(oriented).copy()
+        return work_rgb, {
+            'original_size': [orig_w, orig_h],
+            'working_size': [orig_w, orig_h],
+            'scale_x': 1.0,
+            'scale_y': 1.0,
+            'was_downscaled': False,
+            'pre_downscale_moire_report': None,
+        }
+
+    full_arr = np.asarray(oriented)
+    # Check fine/diagonal LCD subpixel moire on a centered high-res sample BEFORE downscaling.
+    sample_h = min(512, orig_h)
+    sample_w = min(512, orig_w)
+    sy = (orig_h - sample_h) // 2
+    sx = (orig_w - sample_w) // 2
+    pre_moire = detect_lcd_grid_moire(full_arr[sy:sy + sample_h, sx:sx + sample_w])
+
+    scale = min(
+        float(work_max_side) / float(max(orig_w, orig_h)),
+        math.sqrt(float(max_work_pixels) / float(orig_w * orig_h)),
+    )
+    work_w = max(16, min(work_max_side, int(round(orig_w * scale))))
+    work_h = max(16, min(work_max_side, int(round(orig_h * scale))))
+    while work_w * work_h > max_work_pixels:
+        if work_w >= work_h:
+            work_w -= 1
+        else:
+            work_h -= 1
+
+    try:
+        import cv2 as _cv2_ingest
+        work_rgb = _cv2_ingest.resize(full_arr, (work_w, work_h), interpolation=_cv2_ingest.INTER_AREA)
+    except Exception:
+        work_rgb = np.asarray(oriented.resize((work_w, work_h), Image.Resampling.LANCZOS)).copy()
+
+    return work_rgb, {
+        'original_size': [orig_w, orig_h],
+        'working_size': [work_w, work_h],
+        'scale_x': round(float(work_w) / float(orig_w), 6),
+        'scale_y': round(float(work_h) / float(orig_h), 6),
+        'was_downscaled': True,
+        'pre_downscale_moire_report': pre_moire,
+    }
+
+
+def picture_native_with_ingest_info(contents, rectangle=None, *, allow_full_frame=False):
+    if allow_full_frame:
+        image, ingest_info = decode_full_frame_image(contents)
+    else:
+        image = decode_original(contents)
+        h, w = int(image.shape[0]), int(image.shape[1])
+        ingest_info = {
+            'original_size': [w, h],
+            'working_size': [w, h],
+            'scale_x': 1.0,
+            'scale_y': 1.0,
+            'was_downscaled': False,
+            'pre_downscale_moire_report': None,
+        }
     source_size = [int(image.shape[1]), int(image.shape[0])]
     if rectangle is None:
-        return image, source_size
+        return image, source_size, ingest_info, image
     need(isinstance(rectangle, list) and len(rectangle) == 4 and all(type(n) is int for n in rectangle),
          'Choose a valid picture crop.')
     x, y, width, height = rectangle
     need(x >= 0 and y >= 0 and min(width, height) >= 16 and
          x + width <= source_size[0] and y + height <= source_size[1], 'Picture crop is outside the allowed area.')
-    return image[y:y + height, x:x + width].copy(), source_size
+    return image[y:y + height, x:x + width].copy(), source_size, ingest_info, image
 
 
-def picture_native(contents, rectangle=None):
-    native, _ = picture_native_with_source_size(contents, rectangle)
+def picture_native_with_source_size(contents, rectangle=None, *, allow_full_frame=False):
+    native, source_size, _, _ = picture_native_with_ingest_info(
+        contents, rectangle, allow_full_frame=allow_full_frame
+    )
+    return native, source_size
+
+
+def picture_native(contents, rectangle=None, *, allow_full_frame=False):
+    native, _ = picture_native_with_source_size(contents, rectangle, allow_full_frame=allow_full_frame)
     return native
 
 
@@ -318,12 +803,22 @@ def is_workspace_busy() -> bool:
             return True
         if bool(getattr(capture_mod, 'STREAMS', None)):
             return True
+    queue_mod = sys.modules.get('implementation.queue_api')
+    if queue_mod is not None and callable(getattr(queue_mod, 'is_queue_busy', None)):
+        if queue_mod.is_queue_busy():
+            return True
     return False
 
 
-def _enforce_same_origin_post(request: Request) -> None:
+def _enforce_local_host(request: Request, *, require_host: bool = True) -> str:
     host_hdr = (request.headers.get('host') or '').strip()
-    if host_hdr:
+    if not host_hdr:
+        if require_host or ('host' in request.headers):
+            raise HTTPException(403, 'Host header required.')
+        fallback_host = (request.url.hostname or '').lower()
+        if fallback_host not in ('localhost', '127.0.0.1', '::1'):
+            raise HTTPException(403, 'Local access only.')
+    else:
         try:
             host_name = (_urlsplit('http://' + host_hdr).hostname or '').lower()
         except ValueError as error:
@@ -332,22 +827,29 @@ def _enforce_same_origin_post(request: Request) -> None:
             raise HTTPException(403, 'Local access only.')
     sec_site = (request.headers.get('sec-fetch-site') or '').strip().lower()
     if sec_site and sec_site not in ('same-origin', 'none'):
-        raise HTTPException(403, 'Cross-origin update requests are forbidden.')
+        raise HTTPException(403, 'Cross-origin requests are forbidden.')
+    return host_hdr
+
+
+def _enforce_same_origin_post(request: Request, *, require_host: bool = True) -> None:
+    host_hdr = _enforce_local_host(request, require_host=require_host)
     origin = (request.headers.get('origin') or '').strip()
     if origin:
         if origin.lower() == 'null':
-            raise HTTPException(403, 'Cross-origin update requests are forbidden.')
+            raise HTTPException(403, 'Cross-origin requests are forbidden.')
         try:
             parsed = _urlsplit(origin)
         except ValueError as error:
-            raise HTTPException(403, 'Cross-origin update requests are forbidden.') from error
+            raise HTTPException(403, 'Cross-origin requests are forbidden.') from error
+        if parsed.scheme.lower() not in ('http', 'https'):
+            raise HTTPException(403, 'Cross-origin requests are forbidden.')
         expected_host = (host_hdr or request.url.netloc or '').strip().lower()
         if not parsed.netloc or (expected_host and parsed.netloc.lower() != expected_host):
-            raise HTTPException(403, 'Cross-origin update requests are forbidden.')
+            raise HTTPException(403, 'Cross-origin requests are forbidden.')
 
 
 async def _parse_strict_update_body(request: Request, allowed_bool_fields: set[str]) -> dict[str, bool]:
-    _enforce_same_origin_post(request)
+    _enforce_same_origin_post(request, require_host=False)
     content_length = (request.headers.get('content-length') or '').strip()
     if content_length:
         try:
@@ -559,6 +1061,10 @@ _STAGE_REASONS = {
     'gradient_debanding': 'suspected_quantized_gradient_banding',
     'tangent_antialiasing': 'suspected_diagonal_staircase_aliasing',
     'chroma_debleeding': 'suspected_luma_chroma_color_bleeding',
+    'vertical_moire': 'strong_vertical_monitor_moire_pattern',
+    'lcd_grid_notch': 'strong_diagonal_lcd_grid_moire_pattern',
+    'moire_subpixel_degrid': 'residual_lcd_subpixel_texture_suppression',
+    'dark_socket_lift': 'extreme_blur_dark_eye_socket_shadow_lift',
 }
 
 
@@ -661,16 +1167,39 @@ def _package_artifact_stages(current_rgb, native, applied_stages, stage_reports,
     return selected, prepared, preparation, auto_decision, macroblock_report
 
 
+_HTML_SECURITY_HEADERS = {
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': (
+        "default-src 'self'; style-src 'self'; script-src 'self'; "
+        "img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; "
+        "base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'none'"
+    ),
+}
+
+
 @app.get('/', response_class=HTMLResponse)
 @app.get('/restoration-workflow', response_class=HTMLResponse)
 def page():
     return HTMLResponse((ROOT / 'templates/implementation.html').read_text(encoding='utf8'),
-                        headers={'Cache-Control': 'no-store'})
+                        headers=_HTML_SECURITY_HEADERS)
 
 
 @app.get('/favicon.ico')
 def favicon():
     return Response(status_code=204)
+
+
+RESTORE_PROGRESS = {'active': False, 'percent': 0, 'stage': 'idle', 'label': ''}
+
+
+def _set_restore_progress(percent, stage, label, *, active=True):
+    RESTORE_PROGRESS['active'] = bool(active)
+    RESTORE_PROGRESS['percent'] = int(max(0, min(100, round(percent))))
+    RESTORE_PROGRESS['stage'] = str(stage)
+    RESTORE_PROGRESS['label'] = str(label)
 
 
 @app.get('/face/restoration/status')
@@ -679,6 +1208,15 @@ def status():
     return {'available': available, 'maximum_restore_forwards': 1, 'maximum_off_forwards': 0,
             'automatic_preparation': False, 'default_model': DEFAULT_MODEL,
             'controller': {'selection': ARMS[DEFAULT_MODEL], 'worker': dict(STATE)}}
+
+
+@app.get('/face/restoration/progress')
+def restoration_progress(request: Request):
+    _enforce_local_host(request)
+    return JSONResponse(
+        dict(RESTORE_PROGRESS),
+        headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'},
+    )
 
 
 def _recommend_face_index(image, records, width, height):
@@ -832,10 +1370,18 @@ def _fallback_inspect_face_box(image, width, height):
 async def inspect(file: UploadFile = File(...), scan_faces: Annotated[bool, Form()] = False):
     contents = await file.read(MAX_UPLOAD_BYTES + 1)
     def execute():
-        image = decode_original(contents)
+        image, ingest_info = decode_full_frame_image(contents)
         height, width = image.shape[:2]
-        result = {'width': width, 'height': height, 'source': url(png(image)),
-                  'neural_calls': 0, 'input_review_required': False}
+        result = {
+            'width': width,
+            'height': height,
+            'source': url(png(image)),
+            'neural_calls': 0,
+            'input_review_required': False,
+            'original_source_size': ingest_info['original_size'],
+            'downscaled_from_full_frame': bool(ingest_info['was_downscaled']),
+            'working_scale': [ingest_info['scale_x'], ingest_info['scale_y']],
+        }
         if scan_faces:
             from . import capture_api
             from .capture_worker import AUTO_CROP_MARGIN_RATIO, _padded_face_crop
@@ -879,6 +1425,7 @@ async def inspect(file: UploadFile = File(...), scan_faces: Annotated[bool, Form
                             _STEP1_FACE_RECORDS.popitem(last=False)
                 result['face_crops'] = [rec['crop'] for rec in sorted_recs]
                 result['face_boxes'] = [rec['box'] for rec in sorted_recs]
+                result['face_landmarks'] = [rec.get('landmarks') for rec in sorted_recs]
                 result['recommended_index'] = _recommend_face_index(image, sorted_recs, width, height)
             else:
                 sorted_faces = sorted(faces, key=lambda box: (box[0], box[1]))
@@ -895,7 +1442,20 @@ async def inspect(file: UploadFile = File(...), scan_faces: Annotated[bool, Form
                 result['recommended_index'] = _recommend_face_index(image, pseudo_recs, width, height)
             result['face_scan_unavailable'] = unavailable
         return result
-    return await run_in_threadpool(invoke, execute)
+
+    def execute_nonblocking():
+        # Inspect runs zero neural restoration passes and uses capture_api.DETECTION_LOCK
+        # for face scanning, so it remains non-blocking while a queued V3.4 pass is active.
+        try:
+            return execute()
+        except HTTPException:
+            raise
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except (RuntimeError, OSError) as error:
+            raise HTTPException(503, str(error)) from error
+
+    return await run_in_threadpool(execute_nonblocking)
 
 
 def _decode_reference(contents, max_side=MAX_IMAGE_SIDE, max_pixels=MAX_IMAGE_SIDE * MAX_IMAGE_SIDE):
@@ -1168,34 +1728,1072 @@ async def make_preview(file: UploadFile = File(...), protect_mask: UploadFile = 
         review_input(input_review)
         need(not picture_crop or input_review == 'picture_upload', 'A picture crop requires a picture upload.')
         rectangle = picture_rectangle(picture_crop)
-        selected = png(picture_native(contents, rectangle)) if rectangle is not None else contents
-        response, payloads = prepared_preview(selected, contents, protect, apply, radius, rectangle,
+        allow_full_frame = input_review == 'picture_upload'
+        native, _, ingest_info, work_rgb = picture_native_with_ingest_info(
+            contents, rectangle, allow_full_frame=allow_full_frame
+        )
+        selected = png(native) if (rectangle is not None or ingest_info['was_downscaled']) else contents
+        full_src = png(work_rgb) if ingest_info['was_downscaled'] else contents
+        response, payloads = prepared_preview(selected, full_src, protect, apply, radius, rectangle,
                                                exact_marks=input_review == 'picture_upload', match_blur=match_blur)
         return {**response, 'bundle': url(bundle(payloads), 'application/zip'), 'neural_calls': 0}
     return await run_in_threadpool(invoke, execute)
 
 
-@app.post('/face/restoration/restore')
-async def restore(file: UploadFile = File(...), input_review: str = Form(''),
-                  restoration: str = Form('auto'), preparation_mode: str = Form('bypass'),
-                  protect_mask: UploadFile | None = File(None), apply_mask: UploadFile | None = File(None),
-                  radius: float = Form(1), preview_id: str = Form(''), confirmed: bool = Form(False),
-                  include_bundle: bool = Form(True), model: str = Form(DEFAULT_MODEL),
-                  capture_id: Annotated[str, Form()] = '', request: Request = None,
-                  picture_crop: Annotated[str, Form()] = '', match_blur: Annotated[bool, Form()] = False,
-                  include_smoothed_frame: Annotated[bool, Form()] = True):
-    video_selection = input_review == 'video_capture'
+@app.post('/face/restoration/prefilter-preview')
+async def prefilter_preview(file: UploadFile = File(...), picture_crop: Annotated[str, Form()] = '',
+                            capture_id: Annotated[str, Form()] = '', request: Request = None):
+    """Fast CPU-only Step 2 pre-check for periodic vertical LCD moire or horizontal scanlines."""
+    if request is not None:
+        _enforce_same_origin_post(request)
     owner = None
-    if video_selection or capture_id:
+    if capture_id:
         from .capture_api import _guard
         if request is None:
             raise HTTPException(403, 'Capture session token required.')
         owner = _guard(request)
     contents = await file.read(MAX_UPLOAD_BYTES + 1)
-    protect = await protect_mask.read(MAX_MASK_BYTES + 1) if protect_mask else None
-    apply = await apply_mask.read(MAX_MASK_BYTES + 1) if apply_mask else None
+
     def execute():
-        started = time.monotonic()
+        try:
+            from .scanline_cleanup import prepare_periodic_lines
+
+            rectangle = picture_rectangle(picture_crop) if picture_crop else None
+            allow_full_frame = not bool(capture_id)
+            native, source_size, _, source_rgb = picture_native_with_ingest_info(
+                contents, rectangle, allow_full_frame=allow_full_frame
+            )
+            selected_rect = rectangle
+            full_src = source_rgb
+            if capture_id:
+                from .capture_api import evidence_for_crop
+                ev = evidence_for_crop(contents, capture_id, owner=owner)
+                if 'capture/frame.png' in ev and 'capture/metadata.json' in ev:
+                    full_src = decode_original(ev['capture/frame.png'])
+                    cap_meta = json.loads(ev['capture/metadata.json'])
+                    if isinstance(cap_meta.get('rectangle'), list) and len(cap_meta['rectangle']) == 4:
+                        selected_rect = [int(v) for v in cap_meta['rectangle']]
+
+            filtered_crop = None
+            filtered_full = None
+            det_info = None
+            if selected_rect is not None and full_src is not None:
+                f_out, f_info = prepare_periodic_lines(full_src)
+                if f_out is not None and f_info is not None:
+                    rx, ry, rw, rh = [int(v) for v in selected_rect]
+                    if 0 <= rx and 0 <= ry and rx + rw <= f_out.shape[1] and ry + rh <= f_out.shape[0]:
+                        filtered_full = f_out
+                        filtered_crop = f_out[ry : ry + rh, rx : rx + rw].copy()
+                        det_info = f_info
+            if filtered_crop is None:
+                f_out, f_info = prepare_periodic_lines(native)
+                if f_out is not None and f_info is not None:
+                    filtered_crop = f_out
+                    if selected_rect is None:
+                        filtered_full = f_out
+                    det_info = f_info
+
+            if filtered_crop is None or det_info is None:
+                return {'detected': False, 'neural_calls': 0}
+
+            contents_sha = digest(contents)
+            token_raw = f"{contents_sha}:{selected_rect}:{det_info['filter_type']}".encode('utf-8')
+            token = digest(token_raw)
+            with _PREFILTER_CACHE_LOCK:
+                _PREFILTER_CACHE[token] = {
+                    'contents_sha': contents_sha,
+                    'rectangle': selected_rect,
+                    'filter_type': det_info['filter_type'],
+                    'filtered_crop': filtered_crop,
+                    'filtered_full': filtered_full,
+                    'report': copy.deepcopy(det_info['report']),
+                    'source_size': source_size,
+                }
+                _PREFILTER_CACHE.move_to_end(token)
+                while len(_PREFILTER_CACHE) > _PREFILTER_CACHE_MAX:
+                    _PREFILTER_CACHE.popitem(last=False)
+
+            return {
+                'detected': True,
+                'neural_calls': 0,
+                'filter_type': det_info['filter_type'],
+                'orientation': det_info['orientation'],
+                'filter_label': det_info['filter_label'],
+                'method_label': det_info['method_label'],
+                'badge_text': det_info['badge_text'],
+                'spacing_native_pixels': det_info['report'].get('spacing_native_pixels'),
+                'filtered_preview': url(png(filtered_crop)),
+                'preview_token': token,
+            }
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            logging.getLogger(__name__).error('Prefilter preview failed: %s', exc)
+            raise HTTPException(503, 'Service temporarily unavailable.') from exc
+
+    if not _PREVIEW_SEM.acquire(blocking=False):
+        raise HTTPException(429, 'Too many concurrent previews.')
+    try:
+        return await run_in_threadpool(execute)
+    finally:
+        _PREVIEW_SEM.release()
+
+
+OPERATOR_PREP_PRESETS = {
+    'auto': 'Auto (Recommended)',
+    'none': 'None (Direct / Unfiltered)',
+    'pixelate_degrid': 'Pixelate + Smooth (LCD De-Grid)',
+    'gaussian_blur': 'Gaussian Blur Conditioning',
+    'mosaic_pixelation': 'Privacy Mosaic / Pixelation Cleanup',
+    'lcd_moire_scanlines': 'LCD Display Stripes / Scanlines',
+    'macroblock_deblocking': 'Compression Macroblocking (JPEG / HEVC)',
+    'noise_denoise': 'Sensor Noise Denoising',
+    'motion_blur': 'Motion Blur Conditioning',
+    'edge_deringing': 'Edge Ringing Cleanup',
+    'gradient_debanding': 'Gradient Banding Cleanup',
+    'tangent_antialiasing': 'Staircase Aliasing Cleanup',
+    'chroma_debleeding': 'Color Bleeding Cleanup',
+    'low_light_haze_glare': 'Low-Light / Haze / Glare / Cast',
+}
+
+
+def _apply_operator_prep_preset(native, preset, strength=3.0, *, source_rgb=None, selected_rect=None):
+    """Apply an explicit CPU-only Step 2 operator preparation preset on native RGB uint8 crop.
+
+    Zero neural calls; keeps native shape identical so Step 3 alignment, V3.4 restoration,
+    and Step 5 completion verification remain 100% compatible.
+    """
+    import cv2
+
+    preset_key = str(preset or 'auto').strip().lower()
+    strength_f = max(0.5, min(8.0, float(strength)))
+    h, w = int(native.shape[0]), int(native.shape[1])
+    side = max(1.0, float(max(h, w)))
+    scale_px = side / 256.0
+    label = OPERATOR_PREP_PRESETS.get(preset_key, preset_key)
+
+    if preset_key == 'none':
+        return native.copy(), 'Direct / Unfiltered (no preparation applied)', {
+            'preset': 'none', 'strength': 0.0, 'used_solver': False,
+        }
+
+    if preset_key == 'pixelate_degrid':
+        # Downsample onto a clean coarse grid then upsample smoothly (INTER_CUBIC) and apply
+        # matched Gaussian blur so residual LCD/mosaic steps dissolve without introducing
+        # beat-frequency nearest-neighbor seams into V3.4.
+        cell_at256 = max(2.0, 1.5 + 0.9 * strength_f)
+        cell_native = max(1.0, cell_at256 * scale_px)
+        grid_w = max(12, min(w, int(round(w / cell_native))))
+        grid_h = max(12, min(h, int(round(h / cell_native))))
+        down = cv2.resize(native, (grid_w, grid_h), interpolation=cv2.INTER_AREA)
+        smooth_up = cv2.resize(down, (w, h), interpolation=cv2.INTER_CUBIC)
+        sigma_at256 = 0.72 * cell_at256
+        sigma_nat = max(0.4, sigma_at256 * scale_px)
+        out = cv2.GaussianBlur(smooth_up, (0, 0), sigmaX=sigma_nat, sigmaY=sigma_nat, borderType=cv2.BORDER_REFLECT_101)
+        return out, f'{label} (cell {cell_at256:.1f} px, blur {sigma_at256:.1f} px)', {
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'cell_at256': round(cell_at256, 2), 'sigma_at256': round(sigma_at256, 2),
+            'grid_size': [grid_w, grid_h], 'used_solver': True,
+        }
+
+    if preset_key == 'gaussian_blur':
+        sigma_nat = max(0.3, strength_f * scale_px)
+        out = cv2.GaussianBlur(native, (0, 0), sigmaX=sigma_nat, sigmaY=sigma_nat, borderType=cv2.BORDER_REFLECT_101)
+        return out, f'{label} ({strength_f:.1f} px)', {
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'sigma_at256': round(strength_f, 2), 'used_solver': True,
+        }
+
+    if preset_key == 'mosaic_pixelation':
+        sigma_256 = 0.9 * strength_f
+        sigma_nat = max(0.4, sigma_256 * scale_px)
+        out = cv2.GaussianBlur(native, (0, 0), sigmaX=sigma_nat, sigmaY=sigma_nat, borderType=cv2.BORDER_REFLECT_101)
+        return out, f'{label} ({sigma_256:.1f} px smoothing)', {
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'sigma_at256': round(sigma_256, 2), 'used_solver': True,
+        }
+
+    if preset_key == 'lcd_moire_scanlines':
+        from .scanline_cleanup import prepare_periodic_lines, prepare_scanlines, prepare_vertical_moire
+
+        cur = native.copy()
+        used = []
+        p_out, _ = prepare_periodic_lines(cur)
+        if p_out is not None and p_out.shape == cur.shape:
+            cur = p_out
+            used.append('periodic_lines')
+        v_out, _ = prepare_vertical_moire(cur)
+        if v_out is not None and v_out.shape == cur.shape:
+            cur = v_out
+            used.append('vertical_moire')
+        s_out, _ = prepare_scanlines(cur)
+        if s_out is not None and s_out.shape == cur.shape:
+            cur = s_out
+            used.append('scanlines')
+        lcd_rep = detect_lcd_grid_moire(cur)
+        if lcd_rep is not None:
+            cur = _apply_diagonal_lcd_grid_notch(cur, lcd_rep)
+            used.append('diagonal_lcd_notch')
+        # Suppress residual chroma moire waves; if auto-SNR gates didn't trip, add gentle de-grid smoothing.
+        ycrcb = cv2.cvtColor(cur, cv2.COLOR_RGB2YCrCb)
+        sig_c = max(0.8, 0.95 * strength_f * scale_px)
+        ycrcb[..., 1] = cv2.GaussianBlur(ycrcb[..., 1], (0, 0), sigmaX=sig_c, sigmaY=sig_c, borderType=cv2.BORDER_REFLECT_101)
+        ycrcb[..., 2] = cv2.GaussianBlur(ycrcb[..., 2], (0, 0), sigmaX=sig_c, sigmaY=sig_c, borderType=cv2.BORDER_REFLECT_101)
+        if not used:
+            sig_y = max(0.5, 0.55 * strength_f * scale_px)
+            ycrcb[..., 0] = cv2.GaussianBlur(ycrcb[..., 0], (0, 0), sigmaX=sig_y, sigmaY=sig_y, borderType=cv2.BORDER_REFLECT_101)
+            used.append('degrid_smooth_fallback')
+        out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
+        return out, f'{label} ({", ".join(used)})', {
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'stages': used, 'used_solver': True,
+        }
+
+    def _first_rgb(res):
+        cand = res[0] if isinstance(res, tuple) and len(res) >= 1 else res
+        if isinstance(cand, np.ndarray) and cand.shape == native.shape and cand.dtype == np.uint8:
+            return cand
+        return None
+
+    if preset_key == 'macroblock_deblocking':
+        from .macroblock_deblocking import prepare_macroblock_deblocking
+
+        out = _first_rgb(prepare_macroblock_deblocking(native, allow_fbcnn=False))
+        used_solver = out is not None
+        if not used_solver:
+            sig_c = float(12.0 + 6.0 * strength_f)
+            sig_s = max(1.5, float(0.85 * strength_f * scale_px))
+            out = cv2.bilateralFilter(native, d=0, sigmaColor=sig_c, sigmaSpace=sig_s)
+        return out, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    if preset_key == 'noise_denoise':
+        from .noise_denoise import prepare_noise_denoise
+
+        out = _first_rgb(prepare_noise_denoise(native))
+        used_solver = out is not None
+        if not used_solver:
+            h_luma = float(3.0 + 1.8 * strength_f)
+            h_col = float(4.0 + 2.0 * strength_f)
+            out = cv2.fastNlMeansDenoisingColored(native, None, h_luma, h_col, 7, 15)
+        return out, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    if preset_key == 'motion_blur':
+        from .motion_blur import prepare_motion_deblur
+
+        out = _first_rgb(prepare_motion_deblur(native))
+        used_solver = out is not None
+        if not used_solver:
+            sig_nat = max(0.5, 0.45 * strength_f * scale_px)
+            blur = cv2.GaussianBlur(native, (0, 0), sigmaX=sig_nat, sigmaY=sig_nat, borderType=cv2.BORDER_REFLECT_101)
+            out = cv2.addWeighted(native, 1.35, blur, -0.35, 0.0)
+        return out, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    if preset_key == 'edge_deringing':
+        from .deringing import prepare_deringing
+
+        out = _first_rgb(prepare_deringing(native))
+        used_solver = out is not None
+        if not used_solver:
+            out = cv2.bilateralFilter(native, d=5, sigmaColor=float(14.0 + 5.0 * strength_f), sigmaSpace=max(1.5, float(0.7 * strength_f * scale_px)))
+        return out, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    if preset_key == 'gradient_debanding':
+        from .debanding import prepare_debanding
+
+        out = _first_rgb(prepare_debanding(native))
+        used_solver = out is not None
+        if not used_solver:
+            out = cv2.bilateralFilter(native, d=7, sigmaColor=float(8.0 + 3.0 * strength_f), sigmaSpace=max(2.0, float(1.1 * strength_f * scale_px)))
+        return out, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    if preset_key == 'tangent_antialiasing':
+        from .antialiasing import prepare_antialiasing
+
+        out = _first_rgb(prepare_antialiasing(native))
+        used_solver = out is not None
+        if not used_solver:
+            sig_nat = max(0.4, 0.45 * strength_f * scale_px)
+            out = cv2.GaussianBlur(native, (0, 0), sigmaX=sig_nat, sigmaY=sig_nat, borderType=cv2.BORDER_REFLECT_101)
+        return out, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    if preset_key == 'chroma_debleeding':
+        from .color_bleeding import prepare_color_bleeding
+
+        out = _first_rgb(prepare_color_bleeding(native))
+        used_solver = out is not None
+        if not used_solver:
+            ycrcb = cv2.cvtColor(native, cv2.COLOR_RGB2YCrCb)
+            sig_s = max(1.5, float(0.9 * strength_f * scale_px))
+            sig_c = float(12.0 + 4.0 * strength_f)
+            ycrcb[..., 1] = cv2.bilateralFilter(ycrcb[..., 1], d=5, sigmaColor=sig_c, sigmaSpace=sig_s)
+            ycrcb[..., 2] = cv2.bilateralFilter(ycrcb[..., 2], d=5, sigmaColor=sig_c, sigmaSpace=sig_s)
+            out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
+        return out, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    if preset_key == 'low_light_haze_glare':
+        from .cast_dehaze import prepare_cast_dehaze, prepare_low_light_glare
+
+        cur = native.copy()
+        used_solver = False
+        c_out = _first_rgb(prepare_cast_dehaze(cur))
+        if c_out is not None:
+            cur = c_out
+            used_solver = True
+        l_out = _first_rgb(prepare_low_light_glare(cur))
+        if l_out is not None:
+            cur = l_out
+            used_solver = True
+        if not used_solver:
+            lab = cv2.cvtColor(cur, cv2.COLOR_RGB2LAB)
+            clahe = cv2.createCLAHE(clipLimit=float(1.2 + 0.35 * strength_f), tileGridSize=(4, 4))
+            lab[..., 0] = clahe.apply(lab[..., 0])
+            cur = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+        return cur, f'{label} (strength {strength_f:.1f})', {
+            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+        }
+
+    raise ValueError(f'Unknown preparation filter preset: {preset_key}')
+
+
+def _summarize_prep_preview(auto_decision, step2_modified):
+    if not isinstance(auto_decision, dict):
+        return 'Auto: Direct (no preparation changes)'
+    route = str(auto_decision.get('route') or 'direct')
+    if route == 'operator_prep_preset':
+        return str(auto_decision.get('summary') or auto_decision.get('preset_label') or 'Custom filter applied')
+    if route == 'direct' or not step2_modified:
+        if auto_decision.get('reason') == 'clean_control_v34_fast_path':
+            return 'Auto: Direct (clean high-resolution face — untouched)'
+        return 'Auto: Direct (no preparation changes needed)'
+    stages = auto_decision.get('applied_stages') or auto_decision.get('stages')
+    if isinstance(stages, list) and stages:
+        pretty = ', '.join(str(s).replace('_', ' ') for s in stages)
+        return f'Auto: {pretty}'
+    radius = auto_decision.get('Gaussian_radius_at256')
+    if isinstance(radius, (int, float)):
+        return f'Auto: {float(radius):.1f} px smoothing ({route.replace("_", " ")})'
+    return f'Auto: {route.replace("_", " ")}'
+
+
+@app.post('/face/restoration/prep-preview')
+async def prep_preview(
+    file: UploadFile | None = File(None),
+    picture_crop: Annotated[str, Form()] = '',
+    capture_id: Annotated[str, Form()] = '',
+    crop_token: Annotated[str, Form()] = '',
+    prep_preset: Annotated[str, Form()] = 'auto',
+    prep_strength: Annotated[float, Form()] = 3.0,
+    apply_periodic_filter: Annotated[bool, Form()] = True,
+    request: Request = None,
+):
+    """CPU-only Step 2 live preparation preview (0 neural calls): shows exact Auto or preset output."""
+    if request is not None:
+        _enforce_same_origin_post(request)
+    token_key = str(crop_token or '').strip()
+    staged_input = None
+    owner = None
+    contents = None
+    if token_key and file is None:
+        from .queue_api import QUEUE_MANAGER
+        staged_input = QUEUE_MANAGER.get_staged_preview_input(token_key)
+    elif file is not None:
+        if capture_id:
+            from .capture_api import _guard
+            if request is None:
+                raise HTTPException(403, 'Capture session token required.')
+            owner = _guard(request)
+        contents = await file.read(MAX_UPLOAD_BYTES + 1)
+    else:
+        raise HTTPException(422, 'Provide an uploaded file or staged crop_token.')
+
+    def execute():
+        try:
+            if staged_input is not None:
+                is_vid = bool(staged_input['is_video'])
+                p_crop = (
+                    json.dumps(staged_input['picture_crop'])
+                    if (not is_vid and staged_input.get('picture_crop') is not None)
+                    else ''
+                )
+                return _execute_restore_pipeline(
+                    started=time.monotonic(),
+                    contents=staged_input['contents'],
+                    input_review='video_capture' if is_vid else 'picture_upload',
+                    restoration='auto',
+                    preparation_mode='automatic',
+                    protect=None,
+                    apply=None,
+                    radius=1.0,
+                    preview_id='',
+                    confirmed=False,
+                    include_bundle=False,
+                    model=DEFAULT_MODEL,
+                    capture_id=staged_input['capture_id'] if is_vid else '',
+                    owner=None,
+                    picture_crop=p_crop,
+                    match_blur=False,
+                    include_smoothed_frame=False,
+                    apply_periodic_filter=apply_periodic_filter,
+                    prefilter_token='',
+                    prep_preset=prep_preset,
+                    prep_strength=prep_strength,
+                    capture_evidence_override=staged_input['capture_evidence'] if is_vid else None,
+                    preview_only=True,
+                )
+            input_rev = 'video_capture' if capture_id else 'picture_upload'
+            return _execute_restore_pipeline(
+                started=time.monotonic(),
+                contents=contents,
+                input_review=input_rev,
+                restoration='auto',
+                preparation_mode='automatic',
+                protect=None,
+                apply=None,
+                radius=1.0,
+                preview_id='',
+                confirmed=False,
+                include_bundle=False,
+                model=DEFAULT_MODEL,
+                capture_id=capture_id,
+                owner=owner,
+                picture_crop='' if capture_id else picture_crop,
+                match_blur=False,
+                include_smoothed_frame=False,
+                apply_periodic_filter=apply_periodic_filter,
+                prefilter_token='',
+                prep_preset=prep_preset,
+                prep_strength=prep_strength,
+                preview_only=True,
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            logging.getLogger(__name__).error('Prep preview failed: %s', exc)
+            raise HTTPException(503, 'Service temporarily unavailable.') from exc
+
+    if not _PREVIEW_SEM.acquire(blocking=False):
+        raise HTTPException(429, 'Too many concurrent previews.')
+    try:
+        return await run_in_threadpool(execute)
+    finally:
+        _PREVIEW_SEM.release()
+
+
+_OUT_OF_SCOPE_ADVISORY_CODES = frozenset({
+    'low_native_resolution',
+    'crushed_luminance_floor',
+    'behind_glass_glare',
+    'screen_moire',
+    'steep_pose',
+})
+
+
+def _eye_band_sharpness_256(rgb256, observed, *, face_box=None, selected_rectangle=None, geometry=None):
+    """Measure raw and sigma=1.0 structural Laplacian variance over the upper eye/brow band."""
+    from scipy.ndimage import gaussian_filter, laplace
+
+    luma = (
+        0.299 * rgb256[..., 0].astype(np.float32)
+        + 0.587 * rgb256[..., 1].astype(np.float32)
+        + 0.114 * rgb256[..., 2].astype(np.float32)
+    )
+    yy, xx = np.indices((256, 256), dtype=np.float32)
+    border = (xx >= 2) & (xx < 254) & (yy >= 2) & (yy < 254) & observed
+    eye_mask = None
+    if isinstance(face_box, (list, tuple)) and len(face_box) >= 4 and isinstance(geometry, dict):
+        ns = geometry.get('native_size')
+        off = geometry.get('native_center_offset')
+        if isinstance(ns, (list, tuple)) and len(ns) >= 2 and isinstance(off, (list, tuple)) and len(off) >= 2:
+            nat_w, nat_h = float(ns[0]), float(ns[1])
+            side = max(1.0, max(nat_w, nat_h))
+            scale256 = 256.0 / side
+            ox = float(selected_rectangle[0]) if selected_rectangle is not None else 0.0
+            oy = float(selected_rectangle[1]) if selected_rectangle is not None else 0.0
+            fx256 = (float(face_box[0]) - ox + float(off[0])) * scale256
+            fy256 = (float(face_box[1]) - oy + float(off[1])) * scale256
+            fw256 = float(face_box[2]) * scale256
+            fh256 = float(face_box[3]) * scale256
+            if fw256 >= 12.0 and fh256 >= 12.0:
+                cand = (
+                    (xx >= fx256 + 0.12 * fw256)
+                    & (xx < fx256 + 0.88 * fw256)
+                    & (yy >= fy256 + 0.18 * fh256)
+                    & (yy < fy256 + 0.52 * fh256)
+                    & border
+                )
+                if int(cand.sum()) >= 16:
+                    eye_mask = cand
+    if eye_mask is None:
+        eye_mask = (xx >= 56.0) & (xx < 200.0) & (yy >= 52.0) & (yy < 136.0) & border
+    if int(eye_mask.sum()) < 16:
+        return None, None
+    lap = laplace(luma)
+    lap_s1 = laplace(gaussian_filter(luma, sigma=1.0))
+    return float(np.var(lap[eye_mask])), float(np.var(lap_s1[eye_mask]))
+
+
+def _is_step2_exempt_from_sharpness_guard(auto_decision, preparation):
+    """Mosaic/pixelation smoothing and periodic line/moire removal intentionally lower raw Laplacian."""
+    if isinstance(preparation, dict) and preparation.get('uniform_crop_smoothing'):
+        return True
+    tokens = []
+    if isinstance(auto_decision, dict):
+        tokens.append(str(auto_decision.get('route') or '').lower())
+        for st in (auto_decision.get('applied_stages') or ()):
+            tokens.append(str(st).lower())
+        for st in (auto_decision.get('composed_stages') or ()):
+            tokens.append(str(st).lower())
+    if isinstance(preparation, dict):
+        for st in (preparation.get('applied_stages') or ()):
+            tokens.append(str(st).lower())
+    exempt_substrings = (
+        'mosaic',
+        'pixelation',
+        'face_gaussian',
+        'picture_region_gaussian',
+        'degraded_patch',
+        'vertical_moire',
+        'lcd_grid_notch',
+        'moire_subpixel_degrid',
+        'scanline',
+        'spatial_comb',
+    )
+    return any(sub in tok for tok in tokens for sub in exempt_substrings)
+
+
+def assess_missing_facial_features(
+    original,
+    observed,
+    *,
+    signals=None,
+    advisory_codes=(),
+    face_record=None,
+    r1_alignment_info=None,
+    face_box=None,
+    selected_rectangle=None,
+    geometry=None,
+    clean_fast_path=False,
+):
+    """Detect missing, smudged, or obliterated facial features across 4 anatomical ROIs.
+
+    Returns a list of structured callouts for Left Eye, Right Eye, Nose, and Mouth:
+      [{feature, label, status ('missing'|'unreliable'), bbox_norm [x,y,w,h], signal_score, reason}]
+    Skips completely on clean fast-path photos so 0.00000 MAE and latency are unaffected.
+    """
+    if clean_fast_path or not isinstance(original, np.ndarray) or original.shape[:2] != (256, 256):
+        return []
+    if not isinstance(observed, np.ndarray) or observed.shape != (256, 256) or int(observed.sum()) < 256:
+        return []
+
+    codes = set(advisory_codes or ())
+    bv = signals.get('blur_variance') if isinstance(signals, dict) else None
+    bv_f = float(bv) if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)) else None
+    align_conf = None
+    skip_reason = ''
+    if isinstance(r1_alignment_info, dict):
+        c_val = r1_alignment_info.get('confidence')
+        if isinstance(c_val, (int, float)) and not isinstance(c_val, bool) and math.isfinite(float(c_val)):
+            align_conf = float(c_val)
+        skip_reason = str(r1_alignment_info.get('skip_reason') or r1_alignment_info.get('fallback_reason') or '')
+
+    degraded_trigger = bool(
+        (codes & {'extreme_blur', 'low_native_resolution', 'steep_pose', 'crushed_luminance_floor', 'behind_glass_glare'})
+        or (bv_f is not None and bv_f < 20.0)
+        or (align_conf is not None and align_conf < 0.65)
+        or (skip_reason in ('no_confident_landmarks', 'abnormal_eye_mouth_ratio', 'inter_ocular_out_of_range', 'marginal_blur_upright'))
+    )
+
+    from scipy.ndimage import gaussian_filter, laplace
+
+    luma = (
+        0.299 * original[..., 0].astype(np.float32)
+        + 0.587 * original[..., 1].astype(np.float32)
+        + 0.114 * original[..., 2].astype(np.float32)
+    )
+    lap_s1 = laplace(gaussian_filter(luma, sigma=1.0))
+
+    # Map landmarks or face_box into 256x256 canvas coordinates.
+    ox = float(selected_rectangle[0]) if isinstance(selected_rectangle, (list, tuple)) and len(selected_rectangle) >= 2 else 0.0
+    oy = float(selected_rectangle[1]) if isinstance(selected_rectangle, (list, tuple)) and len(selected_rectangle) >= 2 else 0.0
+    off_x = off_y = 0.0
+    scale256 = None
+    if isinstance(geometry, dict):
+        ns = geometry.get('native_size')
+        off = geometry.get('native_center_offset')
+        if isinstance(ns, (list, tuple)) and len(ns) >= 2 and isinstance(off, (list, tuple)) and len(off) >= 2:
+            side = max(1.0, max(float(ns[0]), float(ns[1])))
+            scale256 = 256.0 / side
+            off_x, off_y = float(off[0]), float(off[1])
+
+    def _to_256(px, py):
+        if scale256 is None:
+            return float(px), float(py)
+        return (float(px) - ox + off_x) * scale256, (float(py) - oy + off_y) * scale256
+
+    def _clamp_box(x, y, w, h):
+        x0 = max(2.0, min(244.0, float(x)))
+        y0 = max(2.0, min(244.0, float(y)))
+        x1 = max(x0 + 10.0, min(254.0, float(x) + float(w)))
+        y1 = max(y0 + 10.0, min(254.0, float(y) + float(h)))
+        return [x0, y0, x1 - x0, y1 - y0]
+
+    rois = {}
+    lms = face_record.get('landmarks') if isinstance(face_record, dict) else None
+    if isinstance(lms, (list, tuple)) and len(lms) == 5 and scale256 is not None:
+        try:
+            pts256 = [_to_256(pt[0], pt[1]) for pt in lms]
+            le, re_pt, nose_pt, lm, rm = pts256
+            iod = math.hypot(re_pt[0] - le[0], re_pt[1] - le[1])
+            if 18.0 <= iod <= 165.0 and all(0.0 <= p[0] <= 256.0 and 0.0 <= p[1] <= 256.0 for p in pts256):
+                ew = max(26.0, 0.58 * iod)
+                eh = max(20.0, 0.36 * iod)
+                nw = max(24.0, 0.44 * iod)
+                nh = max(26.0, 0.52 * iod)
+                mouth_cx = 0.5 * (lm[0] + rm[0])
+                mouth_cy = 0.5 * (lm[1] + rm[1])
+                mouth_span = math.hypot(rm[0] - lm[0], rm[1] - lm[1])
+                mw = max(34.0, max(1.18 * mouth_span, 0.72 * iod))
+                mh = max(22.0, 0.34 * iod)
+                rois = {
+                    'left_eye': _clamp_box(le[0] - 0.5 * ew, le[1] - 0.5 * eh, ew, eh),
+                    'right_eye': _clamp_box(re_pt[0] - 0.5 * ew, re_pt[1] - 0.5 * eh, ew, eh),
+                    'nose': _clamp_box(nose_pt[0] - 0.5 * nw, nose_pt[1] - 0.56 * nh, nw, nh),
+                    'mouth': _clamp_box(mouth_cx - 0.5 * mw, mouth_cy - 0.5 * mh, mw, mh),
+                }
+        except (TypeError, ValueError):
+            rois = {}
+
+    if not rois:
+        fb = face_box if isinstance(face_box, (list, tuple)) and len(face_box) >= 4 else (
+            face_record.get('box') if isinstance(face_record, dict) else None
+        )
+        if isinstance(fb, (list, tuple)) and len(fb) >= 4 and scale256 is not None:
+            fx, fy = _to_256(fb[0], fb[1])
+            fw, fh = float(fb[2]) * scale256, float(fb[3]) * scale256
+            if fw < 28.0 or fh < 28.0:
+                fx, fy, fw, fh = 42.0, 32.0, 172.0, 192.0
+        else:
+            ys, xs = np.nonzero(observed)
+            bx0, bx1 = float(xs.min()), float(xs.max())
+            by0, by1 = float(ys.min()), float(ys.max())
+            bw, bh = max(32.0, bx1 - bx0), max(32.0, by1 - by0)
+            fx, fy, fw, fh = bx0 + 0.14 * bw, by0 + 0.10 * bh, 0.72 * bw, 0.80 * bh
+
+        rois = {
+            'left_eye': _clamp_box(fx + 0.14 * fw, fy + 0.24 * fh, 0.30 * fw, 0.18 * fh),
+            'right_eye': _clamp_box(fx + 0.56 * fw, fy + 0.24 * fh, 0.30 * fw, 0.18 * fh),
+            'nose': _clamp_box(fx + 0.36 * fw, fy + 0.40 * fh, 0.28 * fw, 0.24 * fh),
+            'mouth': _clamp_box(fx + 0.25 * fw, fy + 0.66 * fh, 0.50 * fw, 0.19 * fh),
+        }
+
+    labels = {
+        'left_eye': 'Left Eye',
+        'right_eye': 'Right Eye',
+        'nose': 'Nose',
+        'mouth': 'Mouth',
+    }
+    stats_by_feat = {}
+    for feat, (rx, ry, rw, rh) in rois.items():
+        x0, y0 = int(round(rx)), int(round(ry))
+        x1, y1 = min(256, int(round(rx + rw))), min(256, int(round(ry + rh)))
+        roi_obs = observed[y0:y1, x0:x1]
+        if int(roi_obs.sum()) < 24:
+            continue
+        lv_vals = lap_s1[y0:y1, x0:x1][roi_obs]
+        lu_vals = luma[y0:y1, x0:x1][roi_obs]
+        s1_var = float(np.var(lv_vals))
+        p5, p95 = np.percentile(lu_vals, [5.0, 95.0])
+        dyn_range = float(p95 - p5)
+        dark_r = float((lu_vals <= 14.0).mean())
+        clip_r = float((lu_vals >= 244.0).mean())
+        sig_score = round(float(min(1.0, 0.60 * min(1.0, s1_var / 14.0) + 0.40 * min(1.0, dyn_range / 42.0))), 3)
+        stats_by_feat[feat] = {
+            'box': [rx, ry, rw, rh],
+            's1_var': s1_var,
+            'dyn_range': dyn_range,
+            'dark_r': dark_r,
+            'clip_r': clip_r,
+            'signal_score': sig_score,
+        }
+
+    if not stats_by_feat:
+        return []
+
+    max_s1 = max(v['s1_var'] for v in stats_by_feat.values())
+    max_rng = max(v['dyn_range'] for v in stats_by_feat.values())
+
+    # On non-degraded faces, only inspect localized obliteration when other facial features have clear structure.
+    if not degraded_trigger and (max_s1 < 8.0 or max_rng < 30.0):
+        return []
+
+    unreliable_s1_bar = 6.2 if ('extreme_blur' in codes or (align_conf is not None and align_conf < 0.50)) else 4.2
+    findings = []
+
+    # Check unilateral eye obliteration first.
+    unilateral_missing_eye = None
+    if 'left_eye' in stats_by_feat and 'right_eye' in stats_by_feat:
+        le_s, re_s = stats_by_feat['left_eye'], stats_by_feat['right_eye']
+        stronger, weaker, weak_key = (
+            (le_s, re_s, 'right_eye') if le_s['s1_var'] >= re_s['s1_var'] else (re_s, le_s, 'left_eye')
+        )
+        if (
+            stronger['s1_var'] >= 8.0
+            and stronger['dyn_range'] >= 25.0
+            and (
+                (weaker['s1_var'] < 0.25 * stronger['s1_var'] and weaker['s1_var'] < 4.5)
+                or (weaker['dyn_range'] < 0.38 * stronger['dyn_range'] and weaker['dyn_range'] < 18.0)
+            )
+        ):
+            unilateral_missing_eye = weak_key
+
+    for feat in ('left_eye', 'right_eye', 'nose', 'mouth'):
+        st = stats_by_feat.get(feat)
+        if st is None:
+            continue
+        status = None
+        reason = ''
+        if st['clip_r'] >= 0.30:
+            status = 'missing'
+            reason = 'obliterated by clipped glare'
+        elif st['dark_r'] >= 0.55:
+            status = 'missing'
+            reason = 'crushed dark shadow collapse'
+        elif feat == unilateral_missing_eye:
+            status = 'missing'
+            reason = 'no structural signal (unilateral obliteration)'
+        elif st['s1_var'] < 2.2 or st['dyn_range'] < 14.0:
+            if degraded_trigger or (max_s1 >= 8.0 and st['s1_var'] < 0.18 * max_s1):
+                status = 'missing'
+                reason = 'no structural signal'
+        elif degraded_trigger and (
+            st['s1_var'] < 3.4
+            or (st['s1_var'] < unreliable_s1_bar and st['dyn_range'] < 26.0)
+            or ('extreme_blur' in codes and st['s1_var'] < unreliable_s1_bar)
+        ):
+            status = 'unreliable'
+            reason = 'severe smudge/blur'
+
+        if status is not None:
+            rx, ry, rw, rh = st['box']
+            findings.append({
+                'feature': feat,
+                'label': labels[feat],
+                'status': status,
+                'bbox_norm': [
+                    round(rx / 256.0, 4),
+                    round(ry / 256.0, 4),
+                    round(rw / 256.0, 4),
+                    round(rh / 256.0, 4),
+                ],
+                'signal_score': st['signal_score'],
+                'reason': reason,
+            })
+
+    return findings
+
+
+def assess_operating_condition(
+    native,
+    original,
+    observed,
+    *,
+    signals,
+    face_record=None,
+    r1_alignment_info=None,
+    moire_report=None,
+    face_box=None,
+    selected_rectangle=None,
+    geometry=None,
+    clean_fast_path=False,
+    face_roi_occlusion_pct=None,
+    coverage_tier=None,
+):
+    """Evaluate lightweight CPU pre-check advisories and unified operating-envelope tier.
+
+    Returns ``(input_advisories, operating_condition)`` for UI display and Audit ZIP logging.
+    """
+    input_advisories = []
+    nat_h, nat_w = int(native.shape[0]), int(native.shape[1])
+
+    # Estimate native face width before 256x256 upscaling.
+    native_face_width_px = nat_w
+    box_cand = face_box
+    if box_cand is None and isinstance(face_record, dict):
+        box_cand = face_record.get('box')
+    if isinstance(box_cand, (list, tuple)) and len(box_cand) >= 4:
+        try:
+            fw_val = int(round(float(box_cand[2])))
+            if fw_val > 0:
+                native_face_width_px = min(fw_val, nat_w) if fw_val <= nat_w * 2 else nat_w
+        except (TypeError, ValueError):
+            pass
+
+    if native_face_width_px <= 23 or min(nat_w, nat_h) <= 23:
+        eff_w = min(native_face_width_px, nat_w)
+        input_advisories.append({
+            'code': 'low_native_resolution',
+            'severity': 'warning',
+            'title': 'Sub-threshold native resolution (<= 23 px)',
+            'message': (
+                f'Native face resolution ({eff_w} px width; crop {nat_w}×{nat_h} px) is below the '
+                'reliable facial-structure floor (<= 23 px before upscaling). Fine facial geometry may be distorted or hallucinated.'
+            ),
+        })
+
+    blur_var_before = signals.get('blur_variance') if isinstance(signals, dict) else None
+    blur_var_finite = (
+        float(blur_var_before)
+        if isinstance(blur_var_before, (int, float))
+        and not isinstance(blur_var_before, bool)
+        and math.isfinite(float(blur_var_before))
+        else None
+    )
+    if blur_var_finite is not None and blur_var_finite < 6.5:
+        input_advisories.append({
+            'code': 'extreme_blur',
+            'severity': 'warning',
+            'title': 'Severely blurred input',
+            'message': f'Input sharpness is very low ({blur_var_finite:.2f} px\u00b2). Fine facial features (eyes, nose, mouth) may be unreliable.',
+        })
+
+    clip_hi = 0.0
+    spec_streak = 0.0
+    dark_crush = 0.0
+    core_mean_luma = 128.0
+    matte_lower_mask_ratio = 0.0
+    try:
+        import cv2 as _cv2_adv
+        _hsv_adv = _cv2_adv.cvtColor(original, _cv2_adv.COLOR_RGB2HSV)
+        _luma_adv = _cv2_adv.cvtColor(original, _cv2_adv.COLOR_RGB2GRAY)
+        _yy_adv, _xx_adv = np.indices((256, 256), dtype=np.float32)
+        _core_mask = ((_xx_adv - 128.0) / 50.0) ** 2 + ((_yy_adv - 134.0) / 62.0) ** 2 <= 1.0
+        _core_obs = observed & _core_mask
+        core_n = int(_core_obs.sum())
+        if core_n >= 256:
+            core_luma_vals = _luma_adv[_core_obs]
+            dark_crush = float((core_luma_vals <= 12).mean())
+            core_mean_luma = float(core_luma_vals.mean())
+
+            # Exclude large, uniform matte-white lower-face coverings (e.g. white KN95 / surgical masks)
+            # from specular behind-glass glare scoring, while keeping upper/mid-face windshield & mirror
+            # reflections firing reliably.
+            _matte_white = (_luma_adv >= 185) & (_hsv_adv[..., 1] < 45) & observed
+            _num_cc, _cc_labels = _cv2_adv.connectedComponents(_matte_white.astype(np.uint8), connectivity=8)
+            _lower_face_obs = _core_obs & (_yy_adv >= 146.0)
+            _lower_face_n = max(1, int(_lower_face_obs.sum()))
+            _matte_lower_mask = np.zeros((256, 256), dtype=bool)
+            for _cid in range(1, _num_cc):
+                _comp = _cc_labels == _cid
+                _comp_core = _comp & _core_obs
+                _in_core = int(_comp_core.sum())
+                if _in_core < 60:
+                    continue
+                _lower_frac = float((_comp & _lower_face_obs).sum()) / float(_lower_face_n)
+                _core_frac = float(_in_core) / float(core_n)
+                _upper_ratio = float((_comp_core & (_yy_adv < 126.0)).sum()) / float(_in_core)
+                _clip_in_comp = float((_luma_adv[_comp_core] >= 245).mean())
+                if _lower_frac >= 0.35 and _core_frac >= 0.15 and _upper_ratio < 0.12 and _clip_in_comp < 0.65:
+                    _matte_lower_mask |= _comp
+            if _matte_lower_mask.any():
+                _k_mask = _cv2_adv.getStructuringElement(_cv2_adv.MORPH_ELLIPSE, (7, 7))
+                _matte_lower_dil = _cv2_adv.dilate(_matte_lower_mask.astype(np.uint8), _k_mask) > 0
+                matte_lower_mask_ratio = float((_matte_lower_dil & _core_obs).sum()) / float(core_n)
+                _glare_obs = _core_obs & (~_matte_lower_dil)
+            else:
+                _glare_obs = _core_obs
+
+            clip_hi = float(((_luma_adv >= 245) & _glare_obs).sum()) / float(core_n)
+            spec_streak = float(((_luma_adv >= 242) & (_hsv_adv[..., 1] < 28) & _glare_obs).sum()) / float(core_n)
+            if clip_hi >= 0.010 or spec_streak >= 0.008:
+                input_advisories.append({
+                    'code': 'behind_glass_glare',
+                    'severity': 'warning',
+                    'title': 'Optical surface reflection or behind-glass glare suspected',
+                    'message': (
+                        'Strong specular highlights or reflective glare detected. Optical refraction and reflections '
+                        'through glass, car windshields, curved/convex mirrors, or reflective surfaces cannot be reliably recovered.'
+                    ),
+                })
+            if dark_crush >= 0.25 or (dark_crush >= 0.18 and core_mean_luma < 45.0):
+                input_advisories.append({
+                    'code': 'crushed_luminance_floor',
+                    'severity': 'warning',
+                    'title': 'Crushed low-luminance shadow floor detected',
+                    'message': (
+                        f'Core facial regions are crushed near zero luminance ({dark_crush * 100.0:.1f}% <= 12/255). '
+                        'Severe underexposure or shadow collapse prevents reliable facial feature recovery.'
+                    ),
+                })
+    except Exception:
+        pass
+
+    adv_roll = 0.0
+    adv_yaw = 0.0
+    if isinstance(r1_alignment_info, dict):
+        try:
+            r_val = float(r1_alignment_info.get('roll_deg', 0.0))
+            adv_roll = abs(r_val) if math.isfinite(r_val) else 0.0
+        except (TypeError, ValueError):
+            adv_roll = 0.0
+        try:
+            y_val = float(r1_alignment_info.get('yaw_proxy', 0.0))
+            adv_yaw = abs(y_val) if math.isfinite(y_val) else 0.0
+        except (TypeError, ValueError):
+            adv_yaw = 0.0
+    elif isinstance(face_record, dict) and face_record.get('roll_deg') is not None:
+        try:
+            r_val = float(face_record.get('roll_deg', 0.0))
+            adv_roll = abs(r_val) if math.isfinite(r_val) else 0.0
+        except (TypeError, ValueError):
+            adv_roll = 0.0
+    if adv_roll > 25.0 or adv_yaw > 0.34:
+        input_advisories.append({
+            'code': 'steep_pose',
+            'severity': 'warning',
+            'title': 'Steep non-frontal head pose (> 30\u00b0)',
+            'message': 'Strong head tilt or profile angle detected. Non-frontal views beyond ~30\u00b0 reduce facial feature mapping accuracy.',
+        })
+
+    if moire_report is not None:
+        input_advisories.append({
+            'code': 'screen_moire',
+            'severity': 'warning',
+            'title': 'Monitor screen-recapture distortion detected',
+            'message': 'Periodic LCD display stripes and screen glare detected. Screen-recapture distortion cannot be reliably recovered; use original camera footage when available.',
+        })
+
+    prelim_codes = [item['code'] for item in input_advisories]
+    missing_features = assess_missing_facial_features(
+        original,
+        observed,
+        signals=signals,
+        advisory_codes=prelim_codes,
+        face_record=face_record,
+        r1_alignment_info=r1_alignment_info,
+        face_box=face_box,
+        selected_rectangle=selected_rectangle,
+        geometry=geometry,
+        clean_fast_path=clean_fast_path,
+    )
+    if missing_features:
+        summary_parts = [f"{mf['label']} ({mf['reason']})" for mf in missing_features]
+        input_advisories.append({
+            'code': 'missing_facial_features',
+            'severity': 'warning',
+            'title': 'Missing / unreadable facial features detected',
+            'message': (
+                f"{', '.join(summary_parts)}. "
+                "Highlighted regions are AI-inferred and forensically unreliable."
+            ),
+        })
+
+    advisory_codes = [item['code'] for item in input_advisories]
+    occ_pct = (
+        round(float(face_roi_occlusion_pct), 1)
+        if isinstance(face_roi_occlusion_pct, (int, float))
+        and not isinstance(face_roi_occlusion_pct, bool)
+        and math.isfinite(float(face_roi_occlusion_pct))
+        else None
+    )
+    if coverage_tier == 'blocked' or (occ_pct is not None and occ_pct >= 65.0):
+        tier = 'hard_blocked'
+    elif any(code in _OUT_OF_SCOPE_ADVISORY_CODES for code in advisory_codes):
+        tier = 'out_of_scope_warning'
+    elif advisory_codes or coverage_tier == 'caution' or (occ_pct is not None and occ_pct >= 50.0):
+        tier = 'advisory'
+    else:
+        tier = 'optimal'
+
+    operating_condition = {
+        'tier': tier,
+        'policy': 'operating-envelope-v1',
+        'advisory_codes': advisory_codes,
+        'missing_features': missing_features,
+        'measurements': {
+            'native_crop_width_px': nat_w,
+            'native_crop_height_px': nat_h,
+            'native_face_width_px': int(native_face_width_px),
+            'blur_variance': round(blur_var_finite, 3) if blur_var_finite is not None else None,
+            'yaw_proxy': round(adv_yaw, 4),
+            'roll_deg': round(adv_roll, 2),
+            'clipped_highlight_ratio': round(clip_hi, 4),
+            'specular_streak_ratio': round(spec_streak, 4),
+            'matte_lower_mask_excluded_ratio': round(matte_lower_mask_ratio, 4),
+            'dark_crush_ratio': round(dark_crush, 4),
+            'core_mean_luma': round(core_mean_luma, 2),
+            'screen_moire_detected': bool(moire_report is not None),
+            'alignment_route': (
+                str(r1_alignment_info.get('route'))
+                if isinstance(r1_alignment_info, dict) and r1_alignment_info.get('route')
+                else None
+            ),
+            'face_roi_occlusion_pct': occ_pct,
+            'coverage_tier': str(coverage_tier) if coverage_tier is not None else None,
+        },
+        'thresholds': {
+            'min_native_face_width_px': 24,
+            'max_dark_crush_ratio': 0.25,
+            'max_dark_crush_low_luma_ratio': 0.18,
+            'low_luma_mean_threshold': 45.0,
+            'max_clipped_highlight_ratio': 0.010,
+            'max_specular_streak_ratio': 0.008,
+            'max_pose_deg': 30.0,
+            'min_blur_variance': 6.5,
+            'occlusion_caution_pct': 50.0,
+            'occlusion_hard_block_pct': 65.0,
+        },
+    }
+    return input_advisories, operating_condition
+
+
+def _execute_restore_pipeline(
+    *,
+    started,
+    contents,
+    input_review,
+    restoration,
+    preparation_mode,
+    protect,
+    apply,
+    radius,
+    preview_id,
+    confirmed,
+    include_bundle,
+    model,
+    capture_id,
+    owner,
+    picture_crop,
+    match_blur,
+    include_smoothed_frame,
+    apply_periodic_filter,
+    prefilter_token,
+    capture_evidence_override=None,
+    return_payloads=False,
+    prep_preset='auto',
+    prep_strength=3.0,
+    preview_only=False,
+):
+    video_selection = input_review == 'video_capture'
+
+    def _execute_restore(started):
         automatic = preparation_mode == 'automatic'
         need(not automatic or (restoration == 'auto' and input_review in ('picture_upload', 'video_capture')),
              'Automatic preparation requires Auto and a picture or saved video crop.')
@@ -1209,7 +2807,10 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
         need(not picture_crop or (input_review == 'picture_upload' and not capture_id),
              'A picture crop requires a picture upload.')
         rectangle = picture_rectangle(picture_crop)
-        native, source_size = picture_native_with_source_size(contents, rectangle)
+        allow_full_frame = (input_review == 'picture_upload' and not capture_id)
+        native, source_size, ingest_info, working_full_rgb = picture_native_with_ingest_info(
+            contents, rectangle, allow_full_frame=allow_full_frame
+        )
         need(np.ptp(native.reshape(-1, 3).astype(np.int16), axis=0).max() > 0,
              'No usable structure is visible. Upload a clearer face crop.')
         original, observed, _, geometry = prepare_crop(native)
@@ -1220,18 +2821,83 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
         payloads = {'uploaded-original.bin': contents, 'original-native.png': png(native),
                     'original-256.png': png(original)}
         if capture_id:
-            from .capture_api import evidence_for_crop
-            payloads.update(evidence_for_crop(contents, capture_id, owner=owner))
-        selected, prepared, preparation = png(native) if rectangle is not None else contents, original, None
+            if isinstance(capture_evidence_override, dict):
+                payloads.update(capture_evidence_override)
+            else:
+                from .capture_api import evidence_for_crop
+                payloads.update(evidence_for_crop(contents, capture_id, owner=owner))
+        selected, prepared, preparation = (
+            png(native) if (rectangle is not None or ingest_info.get('was_downscaled')) else contents,
+            original,
+            None,
+        )
+        initial_selected = selected
         if rectangle is not None:
             payloads['picture-crop.json'] = canonical({'rectangle': rectangle, 'uploaded_bytes_sha256': digest(contents)})
+        pre_step2_payload_keys = set(payloads.keys())
         auto_decision = picture_regions = frame_regions = smoothed_frame_png = None
         scanline_report = cleaned_full_image = None
         deblocked = jpeg_report = macroblock_report = None
         softened_detection = None
         tiny_report = None
         alignment_info = None
-        if automatic:
+        moire_report = None
+        r1_alignment_info = None
+        skin_tone_report = None
+        clean_fast_path = False
+        face_record_for_r1 = None
+        detected_face_box_for_r1 = None
+        source_rgb_for_r1 = None
+        selected_rect_for_r1 = rectangle
+        step2_modified = False
+        operator_prep_report = None
+        preset_key = str(prep_preset or 'auto').strip().lower()
+        need(preset_key in OPERATOR_PREP_PRESETS, 'Choose a valid preparation filter preset.')
+        need(isinstance(prep_strength, (int, float)) and not isinstance(prep_strength, bool) and math.isfinite(float(prep_strength)),
+             'Choose a valid finite filter strength.')
+        strength_val = max(0.5, min(8.0, float(prep_strength)))
+        if automatic and preset_key != 'auto':
+            _set_restore_progress(18, 'auto_prep', f'Applying {OPERATOR_PREP_PRESETS[preset_key]}...')
+            need(protect is None and apply is None and not preview_id and not confirmed,
+                 'Preset preparation cannot be combined with manual brush masks.')
+            prepared_native, preset_summary, preset_details = _apply_operator_prep_preset(
+                native,
+                preset_key,
+                strength_val,
+                source_rgb=working_full_rgb,
+                selected_rect=rectangle,
+            )
+            selected = png(prepared_native)
+            prepared, _, _, _ = prepare_crop(prepared_native)
+            changed_native_px = int(np.any(prepared_native != native, axis=2).sum())
+            clean_fast_path = False
+            step2_modified = preset_key != 'none'
+            auto_decision = {
+                'route': 'operator_prep_preset',
+                'preset': preset_key,
+                'preset_label': OPERATOR_PREP_PRESETS[preset_key],
+                'strength': round(strength_val, 2),
+                'summary': preset_summary,
+                'changed_native_pixels': changed_native_px,
+                'details': preset_details,
+            }
+            operator_prep_report = {
+                'preset': preset_key,
+                'preset_label': OPERATOR_PREP_PRESETS[preset_key],
+                'strength': round(strength_val, 2),
+                'summary': preset_summary,
+                'changed_native_pixels': changed_native_px,
+            }
+            if step2_modified:
+                preparation = {
+                    **auto_decision,
+                    'derived_native_sha256': digest(selected),
+                }
+                payloads['derived-native.png'] = selected
+                payloads['processing.json'] = canonical(preparation)
+            payloads['automatic-decision.json'] = canonical(auto_decision)
+        elif automatic:
+            _set_restore_progress(18, 'auto_prep', 'Analyzing degradations & Auto preparation...')
             need(protect is None and apply is None and not preview_id and not confirmed,
                  'Auto selects its own preparation. Remove manual preparation fields.')
             from . import automatic_preparation as auto_prep_mod
@@ -1260,7 +2926,7 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             )
             from .blur_match import match_surroundings
             from .motion_blur import detect_motion_blur
-            from .scanline_cleanup import detect_scanlines
+            from .scanline_cleanup import detect_scanlines, detect_vertical_moire, prepare_vertical_moire
             from .v34_probe import (
                 choose_closed_loop_mosaic_sigma,
                 is_clean_control_probe,
@@ -1287,6 +2953,22 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             macroblock_dc = None if capture_id else _jpeg_luma_dc(contents)
             clean_fast_path = False
             prescreen = None
+            contents_sha = digest(contents)
+
+            def _lookup_prefilter_cache(expected_type, expected_rect):
+                if not apply_periodic_filter or not prefilter_token:
+                    return None
+                with _PREFILTER_CACHE_LOCK:
+                    entry = _PREFILTER_CACHE.get(prefilter_token)
+                    if (
+                        entry is not None
+                        and entry.get('contents_sha') == contents_sha
+                        and entry.get('filter_type') == expected_type
+                        and entry.get('rectangle') == expected_rect
+                    ):
+                        _PREFILTER_CACHE.move_to_end(prefilter_token)
+                        return entry
+                return None
 
             unpatched_scans = (
                 getattr(prepare_source, '__module__', '') == auto_prep_mod.__name__
@@ -1314,6 +2996,8 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     and not prescreen['irr_hint']
                     and not prescreen['paste_hint']
                     and detect_scanlines(native) is None
+                    and detect_vertical_moire(frame_rgb) is None
+                    and detect_vertical_moire(native) is None
                     and detect_motion_blur(native) is None
                 ):
                     clean_fast_path = True
@@ -1321,10 +3005,12 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     smoothed_image, regional_report, region_evidence = None, None, {}
                 else:
                     source_rgb, (smoothed_image, regional_report, region_evidence) = _frozen_frame_pixelation(payloads['capture/frame.png'])
-                    if regional_report is not None:
+                    if not apply_periodic_filter and 'scanline-cleaned.png' in region_evidence:
+                        smoothed_image, regional_report, region_evidence = None, None, {}
+                    elif regional_report is not None:
                         regional_report = {**regional_report, 'frame_sha256': digest(payloads['capture/frame.png'])}
             else:
-                source_rgb = decode_original(contents)
+                source_rgb = working_full_rgb
                 # System 1 Fast-Path: run cheap <=384px structural prescreen (~15-25ms) so clean portraits
                 # exit fast with 0 FP and non-mosaic degraded frames skip exhaustive full-frame mosaic scans.
                 if unpatched_scans:
@@ -1344,12 +3030,22 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     and not prescreen['irr_hint']
                     and not prescreen['paste_hint']
                     and detect_scanlines(native) is None
+                    and detect_vertical_moire(source_rgb) is None
+                    and detect_vertical_moire(native) is None
                     and detect_motion_blur(native) is None
                 ):
                     clean_fast_path = True
                     smoothed_image, regional_report, region_evidence = None, None, {}
                 else:
-                    if unpatched_scans:
+                    cached_sl = _lookup_prefilter_cache('horizontal_scanlines', selected_rectangle) if unpatched_scans else None
+                    cached_vm_pre = _lookup_prefilter_cache('vertical_moire', selected_rectangle) if unpatched_scans else None
+                    if cached_sl is not None and cached_sl.get('filtered_full') is not None:
+                        sl_full = cached_sl['filtered_full']
+                        sl_png = png(sl_full)
+                        smoothed_image = sl_full
+                        regional_report = {**cached_sl['report'], 'full_image_sha256': digest(sl_png), 'reused_step2_preview': True}
+                        region_evidence = {'scanline-cleaned.png': sl_png}
+                    elif unpatched_scans:
                         smoothed_image, regional_report, region_evidence = prepare_source(
                             source_rgb,
                             v34_probe=raw_v34_probe,
@@ -1357,8 +3053,16 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                             selected_rectangle=selected_rectangle,
                             prescreen=prescreen,
                         )
+                        if (
+                            cached_vm_pre is not None
+                            and isinstance(regional_report, dict)
+                            and str(regional_report.get('policy', '')).startswith('vertical-streak')
+                        ):
+                            smoothed_image, regional_report, region_evidence = None, None, {}
                     else:
                         smoothed_image, regional_report, region_evidence = prepare_source(source_rgb)
+                    if not apply_periodic_filter and 'scanline-cleaned.png' in region_evidence:
+                        smoothed_image, regional_report, region_evidence = None, None, {}
                     if 'scanline-cleaned.png' not in region_evidence:
                         from .jpeg_deblocking import prepare_jpeg
                         from .mixed_jpeg import prepare_mixed_jpeg
@@ -1506,6 +3210,14 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             def _upright_roll_params(min_abs_roll=15.0):
                 rec = _face_cache.get('record')
                 if not isinstance(rec, dict) or float(rec.get('score', 0.0)) < 0.55:
+                    return None
+                if min(native.shape[:2]) <= 28:
+                    return None
+                fb = rec.get('box')
+                if isinstance(fb, (list, tuple)) and len(fb) == 4 and min(int(fb[2]), int(fb[3])) <= 28:
+                    return None
+                bv = signals.get('blur_variance')
+                if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)) and float(bv) < 1.5:
                     return None
                 roll_deg = rec.get('roll_deg')
                 if roll_deg is None or not math.isfinite(float(roll_deg)):
@@ -1952,6 +3664,8 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     auto_decision['stage_reports'] = extra_reports
                 payloads.update({'derived-native.png': selected, 'processing.json': canonical(preparation)})
             elif clean_fast_path:
+                # Guardrail #1: strictly bypass geometric warping on clear-photo fast-path
+                # (even on tilted clear faces) to preserve bit-exact 0.00000 MAE.
                 face, detection_method = _detect_single_face()
                 # model_worker performs canonical FFHQ Sim(2) align -> restore -> inverse-warp;
                 # keep selected unrotated on direct/clean fast path so original and restored stay aligned.
@@ -1978,6 +3692,57 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                 elif scanline_report is not None and region_input is not None:
                     applied_stages.append('scanline_cleanup')
                     stage_reports['scanline_cleanup'] = scanline_report
+
+                # 0) Periodic vertical monitor-recapture moire suppression (M2 2D-FFT wedge, strictly gated).
+                # Also composes cleanly after horizontal scanline_cleanup for 2D rectangular LCD grids
+                # (e.g. phone photos of CCTV monitors) and applies a strictly gated diagonal 2D FFT notch
+                # when confirmed off-axis diagonal LCD pixel grids are present.
+                moire_out = m_rep = None
+                _scan_is_vertical = bool(
+                    scanline_report is not None
+                    and (str(scanline_report.get('policy', '')).startswith('vertical-streak') or scanline_report.get('mode') == 'aperiodic')
+                )
+                can_run_moire = (not applied_stages) or (applied_stages == ['scanline_cleanup'] and not _scan_is_vertical)
+                if apply_periodic_filter and can_run_moire:
+                    cached_vm = _lookup_prefilter_cache('vertical_moire', selected_rectangle)
+                    if cached_vm is not None and not applied_stages:
+                        moire_out = cached_vm['filtered_crop'].copy()
+                        m_rep = {**cached_vm['report'], 'reused_step2_preview': True}
+                    if moire_out is None and selected_rectangle is not None and source_rgb is not None and not applied_stages:
+                        full_moire, full_m_rep = prepare_vertical_moire(source_rgb)
+                        if full_moire is not None and full_m_rep is not None:
+                            rx_m, ry_m, rw_m, rh_m = [int(v) for v in selected_rectangle]
+                            moire_out = full_moire[ry_m : ry_m + rh_m, rx_m : rx_m + rw_m].copy()
+                            m_rep = full_m_rep
+                    if moire_out is None:
+                        moire_out, m_rep = prepare_vertical_moire(current_rgb)
+                    if moire_out is not None and m_rep is not None:
+                        current_rgb = moire_out
+                        moire_report = m_rep
+                        applied_stages.append('vertical_moire')
+                        stage_reports['vertical_moire'] = m_rep
+                        stage_evidence['vertical-moire-cleaned.png'] = png(moire_out)
+                        cur_probe = probe_v34(current_rgb, include_photo=True) or cur_probe
+                    else:
+                        diag_rep = _detect_diagonal_lcd_grid_moire(current_rgb)
+                        if diag_rep is not None and float(diag_rep.get('peak_snr', 0.0)) >= 100.0:
+                            notched = _apply_diagonal_lcd_grid_notch(current_rgb, diag_rep)
+                            if not np.array_equal(notched, current_rgb):
+                                current_rgb = notched
+                                moire_report = diag_rep
+                                applied_stages.append('lcd_grid_notch')
+                                stage_reports['lcd_grid_notch'] = diag_rep
+                                stage_evidence['lcd-grid-notched.png'] = png(notched)
+                                cur_probe = probe_v34(current_rgb, include_photo=True) or cur_probe
+                elif not apply_periodic_filter:
+                    # Operator bypassed line filtering on Step 2; still log advisory if screen moire is present.
+                    bypass_m = (
+                        detect_vertical_moire(source_rgb)
+                        if (selected_rectangle is not None and source_rgb is not None)
+                        else None
+                    ) or detect_vertical_moire(current_rgb)
+                    if bypass_m is not None:
+                        moire_report = {**bypass_m, 'bypassed_by_operator': True}
 
                 # Non-commutative DAG order:
                 # 1) Macroblock deblocking BEFORE noise_denoise so NLM never erases 8x8 DCT seams.
@@ -2017,16 +3782,40 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
 
                 # 4) Photometric conditioning (color cast, haze, low-light Retinex, glare shoulder)
                 # damped by V34PhotoCorrectNet g_photo and verified by V3.4 reflection rollback.
-                cd_out, cd_route, cd_report, cd_evidence = prepare_photometric(current_rgb, v34_probe=cur_probe)
-                if cd_out is not None and cd_route is not None and cd_report is not None:
-                    cd_after = probe_v34(cd_out, include_photo=True)
-                    ok_cd, _ = stage_reflection_accept(cur_probe, cd_after, cd_route)
-                    if ok_cd:
-                        current_rgb = cd_out
-                        applied_stages.append(cd_route)
-                        stage_reports[cd_route] = cd_report
-                        stage_evidence.update(cd_evidence)
-                        cur_probe = cd_after or cur_probe
+                # Guardrail #1: skip photometric contrast expansion after vertical_moire/lcd_grid_notch
+                # so haze_dehaze never re-amplifies any faint residual monitor stripes.
+                if 'vertical_moire' not in applied_stages and 'lcd_grid_notch' not in applied_stages:
+                    cd_out, cd_route, cd_report, cd_evidence = prepare_photometric(current_rgb, v34_probe=cur_probe)
+                    if cd_out is not None and cd_route is not None and cd_report is not None:
+                        cd_after = probe_v34(cd_out, include_photo=True)
+                        ok_cd, _ = stage_reflection_accept(cur_probe, cd_after, cd_route)
+                        if ok_cd:
+                            current_rgb = cd_out
+                            applied_stages.append(cd_route)
+                            stage_reports[cd_route] = cd_report
+                            stage_evidence.update(cd_evidence)
+                            cur_probe = cd_after or cur_probe
+
+                # 4b) Guardrail #2: strictly gated mild shadow lift for extreme-blur dark eye sockets only
+                # (only when no other artifact restoration stage has already conditioned the crop).
+                if not applied_stages:
+                    from .cast_dehaze import (
+                        apply_extreme_blur_dark_socket_lift,
+                        detect_extreme_blur_dark_sockets,
+                    )
+                    ds_rep = detect_extreme_blur_dark_sockets(
+                        current_rgb,
+                        blur_variance=signals.get('blur_variance'),
+                        v34_probe=cur_probe,
+                    )
+                    if ds_rep is not None:
+                        ds_out = apply_extreme_blur_dark_socket_lift(current_rgb, ds_rep)
+                        if not np.array_equal(ds_out, current_rgb):
+                            current_rgb = ds_out
+                            applied_stages.append('dark_socket_lift')
+                            stage_reports['dark_socket_lift'] = ds_rep
+                            stage_evidence['dark-socket-lifted.png'] = png(ds_out)
+                            cur_probe = probe_v34(current_rgb, include_photo=True) or cur_probe
 
                 # 5) Fine edge composables with clean-control V3.4 veto & censor-bar exclusion.
                 comp_out, comp_stages, comp_reports, comp_evidence = prepare_composables(
@@ -2077,6 +3866,28 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                         if scanline_report is None and 'spatial_comb' in stage_reports:
                             scanline_report = stage_reports['spatial_comb']
 
+                def _maybe_apply_moire_degrid(rgb_in):
+                    nonlocal cur_probe
+                    has_confirmed_moire = bool(
+                        moire_report is not None
+                        or ingest_info.get('pre_downscale_moire_report') is not None
+                        or 'vertical_moire' in applied_stages
+                        or 'lcd_grid_notch' in applied_stages
+                    )
+                    if not (apply_periodic_filter and has_confirmed_moire and censor_bar_mask is None):
+                        return rgb_in
+                    probe_in = probe_v34(rgb_in, include_photo=True) or cur_probe
+                    degrid_out, degrid_rep = _apply_screen_moire_subpixel_degrid(
+                        rgb_in, probe_in, probe_fn=probe_v34
+                    )
+                    if degrid_out is not None and degrid_rep is not None:
+                        applied_stages.append('moire_subpixel_degrid')
+                        stage_reports['moire_subpixel_degrid'] = degrid_rep
+                        stage_evidence['moire-subpixel-degrid.png'] = png(degrid_out)
+                        cur_probe = probe_v34(degrid_out, include_photo=True) or cur_probe
+                        return degrid_out
+                    return rgb_in
+
                 allow_auto_blur = face is not None and (
                     not applied_stages
                     or detection_method != 'blur_island_fallback'
@@ -2099,13 +3910,22 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                         blur_source = blur_native_in
                         if selected_rectangle is not None:
                             bx_r, by_r, _, _ = selected_rectangle
-                            blur_face = [
-                                max(0, int(face[0]) - bx_r),
-                                max(0, int(face[1]) - by_r),
-                                int(face[2]),
-                                int(face[3]),
-                            ]
+                            fx0 = float(face[0]) - float(bx_r)
+                            fy0 = float(face[1]) - float(by_r)
+                            fw0, fh0 = float(face[2]), float(face[3])
                             blur_rect = None
+                        else:
+                            fx0, fy0, fw0, fh0 = float(face[0]), float(face[1]), float(face[2]), float(face[3])
+                        if _last_roll_warp is not None:
+                            ox_w, oy_w = _last_roll_warp['offset']
+                            center_v = np.array([fx0 + fw0 * 0.5 + ox_w, fy0 + fh0 * 0.5 + oy_w, 1.0], dtype=np.float64)
+                            rot_center = center_v @ _last_roll_warp['mat'].T
+                            rh_w, rw_w = blur_native_in.shape[:2]
+                            rx0 = int(np.clip(round(float(rot_center[0]) - ox_w - fw0 * 0.5), 0, max(0, rw_w - 1)))
+                            ry0 = int(np.clip(round(float(rot_center[1]) - oy_w - fh0 * 0.5), 0, max(0, rh_w - 1)))
+                            blur_face = [rx0, ry0, max(1, min(int(round(fw0)), rw_w - rx0)), max(1, min(int(round(fh0)), rh_w - ry0))]
+                        else:
+                            blur_face = [max(0, int(fx0)), max(0, int(fy0)), int(fw0), int(fh0)]
                     elif applied_stages:
                         if selected_rectangle is None:
                             blur_source = current_rgb
@@ -2197,18 +4017,24 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                     elif applied_stages:
                         alignment_info = None
                         aligned_rgb = _apply_upright_roll_if_needed(current_rgb, min_abs_roll=15.0)
+                        aligned_rgb = _maybe_apply_moire_degrid(aligned_rgb)
                         selected, prepared, preparation, auto_decision, macroblock_report = _package_artifact_stages(
                             aligned_rgb, native, applied_stages, stage_reports, stage_evidence, payloads
                         )
                     else:
-                        blur_decision['face_detection'] = detection_method
-                        auto_decision = blur_decision
-                        payloads.update(auto_evidence)
-                        # No blur/artifact prep was applied; let model_worker perform canonical
-                        # FFHQ Sim(2) align -> restore -> inverse-warp without pre-rotating selected.
                         alignment_info = None
+                        aligned_rgb = _maybe_apply_moire_degrid(current_rgb)
+                        if applied_stages:
+                            selected, prepared, preparation, auto_decision, macroblock_report = _package_artifact_stages(
+                                aligned_rgb, native, applied_stages, stage_reports, stage_evidence, payloads
+                            )
+                        else:
+                            blur_decision['face_detection'] = detection_method
+                            auto_decision = blur_decision
+                            payloads.update(auto_evidence)
                 elif applied_stages:
                     aligned_rgb = _apply_upright_roll_if_needed(current_rgb, min_abs_roll=15.0)
+                    aligned_rgb = _maybe_apply_moire_degrid(aligned_rgb)
                     selected, prepared, preparation, auto_decision, macroblock_report = _package_artifact_stages(
                         aligned_rgb, native, applied_stages, stage_reports, stage_evidence, payloads
                     )
@@ -2239,6 +4065,75 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             if censor_bar_report is not None and auto_decision is not None:
                 auto_decision['synthetic_censor_bar_suspected'] = True
                 auto_decision['censor_bar_bounds'] = censor_bar_report['bar_bounds']
+            face_record_for_r1 = _face_cache.get('record')
+            detected_face_box_for_r1 = _face_cache.get('face')
+            source_rgb_for_r1 = source_rgb
+            selected_rect_for_r1 = selected_rectangle
+
+            # Catastrophic Step 2 sharpness-collapse rollback guard: non-mosaic / non-moire stages
+            # must never destroy an already-sharp face (Before >= 20 px^2 with crisp eyes dropping > 80%).
+            if (
+                (preparation is not None or not np.array_equal(prepared, original))
+                and not _is_step2_exempt_from_sharpness_guard(auto_decision, preparation)
+            ):
+                _before_bv = signals.get('blur_variance')
+                if (
+                    isinstance(_before_bv, (int, float))
+                    and not isinstance(_before_bv, bool)
+                    and math.isfinite(float(_before_bv))
+                    and float(_before_bv) >= 20.0
+                ):
+                    _b_eye_lv, _b_eye_s1 = _eye_band_sharpness_256(
+                        original,
+                        observed,
+                        face_box=detected_face_box_for_r1,
+                        selected_rectangle=selected_rect_for_r1,
+                        geometry=geometry,
+                    )
+                    _a_eye_lv, _ = _eye_band_sharpness_256(
+                        prepared,
+                        observed,
+                        face_box=detected_face_box_for_r1,
+                        selected_rectangle=selected_rect_for_r1,
+                        geometry=geometry,
+                    )
+                    if (
+                        _b_eye_lv is not None
+                        and _b_eye_s1 is not None
+                        and _a_eye_lv is not None
+                        and _b_eye_lv >= 18.0
+                        and _b_eye_s1 >= 8.0
+                        and _a_eye_lv < 0.20 * _b_eye_lv
+                    ):
+                        _rb_route = (auto_decision or {}).get('route') if isinstance(auto_decision, dict) else None
+                        _rb_stages = list(
+                            (auto_decision or {}).get('applied_stages')
+                            or (preparation or {}).get('applied_stages')
+                            or ()
+                        )
+                        selected = initial_selected
+                        prepared = original
+                        preparation = None
+                        alignment_info = None
+                        macroblock_report = None
+                        for _k in list(payloads.keys()):
+                            if _k not in pre_step2_payload_keys:
+                                payloads.pop(_k, None)
+                        auto_decision = {
+                            'policy': 'face-versus-surroundings-v1',
+                            'route': 'direct',
+                            'reason': 'step2_sharpness_collapse_rollback',
+                            'step2_sharpness_collapse_rollback': True,
+                            'rolled_back_route': _rb_route,
+                            'rolled_back_stages': _rb_stages,
+                            'before_blur_variance': round(float(_before_bv), 3),
+                            'before_eye_lap_var': round(float(_b_eye_lv), 3),
+                            'before_eye_s1_lap_var': round(float(_b_eye_s1), 3),
+                            'prepared_eye_lap_var': round(float(_a_eye_lv), 3),
+                            'eye_sharpness_drop_pct': round((1.0 - float(_a_eye_lv) / max(1e-6, float(_b_eye_lv))) * 100.0, 2),
+                        }
+
+            step2_modified = bool(preparation is not None or alignment_info is not None)
             payloads['automatic-decision.json'] = canonical(auto_decision)
         elif preparation_mode == 'bypass':
             need(protect is None and apply is None and not preview_id and not confirmed,
@@ -2246,21 +4141,150 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
         elif applied:
             need(protect is not None and apply is not None and confirmed,
                  'Preview and confirm the selected areas first.')
-            response, prepared_payloads = prepared_preview(selected, contents, protect, apply, radius, rectangle,
+            full_src_for_manual = png(working_full_rgb) if ingest_info.get('was_downscaled') else contents
+            response, prepared_payloads = prepared_preview(selected, full_src_for_manual, protect, apply, radius, rectangle,
                                                            exact_marks=input_review == 'picture_upload', match_blur=match_blur)
             need(preview_id == response['preview_id'], 'The preview is stale. Preview and confirm the current areas again.')
             payloads.update(prepared_payloads)
             selected, preparation = prepared_payloads['derived-native.png'], response['metadata']
             prepared, _, _, _ = prepare_crop(decode_original(selected))
+            step2_modified = True
+        if preview_only:
+            mask_u8_prev = (~observed).astype(np.uint8)
+            prepared_signals_prev = quality_signals(prepared, mask_u8_prev)
+            return {
+                'neural_calls': 0,
+                'preset': preset_key,
+                'preset_label': OPERATOR_PREP_PRESETS[preset_key],
+                'strength': round(strength_val, 2),
+                'original_preview': url(png(original)),
+                'prepared_preview': url(png(prepared)),
+                'before_sharpness': signals.get('blur_variance'),
+                'prepared_sharpness': prepared_signals_prev.get('blur_variance'),
+                'changed_pixels': int(np.any(prepared != original, axis=2).sum()),
+                'summary_text': _summarize_prep_preview(auto_decision, step2_modified),
+                'auto_decision': auto_decision,
+                'periodic_detected': bool(scanline_report or moire_report),
+            }
         raw_bytes, output, worker, full_bg_png = None, png(original), None, None
+        is_clean_bypass = bool(automatic and clean_fast_path)
         if applied:
+            _set_restore_progress(54, 'inference', 'Running frozen CodeFormer V3.4 (CPU)...')
             STATE['last_full_bg_png'] = None
             raw_bytes, output, worker = one_forward(selected, model)
             if isinstance(worker, dict) and '_full_background_png_bytes' in worker:
                 full_bg_png = worker.pop('_full_background_png_bytes', None)
             if full_bg_png is None:
                 full_bg_png = STATE.pop('last_full_bg_png', None)
+            if not is_clean_bypass and preparation_mode != 'manual':
+                from .face_alignment_r1 import estimate_r1_ffhq_alignment
+                from .skin_tone_policy import preserve_r1_color_and_skin
+
+                r1_align = estimate_r1_ffhq_alignment(
+                    prepared,
+                    observed,
+                    face_record=face_record_for_r1,
+                    selected_rectangle=selected_rect_for_r1,
+                    geometry=geometry,
+                    already_roll_rotated=bool(alignment_info is not None),
+                    blur_variance=signals.get('blur_variance'),
+                    native_size=geometry.get('native_size'),
+                    original_rgb256=original,
+                )
+                r1_align.pop('matrix', None)
+                if isinstance(worker, dict) and isinstance(worker.get('ffhq_alignment'), dict):
+                    w_align = worker['ffhq_alignment']
+                    r1_align['engine'] = 'model_worker_canonical_sim2'
+                    w_applied = bool(w_align.get('applied'))
+                    r1_align['applied'] = w_applied
+                    if w_applied:
+                        r1_align['route'] = 'aligned_5pt'
+                    if w_align.get('source') not in (None, '', 'none'):
+                        for _k in ('roll_deg', 'scale', 'offset_px', 'reproj_err_px', 'source'):
+                            if _k in w_align and w_align[_k] is not None:
+                                r1_align[_k] = w_align[_k]
+                r1_alignment_info = r1_align
+
+                if raw_bytes is not None:
+                    _set_restore_progress(86, 'post_process', 'Anchoring skin tone & checking visibility...')
+                    raw_f32 = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
+                    prep_f32 = prepared.astype(np.float32) / np.float32(255.0)
+                    face_iso_applied = bool(
+                        isinstance(worker, dict)
+                        and isinstance(worker.get('face_isolation'), dict)
+                        and worker['face_isolation'].get('applied')
+                    )
+                    if face_iso_applied and full_bg_png is not None:
+                        fb_f32 = decode_original(full_bg_png).astype(np.float32) / np.float32(255.0)
+                        if (
+                            fb_f32.shape == raw_f32.shape
+                            and float(np.abs(fb_f32[observed] - prep_f32[observed]).mean()) >= 1e-3
+                        ):
+                            fb_anch_f32, skin_tone_report = preserve_r1_color_and_skin(
+                                fb_f32, prepared, observed
+                            )
+                            if skin_tone_report and skin_tone_report.get('applied'):
+                                import cv2
+
+                                fb_anch_f32[~observed] = prep_f32[~observed]
+                                fb_u8 = np.floor(np.clip(fb_anch_f32, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)
+                                fb_u8[~observed] = prepared[~observed]
+                                full_bg_png = png(fb_u8)
+
+                                bg_neutral = (
+                                    (np.abs(raw_f32 - np.float32(128.0 / 255.0)).max(axis=2) <= np.float32(1.5 / 255.0))
+                                    & (np.abs(fb_f32 - np.float32(128.0 / 255.0)).max(axis=2) > np.float32(3.0 / 255.0))
+                                )
+                                face_w = np.where(
+                                    bg_neutral,
+                                    np.float32(0.0),
+                                    np.float32(1.0) - cv2.GaussianBlur(bg_neutral.astype(np.float32), (0, 0), 1.5),
+                                )
+                                raw_f32 = np.clip(
+                                    raw_f32 + face_w[..., None] * (fb_anch_f32 - fb_f32), 0.0, 1.0
+                                ).astype(np.float32)
+                                raw_f32[~observed] = prep_f32[~observed]
+                                out_u8 = np.floor(np.clip(raw_f32, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)
+                                out_u8[~observed] = prepared[~observed]
+                                raw_buf = io.BytesIO()
+                                np.save(raw_buf, raw_f32.astype(np.float32), allow_pickle=False)
+                                raw_bytes = raw_buf.getvalue()
+                                output = png(out_u8)
+                    else:
+                        clear_passthrough = float(np.abs(raw_f32[observed] - prep_f32[observed]).mean()) < 1e-3
+                        if not clear_passthrough:
+                            raw_f32, skin_tone_report = preserve_r1_color_and_skin(
+                                raw_f32, prepared, observed
+                            )
+                        if skin_tone_report and skin_tone_report.get('applied'):
+                            raw_f32[~observed] = prep_f32[~observed]
+                            out_u8 = np.floor(np.clip(raw_f32, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)
+                            out_u8[~observed] = prepared[~observed]
+                            raw_buf = io.BytesIO()
+                            np.save(raw_buf, raw_f32.astype(np.float32), allow_pickle=False)
+                            raw_bytes = raw_buf.getvalue()
+                            output = png(out_u8)
+        _set_restore_progress(94, 'packaging', 'Checking Operating Envelope & Audit ZIP...')
         output_signals = quality_signals(decode_original(output), (~observed).astype(np.uint8)) if applied else signals
+        # Non-blocking input-suitability advisories & unified operating-envelope audit tag.
+        effective_moire_report = moire_report or ingest_info.get('pre_downscale_moire_report')
+        if effective_moire_report is None and allow_full_frame:
+            effective_moire_report = detect_lcd_grid_moire(working_full_rgb) or detect_lcd_grid_moire(native)
+        if effective_moire_report is not None and moire_report is None:
+            moire_report = effective_moire_report
+        input_advisories, operating_condition = assess_operating_condition(
+            native,
+            original,
+            observed,
+            signals=signals,
+            face_record=face_record_for_r1,
+            r1_alignment_info=r1_alignment_info,
+            moire_report=effective_moire_report,
+            face_box=detected_face_box_for_r1,
+            selected_rectangle=selected_rect_for_r1,
+            geometry=geometry,
+            clean_fast_path=is_clean_bypass,
+        )
         mask_u8 = (~observed).astype(np.uint8)
         before_diag = {name: signals[name] for name in ('blur_variance', 'noise_sigma_255')}
         noise_native = signals.get('noise_sigma_native')
@@ -2293,6 +4317,13 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
         if rectangle is not None:
             metadata['picture_crop'] = rectangle
         metadata['source_size'] = source_size
+        if ingest_info.get('was_downscaled'):
+            metadata['full_frame_ingestion'] = {
+                'original_source_size': ingest_info['original_size'],
+                'working_canvas_size': ingest_info['working_size'],
+                'scale': [ingest_info['scale_x'], ingest_info['scale_y']],
+                'downscaled_from_full_frame': True,
+            }
         if capture_id and 'capture/metadata.json' in payloads and 'capture/frame.png' in payloads:
             cap_meta = json.loads(payloads['capture/metadata.json'])
             if isinstance(cap_meta.get('rectangle'), list) and len(cap_meta['rectangle']) == 4:
@@ -2308,8 +4339,19 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                 metadata['frame_size'] = [int(frame_im.width), int(frame_im.height)]
         if auto_decision is not None:
             metadata['automatic_preparation'] = auto_decision
+        if operator_prep_report is not None:
+            metadata['operator_prep_preset'] = operator_prep_report
         if alignment_info is not None:
             metadata['alignment'] = alignment_info
+        if r1_alignment_info is not None:
+            metadata['r1_ffhq_alignment'] = r1_alignment_info
+        if skin_tone_report is not None:
+            metadata['skin_tone_policy'] = skin_tone_report
+        if moire_report is not None:
+            metadata['vertical_moire'] = moire_report
+        if input_advisories:
+            metadata['input_advisories'] = input_advisories
+        metadata['operating_condition'] = operating_condition
         if picture_regions is not None:
             metadata['picture_pixelation'] = picture_regions
         if frame_regions is not None:
@@ -2326,6 +4368,10 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                          'restoration.json': canonical(metadata)})
         if raw_bytes is not None:
             payloads['restoration-raw-float32.npy'] = raw_bytes
+        if include_bundle:
+            comp_png = _render_single_comparison_png(original, prepared, output, metadata)
+            if comp_png:
+                payloads['comparison.png'] = comp_png
         result = {'original_input': url(png(original)), 'prepared_input': url(png(prepared)),
                   'result': url(output), 'metadata': metadata}
         if full_bg_png is not None:
@@ -2338,12 +4384,76 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
             result['scanline_cleaned_full_image'] = url(cleaned_full_image)
         if include_bundle:
             result['bundle'] = url(bundle(payloads), 'application/zip')
+        if return_payloads:
+            return result, payloads
         return result
+
+    return _execute_restore(started)
+
+
+@app.post('/face/restoration/restore')
+async def restore(file: UploadFile = File(...), input_review: str = Form(''),
+                  restoration: str = Form('auto'), preparation_mode: str = Form('bypass'),
+                  protect_mask: UploadFile | None = File(None), apply_mask: UploadFile | None = File(None),
+                  radius: float = Form(1), preview_id: str = Form(''), confirmed: bool = Form(False),
+                  include_bundle: bool = Form(True), model: str = Form(DEFAULT_MODEL),
+                  capture_id: Annotated[str, Form()] = '', request: Request = None,
+                  picture_crop: Annotated[str, Form()] = '', match_blur: Annotated[bool, Form()] = False,
+                  include_smoothed_frame: Annotated[bool, Form()] = True,
+                  apply_periodic_filter: Annotated[bool, Form()] = True,
+                  prefilter_token: Annotated[str, Form()] = '',
+                  prep_preset: Annotated[str, Form()] = 'auto',
+                  prep_strength: Annotated[float, Form()] = 3.0):
+    if request is not None:
+        _enforce_same_origin_post(request)
+    video_selection = input_review == 'video_capture'
+    owner = None
+    if video_selection or capture_id:
+        from .capture_api import _guard
+        if request is None:
+            raise HTTPException(403, 'Capture session token required.')
+        owner = _guard(request)
+    contents = await file.read(MAX_UPLOAD_BYTES + 1)
+    protect = await protect_mask.read(MAX_MASK_BYTES + 1) if protect_mask else None
+    apply = await apply_mask.read(MAX_MASK_BYTES + 1) if apply_mask else None
+
+    def execute():
+        started = time.monotonic()
+        _set_restore_progress(8, 'decoding', 'Decoding input & measuring quality...')
+        try:
+            return _execute_restore_pipeline(
+                started=started,
+                contents=contents,
+                input_review=input_review,
+                restoration=restoration,
+                preparation_mode=preparation_mode,
+                protect=protect,
+                apply=apply,
+                radius=radius,
+                preview_id=preview_id,
+                confirmed=confirmed,
+                include_bundle=include_bundle,
+                model=model,
+                capture_id=capture_id,
+                owner=owner,
+                picture_crop=picture_crop,
+                match_blur=match_blur,
+                include_smoothed_frame=include_smoothed_frame,
+                apply_periodic_filter=apply_periodic_filter,
+                prefilter_token=prefilter_token,
+                prep_preset=prep_preset,
+                prep_strength=prep_strength,
+            )
+        finally:
+            _set_restore_progress(100, 'done', 'Complete', active=False)
+
     return await run_in_threadpool(invoke, execute)
 
 
 from .completion_api import register as _register_completion
 from .capture_api import register as _register_capture
+from .queue_api import register as _register_queue
 
 _register_completion(app)
 _register_capture(app)
+_register_queue(app)

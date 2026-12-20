@@ -266,6 +266,58 @@ class CaptureAPITests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 capture_api.detect_face_details(image)
 
+    def test_worker_python_rejects_shallow_untrusted_and_symlink_fallbacks(self):
+        import os
+        from implementation import environment, managed_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_env = root / "missing_env"
+            # 1) Shallow sys.executable (fewer than 2 parent dirs) -> RuntimeError, never IndexError.
+            with patch.object(environment, "expected_environment", return_value=missing_env), \
+                 patch.object(capture_api.sys, "executable", str(root.anchor + "python.exe")):
+                with self.assertRaises(RuntimeError):
+                    capture_api.worker_python()
+
+            # 2) Decoy sibling capture/Scripts/python.exe outside %LOCALAPPDATA%\DGP -> refused.
+            outside_venv = root / "outside" / "main" / "Scripts"
+            outside_venv.mkdir(parents=True)
+            outside_exe = outside_venv / "python.exe"
+            outside_exe.write_bytes(b"exe")
+            decoy_capture = root / "outside" / "capture" / "Scripts"
+            decoy_capture.mkdir(parents=True)
+            (decoy_capture / "python.exe").write_bytes(b"decoy")
+            local_app_data = root / "LocalAppData"
+            (local_app_data / "DGP").mkdir(parents=True)
+            with patch.object(environment, "expected_environment", return_value=missing_env), \
+                 patch.object(capture_api.sys, "executable", str(outside_exe)), \
+                 patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data)}):
+                with self.assertRaises(RuntimeError):
+                    capture_api.worker_python()
+
+            # 3) Verified sibling inside %LOCALAPPDATA%\DGP succeeds when ordinary file, fails if link/reparse rejected.
+            dgp_env = local_app_data / "DGP" / "runtime"
+            (dgp_env / "Scripts").mkdir(parents=True)
+            dgp_exe = dgp_env / "Scripts" / "python.exe"
+            dgp_exe.write_bytes(b"exe")
+            dgp_cap = dgp_env / "capture" / "Scripts"
+            dgp_cap.mkdir(parents=True)
+            dgp_cap_exe = dgp_cap / "python.exe"
+            dgp_cap_exe.write_bytes(b"cap")
+            with patch.object(environment, "expected_environment", return_value=missing_env), \
+                 patch.object(capture_api.sys, "executable", str(dgp_exe)), \
+                 patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data)}):
+                resolved = capture_api.worker_python()
+                self.assertEqual(Path(resolved).resolve(), dgp_cap_exe.resolve())
+
+                with patch.object(
+                    managed_paths,
+                    "_ordinary_existing",
+                    side_effect=managed_paths.ManagedPathError("Symlink rejected"),
+                ):
+                    with self.assertRaises(managed_paths.ManagedPathError):
+                        capture_api.worker_python()
+
 
 if __name__ == "__main__":
     unittest.main()

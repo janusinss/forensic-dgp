@@ -9,6 +9,27 @@
     let overlayPixels, selectedCount = 0, dirty, renderFrame = 0;
     const error = message => { byId('completion-error').textContent = message; byId('completion-error').classList.toggle('hidden', !message); };
     const progress = message => { byId('completion-progress').textContent = message; };
+    let completionProgressTimer = null;
+    const setCompletionProgressUI = (pct, stageText, detailText) => {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        const bar = byId('completion-progress-bar');
+        const stage = byId('completion-progress-stage');
+        const pctEl = byId('completion-progress-pct');
+        const detail = byId('completion-progress-detail');
+        if (bar) {
+            bar.value = clamped;
+            bar.setAttribute('value', String(clamped));
+        }
+        if (stage && typeof stageText === 'string') stage.textContent = stageText;
+        if (pctEl) pctEl.textContent = `${clamped}%`;
+        if (detail && typeof detailText === 'string') detail.textContent = detailText;
+    };
+    const stopCompletionProgress = () => {
+        if (completionProgressTimer !== null && typeof clearInterval === 'function') {
+            clearInterval(completionProgressTimer);
+            completionProgressTimer = null;
+        }
+    };
     const setGenerating = (active, { auto = false } = {}) => {
         byId('completion-confirm-preview').classList.toggle('hidden', active);
         byId('completion-loading').classList.toggle('hidden', !active);
@@ -16,6 +37,24 @@
         const confirmScreen = byId('completion-loading').closest('.work-screen');
         confirmScreen?.classList.toggle('is-loading', active);
         confirmScreen?.querySelector('.review-checks')?.classList.toggle('hidden', Boolean(active && auto));
+        stopCompletionProgress();
+        if (!active) {
+            setCompletionProgressUI(100, 'Covering removal complete', 'Ready to review');
+            return;
+        }
+        const startedAt = Date.now();
+        setCompletionProgressUI(8, 'Validating reviewed removal mask…', 'Local offline Completion-R2 · 0.0 s');
+        if (typeof setInterval !== 'function') return;
+        completionProgressTimer = setInterval(() => {
+            const elapsed = Math.max(0, (Date.now() - startedAt) / 1000);
+            const pct = Math.min(95, 8 + 87 * (1 - Math.exp(-elapsed / 6.5)));
+            const label = pct < 25
+                ? 'Aligning face & checking mask coverage…'
+                : pct < 72
+                    ? 'Running Completion-R2 passes (CPU)…'
+                    : 'Multi-band blending & packaging Audit ZIP…';
+            setCompletionProgressUI(pct, label, `Local offline Completion-R2 · ${elapsed.toFixed(1)} s`);
+        }, 250);
     };
     const pngURL = value => {
         if (typeof value !== 'string' || !value.startsWith('data:image/png;base64,')) throw new Error('The image could not be read. Please try again.');
@@ -353,9 +392,59 @@
         context.drawImage(image, 0, 0); imagePixels = context.getImageData(0, 0, 256, 256); rebuildOverlay();
         return true;
     };
+    const renderCoverageUI = (visibility) => {
+        const panel = byId('completion-coverage-panel');
+        const badge = byId('completion-coverage-badge');
+        const banner = byId('completion-coverage-banner');
+        const resultBadge = byId('completion-result-coverage-badge');
+        const pct = visibility && Number.isFinite(visibility.face_roi_occlusion_pct)
+            ? Number(visibility.face_roi_occlusion_pct)
+            : (visibility && Number.isFinite(visibility.face_covered_fraction) ? Number(visibility.face_covered_fraction) * 100 : null);
+        const tier = visibility?.rejected ? 'blocked' : (visibility?.coverage_tier || (pct !== null && pct >= 65 ? 'blocked' : pct !== null && pct >= 50 ? 'caution' : 'ok'));
+        if (badge) {
+            if (pct !== null) {
+                badge.textContent = `${pct.toFixed(1)}% of face covered`;
+                badge.dataset.tier = tier;
+                badge.classList.remove('hidden');
+            } else {
+                badge.textContent = '';
+                badge.classList.add('hidden');
+            }
+        }
+        if (resultBadge) {
+            if (pct !== null) {
+                resultBadge.textContent = `${pct.toFixed(1)}% of face covered`;
+                resultBadge.dataset.tier = tier;
+                resultBadge.classList.remove('hidden');
+            } else {
+                resultBadge.textContent = '';
+                resultBadge.classList.add('hidden');
+            }
+        }
+        if (banner) {
+            if (tier === 'blocked') {
+                banner.textContent = visibility?.rejection_reason
+                    || `Occlusion too high (${pct !== null ? pct.toFixed(1) : '65+'}% of face covered) — reliable reconstruction is not possible; face is indistinguishable.`;
+                banner.dataset.tier = 'blocked';
+                banner.classList.remove('hidden');
+            } else if (tier === 'caution') {
+                banner.textContent = `Moderate-high occlusion (${pct !== null ? pct.toFixed(1) : '50+'}% of face covered) — verify or refine the detected mask before generating.`;
+                banner.dataset.tier = 'caution';
+                banner.classList.remove('hidden');
+            } else {
+                banner.textContent = '';
+                banner.classList.add('hidden');
+            }
+        }
+        if (panel) {
+            panel.classList.toggle('hidden', pct === null && tier === 'ok');
+        }
+        return { pct, tier };
+    };
     const verifyReviewEcho = async (submittedMask, result, token, version) => {
         if (typeof result.review_id !== 'string' || !/^[a-f0-9]{24,64}$/.test(result.review_id)) throw new Error('Could not save the selected area. Please check and confirm it again.');
-        if (result.visibility?.rejected === true) throw new Error('Too much of the face is hidden. Choose a clearer photo with more of the face visible.');
+        renderCoverageUI(result.visibility);
+        if (result.visibility?.rejected === true) throw new Error(result.visibility.rejection_reason || 'Too much of the face is hidden. Choose a clearer photo with more of the face visible.');
         // The service validates the binary mask and returns its original PNG
         // bytes. Compare those bytes directly: canvas image decoding can alter
         // colours on some displays, even when the PNG itself is valid.
@@ -419,6 +508,7 @@
                 metricsContainer.append(note);
             }
         }
+        renderCoverageUI(result.metadata?.visibility);
         const seconds = result.metadata?.seconds;
         const timing = Number.isFinite(seconds) ? `${seconds.toFixed(1)} seconds. ` : '';
         const summary = `${timing}${calls ? 'The image outside the selected area is unchanged. Hidden features are estimated and may not match the real person.' : 'Nothing was selected, so the restored image is unchanged.'}`;
@@ -429,7 +519,7 @@
     };
     byId('completion-start').addEventListener('click', async () => {
         if (busy || !source) return;
-        invalidateReview(); error(''); const token = begin(), version = revision, fixed = source;
+        invalidateReview(); renderCoverageUI(null); error(''); const token = begin(), version = revision, fixed = source;
         let proposalLoaded = false;
         byId('completion-editor-section').classList.remove('hidden');
         setGenerating(true, { auto: true });
@@ -448,11 +538,28 @@
             if (!current(token, version)) return;
             rebuildOverlay();
             proposalLoaded = true;
+            const proposalVis = proposal.visibility || proposal.metadata?.visibility || null;
+            const { tier: coverageTier } = renderCoverageUI(proposalVis);
             const hasRemoval = mask.some(Boolean) || (proposal.metadata?.proposed_mask_pixels ?? 0) > 0;
             if (!hasRemoval) {
                 setGenerating(false);
                 window.dispatchEvent(new Event('completion:prepared'));
                 progress('No covering was detected automatically. Keep your restored image or paint the covered area manually.');
+                return;
+            }
+            if (coverageTier === 'blocked' || proposalVis?.rejected === true) {
+                const reason = proposalVis?.rejection_reason
+                    || 'Occlusion too high — reliable reconstruction is not possible; face is indistinguishable.';
+                setGenerating(false);
+                error(reason);
+                window.dispatchEvent(new Event('completion:prepared'));
+                progress(reason);
+                return;
+            }
+            if (coverageTier === 'caution') {
+                setGenerating(false);
+                window.dispatchEvent(new Event('completion:prepared'));
+                progress(proposal.message || 'Moderate-high occlusion detected. Review and confirm the mask before generating.');
                 return;
             }
             const submittedMask = pngBlob(proposalURL);

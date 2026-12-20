@@ -146,14 +146,16 @@ class CompletionRuntimeTests(unittest.TestCase):
         self.assertFalse(vis["rejected"])
         self.assertGreaterEqual(vis["observed_face_fraction"], 0.45)
 
-        # Sunglasses + surgical mask with visible forehead/cheeks (<65% total face covered) passes.
+        # Simultaneous sunglasses + surgical mask covering all 4 core features (eyes + nose + mouth)
+        # must be hard-blocked under the calibrated face-ROI / core-feature gate.
         full_obs = np.ones((256, 256), dtype=bool)
         combo = np.zeros((256, 256), dtype=np.uint8)
         combo[84:133, 60:196] = 255  # eyes band
         combo[119:208, 82:174] = 255  # nose + mouth band
         vis_combo = runtime.visibility_check256(combo, observed=full_obs)
-        self.assertLess(vis_combo["face_covered_fraction"], 0.65)
-        self.assertFalse(vis_combo["rejected"])
+        self.assertGreaterEqual(len(vis_combo["obliterated_features"]), 3)
+        self.assertTrue(vis_combo["rejected"])
+        self.assertEqual(vis_combo["coverage_tier"], "blocked")
 
     def test_blend_inside_mask_preserves_outside_bytes_and_matches_seam_tone(self):
         # Clean skin canvas with slightly darker generated interior.
@@ -897,6 +899,36 @@ class Phase3AdaptiveCompletionTests(unittest.TestCase):
         )
         result = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_umeyama_2pt_eye_alignment_never_reflects_upside_down(self):
+        """Rank-1 2-point eye-only Umeyama must always return a proper SO(2) rotation (det > 0)."""
+        dst_2pt = runtime._FFHQ_5PT_256[:2].copy()
+        eye_mid_dst = dst_2pt.mean(axis=0)
+        for deg in (-30, -18, -11.5, -6, 0, 6, 11.5, 18, 30):
+            rad = np.radians(deg)
+            c, s = float(np.cos(rad)), float(np.sin(rad))
+            rot_in = np.array([[c, -s], [s, c]], dtype=np.float32)
+            for scale in (0.85, 1.0, 1.135, 1.25):
+                for shift in ((-18.0, 12.0), (0.0, 0.0), (14.0, -20.0)):
+                    shift_v = np.array(shift, dtype=np.float32)
+                    src_2pt = ((dst_2pt - eye_mid_dst) / scale) @ rot_in.T + eye_mid_dst + shift_v
+                    mat = runtime._umeyama_similarity(src_2pt, dst_2pt)
+                    self.assertIsNotNone(mat)
+                    det = float(np.linalg.det(mat[:, :2]))
+                    self.assertGreater(det, 0.0, f"Reflection detected (det={det}) at deg={deg}, scale={scale}")
+                    # Endpoint reprojection must be exact.
+                    ones = np.ones((2, 1), dtype=np.float32)
+                    proj = np.hstack([src_2pt, ones]) @ mat.T
+                    err = float(np.linalg.norm(proj - dst_2pt, axis=1).max())
+                    self.assertLess(err, 1e-3, f"Reprojection error {err} too high")
+                    # A chin/mouth point located anatomically below the eyes must remain BELOW eyes after warp!
+                    src_chin = (np.array([[0.0, 65.0]], dtype=np.float32) / scale) @ rot_in.T + eye_mid_dst + shift_v
+                    mapped_chin = np.hstack([src_chin, np.ones((1, 1), dtype=np.float32)]) @ mat.T
+                    self.assertGreater(
+                        float(mapped_chin[0, 1]),
+                        float(eye_mid_dst[1]) + 40.0,
+                        f"Face flipped upside down at deg={deg}, scale={scale}: chin y={mapped_chin[0, 1]}",
+                    )
 
 
 class Phase4CompletionRuntimeUpgradeTests(unittest.TestCase):
@@ -1979,6 +2011,96 @@ class Phase4CompletionRuntimeUpgradeTests(unittest.TestCase):
         self.assertGreater(int(solid_kg[134:210, 78:178].sum()), 5000)
         self.assertTrue(np.array_equal((thin_kg | solid_kg), kn95_glasses))
         self.assertEqual(int((thin_kg & solid_kg).sum()), 0)
+
+    def test_m1_onnx_pybind11_fallback_and_nan_inf_sanitization_in_blend_and_roi(self):
+        import types
+
+        rgb = np.full((256, 256, 3), (185, 145, 125), dtype=np.uint8)
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[140:190, 95:160] = 1
+        observed = np.ones((256, 256), dtype=bool)
+        orig_f = rgb.astype(np.float32) / np.float32(255.0)
+        gen_f = orig_f.copy()
+        gen_f[mask != 0] = np.array([175, 138, 120], dtype=np.float32) / np.float32(255.0)
+
+        # Build or obtain an Exception subclass (NOT RuntimeError) registered in onnxruntime_pybind11_state.
+        ort_fail = None
+        try:
+            import onnxruntime as ort
+            ort_fail = getattr(ort.capi.onnxruntime_pybind11_state, "Fail", None)
+        except ImportError:
+            ort_fail = None
+
+        if ort_fail is None:
+            class FakeOrtFail(Exception):
+                pass
+            fake_pyb = types.SimpleNamespace(Fail=FakeOrtFail)
+            fake_ort = types.SimpleNamespace(capi=types.SimpleNamespace(onnxruntime_pybind11_state=fake_pyb))
+            ort_patch = patch.dict(sys.modules, {"onnxruntime": fake_ort})
+            ort_fail = FakeOrtFail
+        else:
+            ort_patch = patch.dict(sys.modules, {})
+
+        self.assertFalse(issubclass(ort_fail, RuntimeError))
+
+        with ort_patch:
+            self.assertIn(ort_fail, runtime._onnx_catch_errors())
+
+            # 1) compute_face_roi_geometry catches native ORT pybind11 failure cleanly -> fallback geometry.
+            with patch("implementation.automatic_covering._run_landmarks_106", side_effect=ort_fail("ort lms fail")), \
+                 patch.object(runtime, "_detect_yunet_landmarks_256", return_value=None):
+                geo = runtime.compute_face_roi_geometry(rgb, observed)
+            self.assertEqual(geo["source"], "static_ellipse")
+            self.assertEqual(geo["face_roi"].shape, (256, 256))
+
+            # 2) _blend_inside_mask catches native ORT pybind11 failure cleanly.
+            with patch("implementation.automatic_covering._load_onnx_sessions", return_value=object()), \
+                 patch("implementation.automatic_covering._run_onnx_models", side_effect=ort_fail("ort seg fail")):
+                out_err = runtime._blend_inside_mask(rgb, gen_f, mask, observed)
+            self.assertTrue(np.isfinite(out_err).all())
+            self.assertTrue(np.array_equal(out_err[mask == 0], orig_f[mask == 0]))
+
+            # 3) _blend_inside_mask sanitizes NaN / +Inf / -Inf in bprob and px_b without propagating NaNs.
+            bprob_bad = np.full((19, 256, 256), np.nan, dtype=np.float32)
+            bprob_bad[1, :, :] = np.inf
+            bprob_bad[0, :20, :] = -np.inf
+            px_bad = np.full((256, 256), np.nan, dtype=np.float32)
+            px_bad[100:160, 100:160] = np.inf
+            px_bad[:20, :] = -np.inf
+            with patch("implementation.automatic_covering._load_onnx_sessions", return_value=object()), \
+                 patch("implementation.automatic_covering._run_onnx_models", return_value=(bprob_bad, px_bad)):
+                out_nan = runtime._blend_inside_mask(rgb, gen_f, mask, observed)
+            self.assertTrue(np.isfinite(out_nan).all())
+            self.assertTrue(np.array_equal(out_nan[mask == 0], orig_f[mask == 0]))
+
+            # 4) _blend_inside_mask ignores wrong-shaped ONNX outputs without crashing.
+            with patch("implementation.automatic_covering._load_onnx_sessions", return_value=object()), \
+                 patch("implementation.automatic_covering._run_onnx_models",
+                       return_value=(np.zeros((19, 64, 64), dtype=np.float32), np.ones((64, 64), dtype=np.float32))):
+                out_shape = runtime._blend_inside_mask(rgb, gen_f, mask, observed)
+            self.assertTrue(np.isfinite(out_shape).all())
+            self.assertTrue(np.array_equal(out_shape[mask == 0], orig_f[mask == 0]))
+
+            # 5) _run_completion_candidate eye-dilation guard catches native ORT pybind11 failure cleanly.
+            import torch
+            class _ToyNet:
+                def eval(self): return self
+                def requires_grad_(self, _v): return self
+                def __call__(self, x, *, w, adain):
+                    return (torch.zeros_like(x),)
+            adapter = runtime.CompletionAdapter(_ToyNet())
+            calls = {"entered": 0, "returned": 0}
+            with patch("implementation.automatic_covering._run_landmarks_106", side_effect=ort_fail("ort eye fail")):
+                cand = runtime._run_completion_candidate(
+                    adapter, rgb, orig_f, mask, mask, observed, None,
+                    runtime.HookConfig("d3_w1", dilate_infer_px=3, codebook_prior_enabled=False),
+                    lambda phase: calls.__setitem__(phase, calls[phase] + 1),
+                    calls,
+                    dilation_guard=None,
+                )
+            self.assertEqual(calls, {"entered": 1, "returned": 1})
+            self.assertEqual(cand["output_rgb"].shape, (256, 256, 3))
+            self.assertTrue(np.array_equal(cand["output_rgb"][mask == 0], rgb[mask == 0]))
 
 
 if __name__ == "__main__":

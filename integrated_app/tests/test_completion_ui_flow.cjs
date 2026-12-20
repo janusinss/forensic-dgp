@@ -202,9 +202,9 @@ test('implementation.html exposes Auto-detect, Edit removal area, dynamic mask c
   assert.match(html, /<button id="completion-propose" class="tool-btn" type="button">Auto-detect<\/button>/);
   assert.match(html, /<button id="completion-edit-mask" class="tool-btn" type="button" data-nav="completion-paint" data-wizard-nav>Edit removal area<\/button>/);
   assert.match(html, /<figcaption id="completion-result-mask-heading">Auto-detected mask<\/figcaption>/);
-  assert.match(html, /\/static\/implementation\.js\?v=55/);
-  assert.match(html, /\/static\/completion\.js\?v=20/);
-  assert.match(html, /\/static\/viewport-workbench\.js\?v=25/);
+  assert.match(html, /\/static\/implementation\.js\?v=56/);
+  assert.match(html, /\/static\/completion\.js\?v=21/);
+  assert.match(html, /\/static\/viewport-workbench\.js\?v=26/);
   assert.match(html, /\/static\/restoration_reference\.js\?v=10/);
 });
 

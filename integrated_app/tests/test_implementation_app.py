@@ -939,6 +939,15 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(set(direct_meta['output_diagnostics'].keys()), {'before', 'after'})
         self.assertTrue(direct_meta['Auto_assessed_original_canvas_before_preparation'])
 
+        # Use a genuinely blurred face eye-band inside [20, 12, 50, 60] with sharp surroundings
+        # so the Step 2 eye-band sharpness guard permits protect_auto legitimately.
+        blurred_face_rgb = self.rgb.copy()
+        blurred_patch = np.asarray(
+            Image.fromarray(blurred_face_rgb[12:72, 20:70]).filter(ImageFilter.GaussianBlur(radius=6))
+        )
+        blurred_face_rgb[12:72, 20:70] = blurred_patch
+        blurred_face_png = png(blurred_face_rgb)
+
         with (
             patch.object(automatic_preparation, 'prepare_source', return_value=(None, None, {})),
             patch.object(capture_api, 'detect_faces', return_value=[[20, 12, 50, 60]]),
@@ -948,7 +957,12 @@ class ControllerTests(unittest.TestCase):
                       np.where(effective[..., None], np.uint8(0), rgb), effective, {'status': 'estimated'})),
             patch.object(controller, 'one_forward', return_value=(None, worker_out, {'fake': True})),
         ):
-            auto_prep_res = self.restore(restoration='auto', preparation_mode='automatic', input_review='picture_upload')
+            auto_prep_res = self.restore(
+                file=self.upload(blurred_face_png),
+                restoration='auto',
+                preparation_mode='automatic',
+                input_review='picture_upload',
+            )
         auto_prep_meta = auto_prep_res['metadata']
         self.assertTrue(auto_prep_meta['preparation_applied'])
         self.assertEqual(set(auto_prep_meta['output_diagnostics'].keys()), {'before', 'prepared', 'after'})
@@ -1289,6 +1303,8 @@ class ControllerTests(unittest.TestCase):
             raise unittest.SkipTest('test_images fixture directory is not present in this checkout')
         b1_path = test_images_dir / '851128671_1090321427166748_3093066005956191228_n.png'
         b2_path = test_images_dir / '851128671_1090321427166748_3093066005956191228_n - Copy.png'
+        if not (b1_path.is_file() and b2_path.is_file()):
+            raise unittest.SkipTest('test_images reference alignment fixtures are not present in this checkout')
         b1_bytes = b1_path.read_bytes()
         b2_bytes = b2_path.read_bytes()
         b1_rgb = np.asarray(Image.open(io.BytesIO(b1_bytes)).convert('RGB'))
@@ -2128,6 +2144,237 @@ class Phase2FiqaRankingTests(unittest.TestCase):
         with patch.object(fiqa_scorer, 'score_face_crops_fiqa', return_value=[None, None]):
             picked_fb = controller._recommend_face_index(scene, recs, 480, 320)
         self.assertEqual(picked_fb, 0)
+
+
+class PreMergeSecurityAndAdr1Tests(unittest.TestCase):
+    """Negative security tests (H-1, H-4, L-2, M-5) and ADR-1 isolation-safe telemetry checks."""
+
+    def setUp(self):
+        controller._frozen_frame_pixelation.cache_clear()
+        self.addCleanup(controller._frozen_frame_pixelation.cache_clear)
+
+    @staticmethod
+    async def _asgi_full(method: str, path: str, body: bytes = b'', headers: dict | None = None):
+        headers = headers or {}
+        scope = {
+            'type': 'http',
+            'asgi': {'version': '3.0'},
+            'http_version': '1.1',
+            'method': method,
+            'scheme': 'http',
+            'path': path,
+            'raw_path': path.encode(),
+            'query_string': b'',
+            'headers': [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+            'client': ('127.0.0.1', 1234),
+            'server': ('127.0.0.1', 8000),
+            'root_path': '',
+        }
+        sent = []
+        delivered = False
+
+        async def receive():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {'type': 'http.request', 'body': body, 'more_body': False}
+            await asyncio.Event().wait()
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            sent.append(message)
+
+        await controller.app(scope, receive, send)
+        start = next(m for m in sent if m['type'] == 'http.response.start')
+        resp_hdrs = {k.decode('latin-1').lower(): v.decode('latin-1') for k, v in start.get('headers', [])}
+        content = b''.join(m.get('body', b'') for m in sent if m['type'] == 'http.response.body')
+        return start['status'], resp_hdrs, content
+
+    @staticmethod
+    def _multipart_file(file_bytes: bytes, fields: dict[str, str] | None = None):
+        boundary = 'sec-test-boundary'
+        parts = []
+        for k, v in (fields or {}).items():
+            parts.append(
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+            )
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="face.png"\r\n'
+            f'Content-Type: image/png\r\n\r\n'.encode()
+            + file_bytes
+            + f'\r\n--{boundary}--\r\n'.encode()
+        )
+        return b''.join(parts), f'multipart/form-data; boundary={boundary}'
+
+    def test_security_headers_progress_host_guard_and_post_origin_guards(self):
+        # M-5: HTML page sets clickjacking + nosniff + CSP frame-ancestors headers.
+        st_html, hdrs_html, _ = asyncio.run(self._asgi_full('GET', '/'))
+        self.assertEqual(st_html, 200)
+        self.assertEqual(hdrs_html.get('x-frame-options'), 'DENY')
+        self.assertEqual(hdrs_html.get('x-content-type-options'), 'nosniff')
+        self.assertEqual(hdrs_html.get('referrer-policy'), 'no-referrer')
+        self.assertIn("frame-ancestors 'none'", hdrs_html.get('content-security-policy', ''))
+
+        # H-1: GET /face/restoration/progress rejects evil Host, missing Host, and cross-site Sec-Fetch-Site.
+        for bad_hdrs in (
+            {'host': 'evil.example:8000'},
+            {},
+            {'host': '127.0.0.1:8000', 'sec-fetch-site': 'cross-site'},
+        ):
+            st, _, _ = asyncio.run(self._asgi_full('GET', '/face/restoration/progress', headers=bad_hdrs))
+            self.assertEqual(st, 403, f'Expected 403 for {bad_hdrs}, got {st}')
+
+        st_ok, hdrs_ok, _ = asyncio.run(
+            self._asgi_full('GET', '/face/restoration/progress', headers={'host': '127.0.0.1:8000'})
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(hdrs_ok.get('cache-control'), 'no-store')
+        self.assertEqual(hdrs_ok.get('x-content-type-options'), 'nosniff')
+
+        # H-1 + L-2: POST /prefilter-preview and POST /restore reject evil Origin, bad scheme, cross-site, missing Host.
+        sample_png = controller.png(np.full((64, 64, 3), 120, dtype=np.uint8))
+        body, ctype = self._multipart_file(sample_png, {'input_review': 'picture_upload', 'restoration': 'off'})
+        for endpoint in ('/face/restoration/prefilter-preview', '/face/restoration/restore'):
+            for bad_hdrs in (
+                {'host': '127.0.0.1:8000', 'origin': 'https://evil.example', 'content-type': ctype},
+                {'host': '127.0.0.1:8000', 'origin': 'ftp://127.0.0.1:8000', 'content-type': ctype},
+                {'host': '127.0.0.1:8000', 'sec-fetch-site': 'cross-site', 'content-type': ctype},
+                {'content-type': ctype},
+            ):
+                st, _, raw = asyncio.run(self._asgi_full('POST', endpoint, body=body, headers=bad_hdrs))
+                self.assertEqual(st, 403, f'Expected 403 for {endpoint} {bad_hdrs}, got {st} ({raw})')
+
+    def test_h4_prefilter_422_exif_transpose_guard_and_preview_concurrency_429(self):
+        sample_png = controller.png(np.full((64, 64, 3), 128, dtype=np.uint8))
+
+        # 1) Malformed picture_crop and corrupt image bytes return 422 (never 500) on /prefilter-preview.
+        bad_crop_body, bad_crop_ct = self._multipart_file(sample_png, {'picture_crop': '{bad'})
+        st_crop, _, _ = asyncio.run(
+            self._asgi_full(
+                'POST',
+                '/face/restoration/prefilter-preview',
+                body=bad_crop_body,
+                headers={'host': '127.0.0.1:8000', 'content-type': bad_crop_ct},
+            )
+        )
+        self.assertEqual(st_crop, 422)
+
+        corrupt_body, corrupt_ct = self._multipart_file(b'not-a-valid-png')
+        st_corrupt, _, _ = asyncio.run(
+            self._asgi_full(
+                'POST',
+                '/face/restoration/prefilter-preview',
+                body=corrupt_body,
+                headers={'host': '127.0.0.1:8000', 'content-type': corrupt_ct},
+            )
+        )
+        self.assertEqual(st_corrupt, 422)
+
+        # 2) decode_full_frame_image converts SyntaxError/TypeError/ValueError from exif_transpose into ValueError.
+        for exc_cls in (SyntaxError, TypeError, ValueError):
+            with patch.object(controller.ImageOps, 'exif_transpose', side_effect=exc_cls('bad exif')):
+                with self.assertRaises(ValueError):
+                    controller.decode_full_frame_image(sample_png)
+
+        # 3) Preview concurrency semaphore rejects excess concurrent requests with 429.
+        good_body, good_ct = self._multipart_file(sample_png)
+        self.assertTrue(controller._PREVIEW_SEM.acquire(blocking=False))
+        self.assertTrue(controller._PREVIEW_SEM.acquire(blocking=False))
+        try:
+            for endpoint in ('/face/restoration/prefilter-preview', '/face/restoration/prep-preview'):
+                st_429, _, _ = asyncio.run(
+                    self._asgi_full(
+                        'POST',
+                        endpoint,
+                        body=good_body,
+                        headers={'host': '127.0.0.1:8000', 'content-type': good_ct},
+                    )
+                )
+                self.assertEqual(st_429, 429, f'Expected 429 on {endpoint}, got {st_429}')
+        finally:
+            controller._PREVIEW_SEM.release()
+            controller._PREVIEW_SEM.release()
+
+        # 4) Internal OSError in /prefilter-preview returns generic 503 without leaking filesystem path.
+        with patch.object(
+            controller,
+            'picture_native_with_ingest_info',
+            side_effect=OSError(r'C:\Users\secret\internal.dat'),
+        ):
+            st_503, _, raw_503 = asyncio.run(
+                self._asgi_full(
+                    'POST',
+                    '/face/restoration/prefilter-preview',
+                    body=good_body,
+                    headers={'host': '127.0.0.1:8000', 'content-type': good_ct},
+                )
+            )
+        self.assertEqual(st_503, 503)
+        self.assertNotIn(b'C:\\Users', raw_503)
+        self.assertNotIn(b'secret', raw_503)
+
+    def test_adr1_single_pass_telemetry_and_neutral_128_isolation_guard(self):
+        # Construct a warm portrait crop and mock one_forward returning isolated neutral-128 surround + full_bg.
+        src = np.full((256, 256, 3), (185, 145, 120), dtype=np.uint8)
+        src[48:208, 48:208] = (205, 160, 130)
+        src_png = controller.png(src)
+
+        fb = src.copy()
+        # Shift full_bg hue slightly cooler so skin_tone_policy applies a chroma delta.
+        fb[48:208, 48:208] = (175, 165, 165)
+        iso = np.full((256, 256, 3), 128, dtype=np.uint8)
+        iso[48:208, 48:208] = fb[48:208, 48:208]
+        raw_buf = io.BytesIO()
+        np.save(raw_buf, iso.astype(np.float32) / np.float32(255.0), allow_pickle=False)
+        raw_bytes = raw_buf.getvalue()
+        iso_png = controller.png(iso)
+        fb_png = controller.png(fb)
+
+        worker_meta = {
+            'ffhq_alignment': {
+                'applied': True,
+                'source': 'scrfd_5pt',
+                'roll_deg': -4.2,
+                'scale': 1.03,
+                'offset_px': [2.0, -1.5],
+                'reproj_err_px': 1.1,
+            },
+            'face_isolation': {'applied': True},
+            '_full_background_png_bytes': fb_png,
+        }
+
+        with patch.object(controller, 'one_forward', return_value=(raw_bytes, iso_png, dict(worker_meta))) as fwd:
+            res = controller._execute_restore_pipeline(
+                started=0.0,
+                contents=src_png,
+                input_review='picture_upload',
+                restoration='on',
+                preparation_mode='bypass',
+                protect=None,
+                apply=None,
+                radius=1.0,
+                preview_id='',
+                confirmed=False,
+                include_bundle=False,
+                model=controller.DEFAULT_MODEL,
+                capture_id='',
+                owner=None,
+                picture_crop='',
+                match_blur=False,
+                include_smoothed_frame=False,
+                apply_periodic_filter=True,
+                prefilter_token='',
+            )
+
+        self.assertEqual(fwd.call_count, 1)
+        r1_info = res['metadata'].get('r1_ffhq_alignment') or {}
+        self.assertEqual(r1_info.get('engine'), 'model_worker_canonical_sim2')
+        self.assertTrue(r1_info.get('applied'))
+        self.assertNotIn('matrix', r1_info)
+        self.assertIn('full_background_result', res)
+        # Neutral-128 isolated surround pixels must remain exact 128 after skin_tone_policy delta propagation.
+        out_arr = controller.decode_original(base64.b64decode(res['result'].split(',', 1)[1]))
+        self.assertTrue(np.all(out_arr[:24, :24] == 128))
 
 
 if __name__ == '__main__':

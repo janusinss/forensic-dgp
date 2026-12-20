@@ -6,13 +6,17 @@ never calls restoration, changes its model, or restores an R2-generated result.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import base64
 import hashlib
 import io
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -32,8 +36,10 @@ from .managed_paths import data_path
 STORE = data_path(ROOT, 'scratch', 'completion_requests')
 MAX_PNG = 1024**2
 MAX_RECEIPT = 128 * 1024**2
+MAX_ADMISSIONS = 200
+MAX_ADMISSIONS_DISK_BYTES = 512 * 1024**2
 REGISTRY_LOCK = threading.RLock()
-ADMISSIONS = {}
+ADMISSIONS = OrderedDict()
 SESSIONS = {}
 STATE = {'uncertain': False, 'active_worker': False, 'detector_calls': 0, 'completion_calls': 0}
 HEX = re.compile(r'^[0-9a-f]{32}$')
@@ -106,9 +112,90 @@ def from_url(value, prefix, maximum):
     return raw
 
 
-def admit_restoration(body):
-    """Record actual successful server output, not a client-asserted model label."""
-    result = json.loads(body)
+def _require_ordinary_path(entry: Path, *, directory: bool) -> None:
+    """Reject symlinks, NTFS junctions/reparse points, and unexpected file types."""
+    try:
+        info = os.lstat(entry)
+    except OSError as exc:
+        raise ValueError('Retained admission evidence is inaccessible.') from exc
+    if stat.S_ISLNK(info.st_mode) or (getattr(info, 'st_file_attributes', 0) & 0x400):
+        raise ValueError('Symlinks and reparse points are not permitted in completion storage.')
+    is_expected = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if not is_expected:
+        raise ValueError('Retained admission evidence has an unexpected file type.')
+
+
+def _admission_referenced_by_session(admission_key: str) -> bool:
+    for rec in SESSIONS.values():
+        if rec.get('admission_key') == admission_key:
+            return True
+        rest = rec.get('restoration')
+        if isinstance(rest, dict):
+            try:
+                if metadata_key(rest) == admission_key:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _cleanup_admission_dir(evicted_key: str, evicted_entry: dict) -> None:
+    if _admission_referenced_by_session(evicted_key):
+        return
+    evicted_path = evicted_entry.get('path')
+    if not isinstance(evicted_path, Path) or not os.path.lexists(evicted_path):
+        return
+    try:
+        admissions_root = Path(os.path.abspath(STORE / 'admissions'))
+        target = Path(os.path.abspath(evicted_path))
+        if target.parent != admissions_root:
+            return
+        _require_ordinary_path(target, directory=True)
+        shutil.rmtree(target, ignore_errors=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _verify_or_write_admission_files(path: Path, files: dict[str, bytes], full_bg_raw: bytes | None) -> str | None:
+    """Persist verified admission files; on existing directory, fail closed on symlinks or byte mismatch."""
+    admissions_root = STORE / 'admissions'
+    if os.path.lexists(admissions_root):
+        _require_ordinary_path(admissions_root, directory=True)
+    if os.path.lexists(path):
+        _require_ordinary_path(path, directory=True)
+        for existing_entry in path.iterdir():
+            _require_ordinary_path(existing_entry, directory=False)
+        for name, value in files.items():
+            target = path / name
+            if os.path.lexists(target):
+                _require_ordinary_path(target, directory=False)
+                need(sha(target.read_bytes()) == sha(value),
+                     'Retained admission evidence differs from current output.')
+            else:
+                save(target, value)
+        context_pin = None
+        if full_bg_raw is not None:
+            ctx_target = path / 'restoration-full-bg.png'
+            if os.path.lexists(ctx_target):
+                _require_ordinary_path(ctx_target, directory=False)
+                need(sha(ctx_target.read_bytes()) == sha(full_bg_raw),
+                     'Retained admission evidence differs from current output.')
+            else:
+                save(ctx_target, full_bg_raw)
+            context_pin = sha(full_bg_raw)
+        return context_pin
+    path.mkdir(parents=True, exist_ok=False)
+    for name, value in files.items():
+        save(path / name, value)
+    context_pin = None
+    if full_bg_raw is not None:
+        save(path / 'restoration-full-bg.png', full_bg_raw)
+        context_pin = sha(full_bg_raw)
+    return context_pin
+
+
+def admit_restoration_result(result, *, uploaded_original_bytes=None):
+    """Record actual successful server output (from /restore or FIFO queue), not a client label."""
     metadata = result['metadata']
     need(metadata['model'] == 'v3' and metadata['selection'] == 'preconditioned_v34_codeformer',
          'Unexpected restoration model.')
@@ -122,27 +209,45 @@ def admit_restoration(body):
     need(sha(images['restoration-result.png']) == metadata['result_file_sha256'],
          'Restoration result fingerprint differs.')
     files = {**images, 'restoration.json': canonical(metadata)}
-    if 'bundle' in result:
+    if 'bundle' in result and isinstance(result['bundle'], str) and result['bundle']:
         files['restoration-evidence.zip'] = from_url(result['bundle'], 'data:application/zip;base64,', 64 * 1024**2)
     full_bg_raw = None
     if isinstance(result.get('full_background_result'), str) and result['full_background_result']:
         full_bg_raw = from_url(result['full_background_result'], 'data:image/png;base64,', MAX_PNG)
         read_png(full_bg_raw, 'RGB')
+    if isinstance(uploaded_original_bytes, (bytes, bytearray)) and len(uploaded_original_bytes) > 0:
+        orig_b = bytes(uploaded_original_bytes)
+        need(sha(orig_b) == metadata['uploaded_bytes_sha256'], 'Queued original fingerprint differs.')
+        files['uploaded-original.bin'] = orig_b
+    incoming_bytes = sum(len(v) for v in files.values()) + (len(full_bg_raw) if full_bg_raw is not None else 0)
     with REGISTRY_LOCK:
         if key in ADMISSIONS:
-            return
-        need(len(ADMISSIONS) < 100, 'Completion review is full; restart the app to review more outputs.')
+            existing = ADMISSIONS[key]
+            ctx_pin = _verify_or_write_admission_files(existing['path'], files, full_bg_raw)
+            existing['pins'].update({name: sha(raw) for name, raw in files.items()})
+            if ctx_pin is not None:
+                existing['context_pin'] = ctx_pin
+            existing['disk_bytes'] = max(int(existing.get('disk_bytes', 0)), incoming_bytes)
+            ADMISSIONS.move_to_end(key)
+            return key
+        total_disk = sum(int(entry.get('disk_bytes', 0)) for entry in ADMISSIONS.values())
+        while ADMISSIONS and (len(ADMISSIONS) >= MAX_ADMISSIONS or total_disk + incoming_bytes > MAX_ADMISSIONS_DISK_BYTES):
+            old_key, old_entry = ADMISSIONS.popitem(last=False)
+            total_disk -= int(old_entry.get('disk_bytes', 0))
+            _cleanup_admission_dir(old_key, old_entry)
         path = STORE / 'admissions' / key
-        path.mkdir(parents=True, exist_ok=False)
-        for name, value in files.items():
-            save(path / name, value)
-        context_pin = None
-        if full_bg_raw is not None:
-            save(path / 'restoration-full-bg.png', full_bg_raw)
-            context_pin = sha(full_bg_raw)
+        context_pin = _verify_or_write_admission_files(path, files, full_bg_raw)
         ADMISSIONS[key] = {'path': path, 'metadata': metadata,
                            'pins': {name: sha(raw) for name, raw in files.items()},
-                           'context_pin': context_pin}
+                           'context_pin': context_pin,
+                           'disk_bytes': incoming_bytes}
+        return key
+
+
+def admit_restoration(body):
+    """Record actual successful HTTP /restore output, not a client-asserted model label."""
+    result = json.loads(body)
+    admit_restoration_result(result)
 
 
 class RestorationReceiptMiddleware:
@@ -251,18 +356,31 @@ def prepare(original, image, metadata_raw):
     key = metadata_key(metadata)
     need(key in ADMISSIONS, 'This restoration result was not produced in the current app session. Restore or choose Off again.')
     admitted = ADMISSIONS[key]
+    for name, expected in admitted['pins'].items():
+        pin_path = admitted['path'] / name
+        _require_ordinary_path(pin_path, directory=False)
+        need(sha(pin_path.read_bytes()) == expected, 'Retained restoration evidence changed.')
+    effective_original = original
+    if sha(original) != metadata['uploaded_bytes_sha256']:
+        retained_path = admitted['path'] / 'uploaded-original.bin'
+        if isinstance(metadata.get('queue_item'), dict) and os.path.lexists(retained_path):
+            _require_ordinary_path(retained_path, directory=False)
+            retained_orig = retained_path.read_bytes()
+            need(sha(retained_orig) == metadata['uploaded_bytes_sha256'],
+                 'The original or restoration result changed. Start a new review.')
+            effective_original = retained_orig
+        else:
+            need(False, 'The original or restoration result changed. Start a new review.')
     context_pin = admitted.get('context_pin')
     image_sha = sha(image)
     is_full_bg = bool(context_pin) and image_sha == context_pin
-    need(sha(original) == metadata['uploaded_bytes_sha256']
-         and (image_sha == metadata['result_file_sha256'] or is_full_bg),
+    need(image_sha == metadata['result_file_sha256'] or is_full_bg,
          'The original or restoration result changed. Start a new review.')
-    for name, expected in admitted['pins'].items():
-        need(sha((admitted['path'] / name).read_bytes()) == expected, 'Retained restoration evidence changed.')
     context_raw = None
     if context_pin:
         ctx_src = admitted['path'] / 'restoration-full-bg.png'
-        need(ctx_src.is_file(), 'Retained restoration evidence changed.')
+        need(os.path.lexists(ctx_src), 'Retained restoration evidence changed.')
+        _require_ordinary_path(ctx_src, directory=False)
         context_raw = ctx_src.read_bytes()
         need(sha(context_raw) == context_pin, 'Retained restoration evidence changed.')
     rgb = read_png(image, 'RGB')
@@ -270,7 +388,19 @@ def prepare(original, image, metadata_raw):
     need(isinstance(bounds, list) and len(bounds) == 4 and all(type(v) is int for v in bounds), 'Invalid observed support.')
     left, top, right, bottom = bounds
     need(0 <= left < right <= 256 and 0 <= top < bottom <= 256, 'Invalid observed support.')
-    native = restoration.picture_native(original, metadata.get('picture_crop'))
+    allow_full_frame = (
+        not metadata.get('capture_id')
+        and (
+            metadata.get('input_review') == 'picture_upload'
+            or bool(metadata.get('full_frame_ingestion'))
+            or bool(metadata.get('picture_crop'))
+        )
+    )
+    native = restoration.picture_native(
+        effective_original,
+        metadata.get('picture_crop'),
+        allow_full_frame=allow_full_frame,
+    )
     original256, observed, _, geometry = restoration.prepare_crop(native)
     need(bounds == geometry['observed_bounds_256'] and
          np.array_equal(read_png((admitted['path']/'original-256.png').read_bytes(), 'RGB'), original256),
@@ -284,13 +414,14 @@ def prepare(original, image, metadata_raw):
     path = STORE / 'sessions' / ident
     path.mkdir(parents=True, exist_ok=False)
     files = {name: (admitted['path']/name).read_bytes() for name in admitted['pins']}
-    files.update({'uploaded-original.bin': original, 'input.png': image, 'observed.png': png(observed.astype(np.uint8)*255)})
+    files.update({'uploaded-original.bin': effective_original, 'input.png': image, 'observed.png': png(observed.astype(np.uint8)*255)})
     for name, value in files.items():
         save(path/name, value)
     if context_raw is not None:
         save(path/'restoration-full-bg.png', context_raw)
     input_source_name = 'restoration-full-bg.png' if is_full_bg else 'restoration-result.png'
     SESSIONS[ident] = {'path': path, 'pins': {name: sha(value) for name, value in files.items()},
+                      'admission_key': key,
                       'context_pin': context_pin,
                       'input_source_name': input_source_name,
                       'bounds': bounds, 'restoration': metadata, 'proposals': {}, 'review': None}
@@ -396,6 +527,48 @@ def run_worker(record, kind, mask=None):
         STATE['active_worker'] = False
 
 
+def _merge_completion_operating_condition(restoration_meta, visibility):
+    """Merge R1 operating-envelope telemetry with Step 5 face-ROI occlusion coverage tier."""
+    base = restoration_meta.get('operating_condition') if isinstance(restoration_meta, dict) else None
+    if isinstance(base, dict):
+        merged = json.loads(json.dumps(base))
+    else:
+        merged = {
+            'tier': 'optimal',
+            'policy': 'operating-envelope-v1',
+            'advisory_codes': [],
+            'measurements': {},
+            'thresholds': {
+                'min_native_face_width_px': 24,
+                'max_dark_crush_ratio': 0.25,
+                'max_clipped_highlight_ratio': 0.06,
+                'max_pose_deg': 30.0,
+                'min_blur_variance': 6.5,
+                'occlusion_caution_pct': 50.0,
+                'occlusion_hard_block_pct': 65.0,
+            },
+        }
+    vis = visibility if isinstance(visibility, dict) else {}
+    occ_pct = round(float(vis.get('face_roi_occlusion_pct', 0.0)), 1)
+    cov_tier = str(vis.get('coverage_tier', 'ok'))
+    rejected = bool(vis.get('rejected', False))
+    measurements = merged.setdefault('measurements', {})
+    measurements['face_roi_occlusion_pct'] = occ_pct
+    measurements['coverage_tier'] = cov_tier
+    codes = list(merged.get('advisory_codes') or [])
+    if rejected or cov_tier == 'blocked':
+        if 'heavy_occlusion_blocked' not in codes:
+            codes.append('heavy_occlusion_blocked')
+        merged['tier'] = 'hard_blocked'
+    elif cov_tier == 'caution':
+        if 'moderate_high_occlusion_caution' not in codes:
+            codes.append('moderate_high_occlusion_caution')
+        if merged.get('tier') == 'optimal':
+            merged['tier'] = 'advisory'
+    merged['advisory_codes'] = codes
+    return merged
+
+
 def propose(ident):
     record = session(ident)
     from .completion_runtime import visibility_check256
@@ -462,9 +635,28 @@ def propose(ident):
             save(auto_mask_path, proposed_raw)
         result_meta = result['metadata']
 
+    if proposed.any():
+        proposal_visibility = auto_meta.get('visibility') if isinstance(auto_meta.get('visibility'), dict) else visibility_check256(
+            np.where(observed, proposed, 255).astype(np.uint8), observed=observed, rgb=rgb
+        )
+    else:
+        proposal_visibility = {
+            'rejected': False,
+            'face_covered_fraction': 0.0,
+            'face_roi_occlusion_pct': 0.0,
+            'coverage_tier': 'ok',
+            'rejection_reason': None,
+            'obliterated_features': [],
+        }
+
+    operating_condition = _merge_completion_operating_condition(record.get('restoration'), proposal_visibility)
     metadata = {
         **result_meta,
         'auto_covering': auto_meta,
+        'visibility': proposal_visibility,
+        'face_roi_occlusion_pct': float(proposal_visibility.get('face_roi_occlusion_pct', 0.0)),
+        'coverage_tier': str(proposal_visibility.get('coverage_tier', 'ok')),
+        'operating_condition': operating_condition,
         'proposed_mask_pixels': int((proposed > 0).sum()),
         'proposal_empty': not bool(proposed.any()),
     }
@@ -473,9 +665,20 @@ def propose(ident):
                                         'path': output, 'metadata': metadata,
                                         'sha256': sha(proposed_raw), 'supervisor': supervisor}
     record['review'] = None
+    if not proposed.any():
+        msg = 'No covering was proposed. This does not establish an uncovered face; paint any covered area.'
+    elif proposal_visibility.get('rejected'):
+        msg = proposal_visibility.get('rejection_reason') or 'Occlusion too high — reliable reconstruction is not possible; face is indistinguishable.'
+    elif proposal_visibility.get('coverage_tier') == 'caution':
+        msg = (
+            f"Moderate-high occlusion ({float(proposal_visibility.get('face_roi_occlusion_pct', 0.0)):.1f}% of face covered) "
+            "— verify or refine the detected mask before generating."
+        )
+    else:
+        msg = 'Correct the proposed area before confirming. Clear glasses and visible features must stay protected.'
     return {'proposal_id': proposal_id, 'proposal_png': restoration.url(proposed_raw),
-            'message': ('No covering was proposed. This does not establish an uncovered face; paint any covered area.'
-                        if not proposed.any() else 'Correct the proposed area before confirming. Clear glasses and visible features must stay protected.'),
+            'visibility': proposal_visibility,
+            'message': msg,
             'metadata': metadata}
 
 
@@ -484,14 +687,20 @@ def review(ident, mask_raw, proposal_id=''):
     mask = read_png(mask_raw, 'L')
     from .completion_runtime import visibility_check256
     observed = read_png((record['path']/'observed.png').read_bytes(), 'L') > 0
+    rgb = read_png((record['path']/'input.png').read_bytes(), 'RGB')
     need(not mask[~observed].any(), 'Removal must not include neutral padding.')
-    visibility = visibility_check256(np.where(observed, mask, 255), observed=observed)
-    need(not visibility['rejected'], 'Too little visible face remains. Upload a clearer or less-covered crop.')
+    visibility = visibility_check256(np.where(observed, mask, 255), observed=observed, rgb=(rgb if mask.any() else None))
+    need(
+        not visibility['rejected'],
+        visibility.get('rejection_reason') or 'Too little visible face remains. Upload a clearer or less-covered crop.',
+    )
     need(not proposal_id or proposal_id in record['proposals'], 'The proposal is stale. Review this mask again.')
     review_id = uuid.uuid4().hex
+    operating_condition = _merge_completion_operating_condition(record.get('restoration'), visibility)
     record['review'] = {'id': review_id, 'mask_sha256': sha(mask_raw), 'proposal_id': proposal_id}
-    save(record['path']/('review-'+review_id+'.json'), canonical({**record['review'], 'visibility': visibility}))
-    return {'review_id': review_id, 'mask_png': restoration.url(mask_raw), 'visibility': visibility}
+    record['review_visibility'] = visibility
+    save(record['path']/('review-'+review_id+'.json'), canonical({**record['review'], 'visibility': visibility, 'operating_condition': operating_condition}))
+    return {'review_id': review_id, 'mask_png': restoration.url(mask_raw), 'visibility': visibility, 'operating_condition': operating_condition}
 
 
 def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, proposal_id=''):
@@ -562,6 +771,11 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
     )
     neural_calls = raw_neural_calls
     input_source_name = record.get('input_source_name', 'restoration-result.png')
+    review_vis = record.get('review_visibility')
+    if not isinstance(review_vis, dict):
+        from .completion_runtime import visibility_check256
+        review_vis = visibility_check256(np.where(observed_bool, mask, 255), observed=observed_bool, rgb=(original if mask.any() else None))
+    operating_condition = _merge_completion_operating_condition(record.get('restoration'), review_vis)
     metadata = {**result['metadata'], 'source': source, 'proposal_id': proposal_id or None,
                 'auto_covering': proposal['metadata'].get('auto_covering') if proposal else None,
                 'review_id': review_id, 'restoration': record['restoration'], 'supervisor': supervisor,
@@ -569,6 +783,7 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
                 'outside_reviewed_support_exact_to': input_source_name,
                 'output_diagnostics': diagnostics,
                 'completion_quality': completion_quality,
+                'operating_condition': operating_condition,
                 'exact_hidden_identity_claimed': False, 'model_qualified': False}
     save(output/'combined-workflow.json', canonical(metadata))
     payloads = {name: (record['path']/name).read_bytes() for name in record['pins']}

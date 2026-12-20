@@ -618,11 +618,14 @@ class CompletionAPITests(unittest.TestCase):
         giant_prob = np.full((256, 256), 0.9, np.float32)
         giant_base = np.where(observed, 255, 0).astype(np.uint8)
         mask, meta = detect_face_covering(base_rgb, giant_prob, giant_base, observed)
-        self.assertTrue(meta['visibility_trimmed'])
         self.assertFalse(mask[~observed].any())
         self.assertGreater(int((mask > 0).sum()), 0)
-        vis = visibility_check256(np.where(observed, mask, 255))
-        self.assertFalse(vis['rejected'])
+        # Over-coverage inside the face ROI must NOT be silently peeled away; it must flag as blocked.
+        self.assertTrue(meta['over_coverage_blocked'])
+        self.assertEqual(meta['coverage_tier'], 'blocked')
+        self.assertGreaterEqual(meta['face_roi_occlusion_pct'], 65.0)
+        vis = visibility_check256(np.where(observed, mask, 255), observed=observed, rgb=base_rgb)
+        self.assertTrue(vis['rejected'])
 
     def _run_propose_review_generate(self, canvas_rgb, expected_neural_calls):
         from implementation.covering_detector import proposal_from_probability
@@ -1600,6 +1603,86 @@ class Phase3MaskRefinerAndAdaptiveRerankApiTests(unittest.TestCase):
                 with patch.object(api, 'run_worker', return_value=(bad_dir, bad_res, {'seconds': .02, 'active_owned_processes': 0})):
                     with self.assertRaisesRegex(ValueError, 'Invalid completion neural_calls receipt'):
                         api.generate(sid, mask_b, rev_bad['review_id'], True, True)
+
+    def test_h5_admit_restoration_rejects_tampered_file_symlink_and_cleans_evicted_dirs(self):
+        import os
+        import stat as stat_mod
+
+        def _make_resp(fill_val: int):
+            arr = np.full((256, 256, 3), fill_val, dtype=np.uint8)
+            raw = api.png(arr)
+            meta = {
+                'model': 'v3',
+                'selection': 'preconditioned_v34_codeformer',
+                'uploaded_bytes_sha256': api.sha(raw),
+                'result_file_sha256': api.sha(raw),
+                'restoration_applied': True,
+                'geometry': {'observed_bounds_256': [0, 0, 256, 256]},
+            }
+            resp = {
+                'metadata': meta,
+                'original_input': api.restoration.url(raw),
+                'prepared_input': api.restoration.url(raw),
+                'result': api.restoration.url(raw),
+            }
+            return resp, meta, raw
+
+        # 1) Pre-existing tampered file at admission path must fail closed (never re-pin altered bytes).
+        resp1, meta1, raw1 = _make_resp(120)
+        key1 = api.metadata_key(meta1)
+        admit_dir1 = api.STORE / 'admissions' / key1
+        admit_dir1.mkdir(parents=True, exist_ok=True)
+        tampered = api.png(np.full((256, 256, 3), 200, dtype=np.uint8))
+        (admit_dir1 / 'restoration-result.png').write_bytes(tampered)
+        with self.assertRaisesRegex(ValueError, 'Retained admission evidence differs'):
+            api.admit_restoration_result(resp1)
+        self.assertNotIn(key1, api.ADMISSIONS)
+
+        # 2) Symlink / NTFS reparse point on admission path must be rejected fail-closed.
+        import shutil
+        shutil.rmtree(admit_dir1)
+        resp2, meta2, _ = _make_resp(125)
+        key2 = api.metadata_key(meta2)
+        admit_dir2 = api.STORE / 'admissions' / key2
+        admit_dir2.mkdir(parents=True, exist_ok=True)
+        real_lstat = os.lstat
+
+        class _FakeReparseStat:
+            st_mode = stat_mod.S_IFDIR | 0o755
+            st_file_attributes = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+
+        def _lstat_reparse(p):
+            if Path(p) == admit_dir2:
+                return _FakeReparseStat()
+            return real_lstat(p)
+
+        with patch.object(api.os, 'lstat', side_effect=_lstat_reparse):
+            with self.assertRaisesRegex(ValueError, 'Symlinks and reparse points'):
+                api.admit_restoration_result(resp2)
+        self.assertNotIn(key2, api.ADMISSIONS)
+        shutil.rmtree(admit_dir2)
+
+        # 3) Evicted admission dirs are deleted unless referenced by an active session.
+        resp_a, meta_a, _ = _make_resp(130)
+        resp_b, meta_b, raw_b = _make_resp(135)
+        resp_c, meta_c, _ = _make_resp(140)
+        resp_d, meta_d, _ = _make_resp(145)
+        with patch.object(api, 'MAX_ADMISSIONS', 2):
+            key_a = api.admit_restoration_result(resp_a)
+            dir_a = api.ADMISSIONS[key_a]['path']
+            self.assertTrue(dir_a.is_dir())
+            key_b = api.admit_restoration_result(resp_b)
+            dir_b = api.ADMISSIONS[key_b]['path']
+            # Pin key_b via an active session so eviction does NOT delete dir_b.
+            api.SESSIONS['0' * 32] = {'admission_key': key_b, 'restoration': meta_b, 'path': dir_b, 'pins': {}}
+            key_c = api.admit_restoration_result(resp_c)
+            self.assertNotIn(key_a, api.ADMISSIONS)
+            self.assertFalse(dir_a.exists())
+            key_d = api.admit_restoration_result(resp_d)
+            self.assertNotIn(key_b, api.ADMISSIONS)
+            self.assertTrue(dir_b.is_dir())
+            self.assertIn(key_c, api.ADMISSIONS)
+            self.assertIn(key_d, api.ADMISSIONS)
 
 
 if __name__=='__main__': unittest.main()

@@ -49,10 +49,21 @@ def _sha(raw):
 
 def worker_python():
     from .environment import expected_environment
+    from .managed_paths import _ordinary_existing
     path = expected_environment() / 'capture' / 'Scripts' / 'python.exe'
-    if not path.is_file():
-        raise RuntimeError('Capture runtime is unavailable. Run install.bat to install it.')
-    return str(path)
+    if path.is_file():
+        _ordinary_existing(path, directory=False)
+        return str(path)
+    # Checkout-local test launch using a verified installed DGP runtime environment's paired capture interpreter.
+    exe = Path(sys.executable).resolve()
+    if exe.parent.name.lower() == 'scripts' and len(exe.parents) >= 2:
+        local = os.environ.get('LOCALAPPDATA', '')
+        dgp_root = (Path(local) / 'DGP').resolve() if local and Path(local).is_absolute() else None
+        sibling = exe.parents[1] / 'capture' / 'Scripts' / 'python.exe'
+        if dgp_root is not None and sibling.resolve().is_relative_to(dgp_root) and sibling.is_file():
+            _ordinary_existing(sibling, directory=False)
+            return str(sibling)
+    raise RuntimeError('Capture runtime is unavailable. Run install.bat to install it.')
 
 
 def _reserve(extra):
@@ -173,16 +184,19 @@ def _freeze_inner(raw, source_kind, source_time, owner, burst_raws=None, stream_
     warning = None
     use_details = detect_faces is _DEFAULT_DETECT_FACES
     face_crops = None
+    face_landmarks = None
     try:
         if use_details:
             recs = detect_face_details(im)
             faces = [r['box'] for r in recs]
             face_crops = [r['crop'] for r in recs]
+            face_landmarks = [r.get('landmarks') for r in recs]
         else:
             faces = detect_faces(im)
     except RuntimeError:
         faces = []
         face_crops = [] if use_details else None
+        face_landmarks = [] if use_details else None
         warning = 'Face detection is unavailable. Select the face area manually.'
     with LOCK:
         if len(FRAMES) >= 64:
@@ -204,6 +218,8 @@ def _freeze_inner(raw, source_kind, source_time, owner, burst_raws=None, stream_
                'faces': faces, 'detection_warning': warning, 'frame_url': '/capture/frames/' + ident + '/image'}
     if face_crops is not None:
         payload['face_crops'] = face_crops
+    if face_landmarks is not None:
+        payload['face_landmarks'] = face_landmarks
     if burst_entries:
         payload['burst_frame_count'] = 1 + len(burst_entries)
     return payload

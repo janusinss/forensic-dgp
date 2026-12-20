@@ -6,9 +6,10 @@
   let mode='picture', phase='review', view, cancelDecode;
   const video = $('capture-video'), canvas = $('capture-canvas'), ctx = canvas.getContext('2d');
   const clean = document.createElement('canvas'), cleanCtx = clean.getContext('2d');
-  let tokenPromise, media, fileUrl, streamId, streamTimer, streamImage, latestBlob, frameId, rect, faces = [], faceCrops = null, detectionWarning;
+  let tokenPromise, media, fileUrl, streamId, streamTimer, streamImage, latestBlob, frameId, rect, faces = [], faceCrops = null, faceLandmarks = null, detectionWarning;
   const frameCrops = new Map();
   let revision = 0, frozen = false, pending = false, drawing = false, gesture, allSelected = false, selectedFace = 1;
+  let frameIndexCounter = 0, currentFrameIndex = null, currentFrameTimestamp = null;
   let savedUpload, fileReady=false;
   const status = text => { $('capture-status').textContent = text; };
   const error = text => { $('capture-error').textContent = text; $('capture-error').classList.toggle('hidden', !text); };
@@ -19,7 +20,12 @@
   const cropKey = ({x,y,width,height}) => `${x},${y},${width},${height}`;
   function detectedCrops() {
     const seen = new Set();
-    return faces.map((box, index) => ({ rectangle: faceRectangle(box, index), faceNumber: index + 1 }))
+    return faces.map((box, index) => ({
+      rectangle: faceRectangle(box, index),
+      faceNumber: index + 1,
+      bbox: Array.isArray(box) ? [...box] : null,
+      landmarks_5pt: Array.isArray(faceLandmarks?.[index]) ? faceLandmarks[index] : null,
+    }))
       .filter(({ rectangle }) => {
         const key = cropKey(rectangle);
         if (seen.has(key)) return false;
@@ -45,6 +51,12 @@
     $('capture-stop').disabled = !sourceReady() && !pending;
     $('capture-use').disabled = pending || window.restorationInput?.busy || !frameId || (!allSelected && !validRect());
     $('capture-use').classList.toggle('hidden', !frameId || (!allSelected && !validRect()));
+    const addQueueBtn = $('capture-add-queue');
+    if (addQueueBtn) {
+      const canStage = Boolean(frameId && (allSelected || validRect()));
+      addQueueBtn.disabled = pending || !canStage;
+      addQueueBtn.classList.toggle('hidden', !canStage);
+    }
     updateDetected();
     $('capture-start').disabled = pending;
     $('capture-source').disabled = pending;
@@ -149,7 +161,7 @@
   function clearFrame() {
     frameCrops.clear();
     allSelected = false; selectedFace = 1;
-    drawing=false;gesture=undefined;frozen=false;view=undefined;frameId=undefined;rect=undefined;faces=[];faceCrops=null;detectionWarning=undefined;clean.width=clean.height=0;canvas.width=canvas.height=0;
+    drawing=false;gesture=undefined;frozen=false;view=undefined;frameId=undefined;rect=undefined;faces=[];faceCrops=null;faceLandmarks=null;detectionWarning=undefined;currentFrameIndex=null;currentFrameTimestamp=null;clean.width=clean.height=0;canvas.width=canvas.height=0;
     $('capture-canvas').classList.add('hidden');$('capture-crop-controls').classList.add('hidden');$('capture-faces').replaceChildren();
   }
   async function pollStream(version) {
@@ -231,11 +243,19 @@
       const data=new FormData();data.append('file',blob,'frozen-frame.png');data.append('source_kind',sourceKind);if(sourceKind==='video')data.append('source_time',String(sourceTime));
       const result=await(await request('/frames',{method:'POST',body:data})).json();if(version!==revision)return;
       frameId=result.frame_id;
+      currentFrameIndex = ++frameIndexCounter;
+      currentFrameTimestamp = sourceKind === 'video' && Number.isFinite(sourceTime) ? sourceTime : null;
       const rawFaces=Array.isArray(result.faces)?result.faces:[];
       const rawCrops=Array.isArray(result.face_crops)?result.face_crops:null;
-      const pairedFaces=rawFaces.map((box,index)=>({box,crop:rawCrops?.[index]??null})).sort((a,b)=>b.box[2]*b.box[3]-a.box[2]*a.box[3]);
+      const rawLandmarks=Array.isArray(result.face_landmarks)?result.face_landmarks:null;
+      const pairedFaces=rawFaces.map((box,index)=>({
+        box,
+        crop:rawCrops?.[index]??null,
+        landmarks:rawLandmarks?.[index]??null,
+      })).sort((a,b)=>b.box[2]*b.box[3]-a.box[2]*a.box[3]);
       faces=pairedFaces.map(entry=>entry.box);
       faceCrops=rawCrops?pairedFaces.map(entry=>entry.crop):null;
+      faceLandmarks=rawLandmarks?pairedFaces.map(entry=>entry.landmarks):null;
       frozen=true;view=makeView(clean.width,clean.height);$('capture-full-frame').setAttribute('aria-pressed','true');$('capture-view-label').textContent='Full frame';
       detectionWarning=result.detection_warning;
       $('capture-video').classList.add('hidden');$('capture-stream').classList.add('hidden');$('capture-canvas').classList.remove('hidden');
@@ -313,17 +333,22 @@
   }
   async function saveCrop() {
     if ($('capture-use').disabled) return;
-    const selection = allSelected ? detectedCrops() : [{ rectangle: rect, faceNumber: selectedFace }];
+    const selection = allSelected ? detectedCrops() : [{
+      rectangle: rect,
+      faceNumber: selectedFace,
+      bbox: Array.isArray(faces[selectedFace - 1]) ? [...faces[selectedFace - 1]] : [rect.x, rect.y, rect.width, rect.height],
+      landmarks_5pt: Array.isArray(faceLandmarks?.[selectedFace - 1]) ? faceLandmarks[selectedFace - 1] : null,
+    }];
     const version = revision;
     pending = true; update(); error('');
     try {
       const crops = [];
-      for (const { rectangle, faceNumber } of selection) {
+      for (const { rectangle, faceNumber, bbox, landmarks_5pt } of selection) {
         const crop = await captureCrop(rectangle, version).catch(problem => {
           throw new Error(`Face ${faceNumber} could not be loaded. ${problem.message}`);
         });
         if (version !== revision) return;
-        crops.push({ ...crop, faceNumber });
+        crops.push({ ...crop, faceNumber, bbox, landmarks_5pt, frameIndex: currentFrameIndex, timestampSec: currentFrameTimestamp });
       }
       const accepted = await window.restorationInput.useVideo(crops, {
         token: await tokenPromise, isCurrent: () => version === revision
@@ -341,7 +366,60 @@
       if (version === revision) { pending = false; update(); }
     }
   }
+  async function addToQueue() {
+    const btn = $('capture-add-queue');
+    if (!btn || btn.disabled) return;
+    if (typeof window.restorationInput?.stageVideoCrops !== 'function') {
+      await saveCrop();
+      return;
+    }
+    const selection = allSelected ? detectedCrops() : [{
+      rectangle: rect,
+      faceNumber: selectedFace,
+      bbox: Array.isArray(faces[selectedFace - 1]) ? [...faces[selectedFace - 1]] : [rect.x, rect.y, rect.width, rect.height],
+      landmarks_5pt: Array.isArray(faceLandmarks?.[selectedFace - 1]) ? faceLandmarks[selectedFace - 1] : null,
+    }];
+    const version = revision;
+    pending = true; update(); error('');
+    try {
+      const crops = [];
+      for (const { rectangle, faceNumber, bbox, landmarks_5pt } of selection) {
+        const crop = await captureCrop(rectangle, version).catch(problem => {
+          throw new Error(`Face ${faceNumber} could not be loaded. ${problem.message}`);
+        });
+        if (version !== revision) return;
+        crops.push({
+          ...crop,
+          faceNumber,
+          bbox,
+          landmarks_5pt,
+          frameIndex: currentFrameIndex,
+          timestampSec: currentFrameTimestamp,
+        });
+      }
+      const outcome = await window.restorationInput.stageVideoCrops(crops, {
+        token: await tokenPromise,
+        isCurrent: () => version === revision,
+      });
+      if (version !== revision) return;
+      if (!outcome || !outcome.ok) {
+        error(outcome?.error || $('brush-error').textContent || 'Could not add the selected face to the queue.');
+        return;
+      }
+      const countText = crops.length === 1 ? '1 face' : `${crops.length} faces`;
+      status(
+        outcome.enqueuedLive
+          ? `Added ${countText} directly to the running restoration queue. Resume video to keep picking frames.`
+          : `Added ${countText} to Selected Faces Basket (${outcome.basketCount} total). Resume video to pick another timestamp or click Restore Basket.`
+      );
+    } catch (problem) {
+      if (version === revision) error(problem.message);
+    } finally {
+      if (version === revision) { pending = false; update(); }
+    }
+  }
   $('capture-use').addEventListener('click',saveCrop);
+  if ($('capture-add-queue')) $('capture-add-queue').addEventListener('click', addToQueue);
   $('capture-queue-all').addEventListener('click',toggleDetected);
   $('capture-restore-upload').addEventListener('click',async()=>{if(savedUpload){const accepted=await window.restorationInput.use(savedUpload);if(accepted)$('capture-restore-upload').classList.add('hidden');}});
   window.addEventListener('picture:changed',event=>{if(!event.detail.captured){savedUpload=event.detail.file;$('capture-restore-upload').classList.add('hidden');}});
