@@ -582,8 +582,8 @@ class PostDefenseStep5OcclusionGateTests(unittest.TestCase):
         self.assertIn('id="step2-prefilter-card" class="step2-prefilter-card hidden"', html)
         self.assertIn('id="options-prefilter-compare" class="options-prefilter-compare hidden"', html)
         self.assertIn('id="step2-apply-periodic-filter" type="checkbox" switch checked', html)
-        self.assertIn("/static/viewport-workbench.css?v=37", html)
-        self.assertIn("/static/completion.js?v=21", html)
+        self.assertIn("/static/viewport-workbench.css?v=38", html)
+        self.assertIn("/static/completion.js?v=22", html)
         self.assertNotIn(" style=", html)
 
     @staticmethod

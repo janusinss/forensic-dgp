@@ -709,10 +709,11 @@ test('strict CSP compliance and pinned cache-busting query versions remain intac
   assert.equal(/\.style\./.test(queueJs), false, 'restoration_queue.js must have 0 .style.* writes');
   assert.equal(/\.style\./.test(capJs), false, 'capture.js must have 0 .style.* writes');
 
-  assert.ok(html.includes('/static/viewport-workbench.css?v=37'));
-  assert.ok(html.includes('/static/completion.js?v=21'));
+  assert.ok(html.includes('/static/completion.css?v=5'));
+  assert.ok(html.includes('/static/viewport-workbench.css?v=38'));
+  assert.ok(html.includes('/static/completion.js?v=22'));
   assert.ok(html.includes('/static/restoration_queue.js?v=4'));
-  assert.ok(html.includes('/static/implementation.js?v=56'));
+  assert.ok(html.includes('/static/implementation.js?v=57'));
   assert.ok(html.includes('/static/viewport-workbench.js?v=26'));
   assert.ok(html.includes('/static/capture.js?v=22'));
   assert.ok(html.includes('id="staged-faces-basket"'));
@@ -2668,4 +2669,187 @@ test('implementation.js pollLiveQueueOnce deduplicates warnings on repeated malf
   await h.flush();
   assert.equal(warnings.length, 3);
   assert.match(warnings[2], /Live queue status poll failed:.*Invalid JSON in queue status/);
+});
+
+test('Step 2 strength slider stays visible/enabled on all 12 filter presets with dynamic hint, and soft-review badge renders in basket & gallery', async () => {
+  class MiniClassList {
+    constructor() { this._set = new Set(); }
+    add(...xs) { xs.forEach(x => this._set.add(x)); }
+    remove(...xs) { xs.forEach(x => this._set.delete(x)); }
+    contains(x) { return this._set.has(x); }
+    toggle(x, force) {
+      const next = force === undefined ? !this._set.has(x) : Boolean(force);
+      if (next) this._set.add(x); else this._set.delete(x);
+      return next;
+    }
+  }
+  class MiniEl {
+    constructor(tag, id = '') {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.classList = new MiniClassList();
+      this.className = '';
+      this.children = [];
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.dataset = {};
+      this.textContent = '';
+      this.title = '';
+      this.value = '';
+      this.disabled = false;
+      this.checked = false;
+    }
+    append(...xs) { this.children.push(...xs); }
+    replaceChildren(...xs) { this.children = [...xs]; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    async dispatchEvent(evt) {
+      for (const fn of this.listeners.get(evt.type) || []) await fn(evt);
+    }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    closest() { return null; }
+    getContext() { return { clearRect() {}, drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(256 * 256 * 4) }), putImageData() {} }; }
+  }
+  const elements = new Map();
+  const byId = id => {
+    if (!elements.has(id)) {
+      const el = new MiniEl(id === 'step2-prep-preset' || id === 'brush-restoration' ? 'select' : 'div', id);
+      if (id === 'brush-restoration') el.value = 'auto';
+      if (id === 'brush-preparation') el.value = 'bypass';
+      if (id === 'step2-prep-preset') el.value = 'auto';
+      if (id === 'step2-prep-strength') el.value = '3.0';
+      if (id === 'step2-prep-strength-row') el.classList.add('hidden');
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+  const winListeners = new Map();
+  const winObj = {
+    captureGeometry: require('../static/capture_geometry.js'),
+    createLiveRestorationQueue: require('../static/restoration_queue.js').createLiveQueue,
+    addEventListener(t, fn) {
+      if (!winListeners.has(t)) winListeners.set(t, []);
+      winListeners.get(t).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of winListeners.get(evt.type) || []) fn(evt);
+    },
+    location: {},
+  };
+  const PNG_1X1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const sandbox = {
+    window: winObj,
+    document: {
+      getElementById: byId,
+      createElement: tag => new MiniEl(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    Image: class { constructor() { this.src = ''; this.naturalWidth = 256; this.naturalHeight = 256; } async decode() {} },
+    ImageData: class { constructor(d, w, h) { this.data = d; this.width = w; this.height = h; } },
+    Blob: class { constructor(p, o) { this.parts = p; this.type = o?.type || ''; this.size = 10; } },
+    File: class { constructor(p, n, o) { this.parts = p; this.name = n; this.type = o?.type || ''; this.size = 10; } },
+    FormData: class { constructor() { this._m = new Map(); } append(k, v) { this._m.set(k, v); } get(k) { return this._m.get(k); } },
+    Event: class { constructor(t) { this.type = t; } },
+    CustomEvent: class { constructor(t, i = {}) { this.type = t; this.detail = i.detail; } },
+    URL: { createObjectURL: () => PNG_1X1, revokeObjectURL() {} },
+    fetch: async (url) => {
+      if (url.endsWith('/status')) return { ok: true, json: async () => ({ available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0, controller: { selection: 'preconditioned_v34_codeformer' } }) };
+      if (url.endsWith('/stage-batch')) {
+        return {
+          ok: true,
+          json: async () => ({
+            staged: [
+              {
+                item_id: 'soft-1', crop_token: 'tok-1', face_label: 'cctv_low.png', thumbnail: PNG_1X1,
+                needs_crop_review: true, detection_score: 0.42,
+                precheck_pill: { label: 'Review crop', tone: 'advisory', reasons: ['Low-confidence face detection'] },
+              },
+              {
+                item_id: 'soft-2', crop_token: 'tok-2', face_label: 'cctv_warn.png', thumbnail: PNG_1X1,
+                needs_crop_review: true, detection_score: 0.51,
+                precheck_pill: { label: 'Warning', tone: 'warning', reasons: ['Blur'] },
+              },
+              {
+                item_id: 'ok-1', crop_token: 'tok-3', face_label: 'clear.png', thumbnail: PNG_1X1,
+                needs_crop_review: false, detection_score: 0.95,
+                precheck_pill: { label: 'Optimal', tone: 'optimal', reasons: [] },
+              },
+            ],
+            errors: [],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+    setTimeout, clearTimeout, setInterval, clearInterval, console,
+    Uint8Array, Uint8ClampedArray, Number, String, Array, Object, Math, JSON, Promise, Set, Map,
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'static', 'implementation.js'), 'utf8'), sandbox, { filename: 'implementation.js' });
+  await new Promise(r => setTimeout(r, 0));
+
+  const presets = [
+    'pixelate_degrid', 'gaussian_blur', 'mosaic_pixelation', 'lcd_moire_scanlines',
+    'macroblock_deblocking', 'noise_denoise', 'motion_blur', 'edge_deringing',
+    'gradient_debanding', 'tangent_antialiasing', 'chroma_debleeding', 'low_light_haze_glare',
+  ];
+  assert.equal(presets.length, 12);
+  for (const preset of presets) {
+    byId('step2-prep-preset').value = preset;
+    await byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+    assert.equal(byId('step2-prep-strength-row').classList.contains('hidden'), false, `${preset} must show strength row`);
+    assert.equal(byId('step2-prep-strength').disabled, false, `${preset} must enable strength input`);
+  }
+  for (const hiddenPreset of ['auto', 'none']) {
+    byId('step2-prep-preset').value = hiddenPreset;
+    await byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+    assert.equal(byId('step2-prep-strength-row').classList.contains('hidden'), true, `${hiddenPreset} must hide strength row`);
+    assert.equal(byId('step2-prep-strength').disabled, true, `${hiddenPreset} must disable strength input`);
+  }
+  byId('step2-prep-preset').value = 'gaussian_blur';
+  byId('step2-prep-strength').value = '1.5';
+  await byId('step2-prep-strength').dispatchEvent({ type: 'input' });
+  assert.equal(byId('step2-prep-strength-hint').textContent, 'Lighter than calibrated default');
+  byId('step2-prep-strength').value = '3.0';
+  await byId('step2-prep-strength').dispatchEvent({ type: 'input' });
+  assert.equal(byId('step2-prep-strength-hint').textContent, 'Calibrated default (3.0)');
+  byId('step2-prep-strength').value = '4.5';
+  await byId('step2-prep-strength').dispatchEvent({ type: 'input' });
+  assert.equal(byId('step2-prep-strength-hint').textContent, 'Stronger conditioning');
+
+  // Batch stage soft-review badges appear in Step 1 basket AND Step 2 gallery with score tooltip.
+  byId('picture-batch-files').files = [new sandbox.File(['a'], 'cctv_low.png', { type: 'image/png' })];
+  await byId('picture-batch-files').dispatchEvent({ type: 'change' });
+  await new Promise(r => setTimeout(r, 0));
+
+  const basketCards = byId('staged-faces-strip').children;
+  assert.equal(basketCards.length, 3);
+  const b0Badges = basketCards[0].children.filter(c => String(c.className).includes('staged-review-badge'));
+  const b1Badges = basketCards[1].children.filter(c => String(c.className).includes('staged-review-badge'));
+  const b2Badges = basketCards[2].children.filter(c => String(c.className).includes('staged-review-badge'));
+  assert.equal(b0Badges.length, 1, 'optimal->Review crop entry must carry .staged-review-badge without duplicating text');
+  assert.equal(b0Badges[0].textContent, 'Review crop');
+  assert.match(b0Badges[0].title, /0\.42/);
+  assert.equal(b1Badges.length, 1, 'warning+needs_crop_review must append distinct .staged-review-badge');
+  assert.equal(b1Badges[0].textContent, 'Review crop');
+  assert.match(b1Badges[0].title, /0\.51/);
+  assert.equal(b2Badges.length, 0, 'confident Optimal entry must not show .staged-review-badge');
+
+  await byId('basket-continue').dispatchEvent({ type: 'click' });
+  const galleryCards = byId('video-settings-gallery').children;
+  assert.equal(galleryCards.length, 3);
+  const g0Badges = galleryCards[0].children.filter(c => String(c.className).includes('staged-review-badge'));
+  const g1Badges = galleryCards[1].children.filter(c => String(c.className).includes('staged-review-badge'));
+  const g2Badges = galleryCards[2].children.filter(c => String(c.className).includes('staged-review-badge'));
+  assert.equal(g0Badges.length, 1);
+  assert.match(g0Badges[0].title, /0\.42/);
+  assert.equal(g1Badges.length, 1);
+  assert.match(g1Badges[0].title, /0\.51/);
+  assert.equal(g2Badges.length, 0);
 });

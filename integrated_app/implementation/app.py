@@ -1859,7 +1859,203 @@ OPERATOR_PREP_PRESETS = {
 }
 
 
-def _apply_operator_prep_preset(native, preset, strength=3.0, *, source_rgb=None, selected_rect=None):
+def _first_rgb_match(res, target_shape):
+    cand = res[0] if isinstance(res, tuple) and len(res) >= 1 else res
+    if isinstance(cand, np.ndarray) and cand.shape == target_shape and cand.dtype == np.uint8:
+        return cand
+    return None
+
+
+def _finite_num(value):
+    """Return finite float for non-bool numeric inputs, otherwise None."""
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)):
+        fval = float(value)
+        if math.isfinite(fval):
+            return fval
+    return None
+
+
+def _valid_pt2(pt):
+    """Return validated (x, y) finite float tuple for a 2D point, otherwise None."""
+    if isinstance(pt, (list, tuple, np.ndarray)) and len(pt) >= 2:
+        x = _finite_num(pt[0])
+        y = _finite_num(pt[1])
+        if x is not None and y is not None:
+            return x, y
+    return None
+
+
+def _valid_rect4(rect):
+    """Return validated 4-tuple of ints for finite non-bool box/rect sequences, otherwise None."""
+    if isinstance(rect, (list, tuple)) and len(rect) == 4:
+        vals = [_finite_num(v) for v in rect]
+        if all(v is not None for v in vals):
+            return int(vals[0]), int(vals[1]), int(vals[2]), int(vals[3])
+    return None
+
+
+def _modulate_solver_strength(native, solver_out, strength_f, *, second_pass_fn=None):
+    """Unified bounded strength modulation for calibrated degradation solvers.
+
+    Guarantees strength_f == 3.0 is bit-identical to solver_out, < 3.0 linearly blends
+    native -> solver_out, and > 3.0 applies a bounded second pass or clamped residual gain
+    (<= 1.75x, delta clamped to [-96, 96]) so 1.0 < 3.0 < 5.0 is strictly monotonic.
+    """
+    raw_s = _finite_num(strength_f)
+    s = max(0.5, min(8.0, raw_s if raw_s is not None else 3.0))
+    if abs(s - 3.0) < 1e-6:
+        return solver_out.copy(), 'baseline_1.0'
+    native_f = native.astype(np.float32)
+    solver_f = solver_out.astype(np.float32)
+    if s < 3.0:
+        alpha = s / 3.0
+        out = np.clip(np.rint(native_f + alpha * (solver_f - native_f)), 0.0, 255.0).astype(np.uint8)
+        return out, f'blend_{alpha:.2f}'
+    if second_pass_fn is not None:
+        try:
+            p2 = _first_rgb_match(second_pass_fn(solver_out), native.shape)
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            logging.getLogger(__name__).warning('Step 2 second-pass modulation failed; using gain fallback: %s', exc)
+            p2 = None
+        if p2 is not None and not np.array_equal(p2, solver_out):
+            p2_f = p2.astype(np.float32)
+            beta = min(1.0, (s - 3.0) / 2.0)
+            over = max(0.0, (s - 5.0) / 3.0) * 0.25
+            blended = solver_f + (beta + over) * (p2_f - solver_f)
+            if float(np.mean(np.abs(blended - native_f))) > float(np.mean(np.abs(solver_f - native_f))) + 0.05:
+                return np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8), 'second_pass_modulated'
+    gain = 1.0 + 0.55 * min(1.0, (s - 3.0) / 2.0) + 0.20 * max(0.0, (s - 5.0) / 3.0)
+    delta = np.clip((solver_f - native_f) * gain, -96.0, 96.0)
+    out = np.clip(np.rint(native_f + delta), 0.0, 255.0).astype(np.uint8)
+    return out, f'gain_{gain:.2f}'
+
+
+def _apply_upright_roll_on_crop(
+    rgb_arr,
+    *,
+    source_rgb=None,
+    selected_rect=None,
+    signals=None,
+    min_abs_roll=15.0,
+    face_record=None,
+):
+    """Apply bounded upright roll alignment on a crop using exact Auto Mode quality gates.
+
+    Reuses score >= 0.55, 15.0 <= |roll_deg| <= 45.0, min_side > 28, blur_variance >= 1.5;
+    leaves rgb_arr untouched on detector unavailability or unmet gates.
+    """
+    if not isinstance(rgb_arr, np.ndarray) or rgb_arr.ndim != 3 or rgb_arr.shape[2] != 3:
+        return rgb_arr, None
+    h_a, w_a = int(rgb_arr.shape[0]), int(rgb_arr.shape[1])
+    if min(h_a, w_a) <= 28:
+        return rgb_arr, None
+    if isinstance(signals, dict):
+        bv = signals.get('blur_variance')
+        if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(float(bv)) and float(bv) < 1.5:
+            return rgb_arr, None
+
+    rec = face_record
+    sel_rect = _valid_rect4(selected_rect)
+    origin_x, origin_y = (sel_rect[0], sel_rect[1]) if (rec is not None and sel_rect is not None) else (0, 0)
+    if rec is None:
+        from . import capture_api
+        use_details = capture_api.detect_faces is capture_api._DEFAULT_DETECT_FACES
+        if not use_details:
+            return rgb_arr, None
+
+        def _item_rank(item):
+            sc = _finite_num(item.get('score')) if isinstance(item, dict) else None
+            b4 = _valid_rect4(item.get('box')) if isinstance(item, dict) else None
+            area = max(0, b4[2]) * max(0, b4[3]) if b4 is not None else 0
+            return (sc if sc is not None else float('-inf'), area)
+
+        try:
+            with capture_api.DETECTION_LOCK:
+                raw_items = capture_api.detect_face_details(Image.fromarray(rgb_arr)) or []
+                items = [r for r in raw_items if isinstance(r, dict) and _finite_num(r.get('score')) is not None]
+                if items:
+                    rec = max(items, key=_item_rank)
+                    origin_x, origin_y = 0, 0
+                elif (
+                    isinstance(source_rgb, np.ndarray)
+                    and source_rgb.ndim == 3
+                    and sel_rect is not None
+                ):
+                    sx, sy, sw, sh = sel_rect
+                    src_items = capture_api.detect_face_details(Image.fromarray(source_rgb)) or []
+                    matched = []
+                    for item in src_items:
+                        if not isinstance(item, dict) or _finite_num(item.get('score')) is None:
+                            continue
+                        b4 = _valid_rect4(item.get('box'))
+                        if b4 is None:
+                            continue
+                        cx = b4[0] + b4[2] * 0.5
+                        cy = b4[1] + b4[3] * 0.5
+                        if sx <= cx < sx + sw and sy <= cy < sy + sh:
+                            matched.append(item)
+                    if matched:
+                        rec = max(matched, key=_item_rank)
+                        origin_x, origin_y = sx, sy
+        except (RuntimeError, OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning('Step 2 upright roll detection failed; keeping crop unrotated: %s', exc)
+            return rgb_arr, None
+
+    rec_score = _finite_num(rec.get('score')) if isinstance(rec, dict) else None
+    if rec_score is None or rec_score < 0.55:
+        return rgb_arr, None
+    fb_raw = rec.get('box')
+    if fb_raw is not None:
+        fb = _valid_rect4(fb_raw)
+        if fb is None or min(fb[2], fb[3]) <= 28:
+            return rgb_arr, None
+    roll_val = _finite_num(rec.get('roll_deg'))
+    min_roll = _finite_num(min_abs_roll)
+    if roll_val is None or min_roll is None:
+        return rgb_arr, None
+    if abs(roll_val) < min_roll or abs(roll_val) > 45.0:
+        return rgb_arr, None
+
+    import cv2
+
+    lms = rec.get('landmarks')
+    eye0 = _valid_pt2(lms[0]) if (isinstance(lms, (list, tuple, np.ndarray)) and len(lms) >= 2) else None
+    eye1 = _valid_pt2(lms[1]) if (isinstance(lms, (list, tuple, np.ndarray)) and len(lms) >= 2) else None
+    has_eyes = eye0 is not None and eye1 is not None
+    if has_eyes:
+        emx = 0.5 * (eye0[0] + eye1[0]) - origin_x
+        emy = 0.5 * (eye0[1] + eye1[1]) - origin_y
+        piv_x = float(np.clip(emx, 0.15 * w_a, 0.85 * w_a))
+        piv_y = float(np.clip(emy, 0.15 * h_a, 0.85 * h_a))
+    else:
+        piv_x, piv_y = w_a * 0.5, h_a * 0.5
+    mat = cv2.getRotationMatrix2D((piv_x, piv_y), roll_val, 1.0)
+    rotated = cv2.warpAffine(
+        rgb_arr,
+        mat,
+        (w_a, h_a),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return rotated, {
+        'applied': True,
+        'roll_deg': round(roll_val, 2),
+        'pivot': 'eye_midpoint' if has_eyes else 'crop_center',
+        'source_context': False,
+        'interpolation': 'INTER_CUBIC',
+        'border_mode': 'BORDER_REPLICATE',
+    }
+
+
+def _apply_operator_prep_preset(
+    native,
+    preset,
+    strength=3.0,
+    *,
+    source_rgb=None,
+    selected_rect=None,
+    allow_fbcnn=True,
+):
     """Apply an explicit CPU-only Step 2 operator preparation preset on native RGB uint8 crop.
 
     Zero neural calls; keeps native shape identical so Step 3 alignment, V3.4 restoration,
@@ -1868,11 +2064,26 @@ def _apply_operator_prep_preset(native, preset, strength=3.0, *, source_rgb=None
     import cv2
 
     preset_key = str(preset or 'auto').strip().lower()
-    strength_f = max(0.5, min(8.0, float(strength)))
+    raw_strength = _finite_num(strength)
+    strength_f = max(0.5, min(8.0, raw_strength if raw_strength is not None else 3.0))
     h, w = int(native.shape[0]), int(native.shape[1])
     side = max(1.0, float(max(h, w)))
     scale_px = side / 256.0
     label = OPERATOR_PREP_PRESETS.get(preset_key, preset_key)
+
+    parsed_rect = _valid_rect4(selected_rect)
+    valid_rect = None
+    if (
+        isinstance(source_rgb, np.ndarray)
+        and source_rgb.ndim == 3
+        and source_rgb.shape[2] == 3
+        and source_rgb.dtype == np.uint8
+        and parsed_rect is not None
+    ):
+        rx, ry, rw, rh = parsed_rect
+        src_h, src_w = int(source_rgb.shape[0]), int(source_rgb.shape[1])
+        if 0 <= rx and 0 <= ry and rw > 0 and rh > 0 and rx + rw <= src_w and ry + rh <= src_h and (rh, rw) == (h, w):
+            valid_rect = (rx, ry, rw, rh)
 
     if preset_key == 'none':
         return native.copy(), 'Direct / Unfiltered (no preparation applied)', {
@@ -1907,12 +2118,100 @@ def _apply_operator_prep_preset(native, preset, strength=3.0, *, source_rgb=None
         }
 
     if preset_key == 'mosaic_pixelation':
+        from .automatic_preparation import (
+            apply_uniform_crop_gaussian,
+            compute_uniform_crop_gaussian_radius,
+            prepare_mosaics,
+            tiny_crop_pixelation,
+        )
+        from .v34_probe import choose_closed_loop_mosaic_sigma
+
+        def _extract_mask(mask_bytes, rect_tuple=None):
+            if not mask_bytes:
+                return None
+            with Image.open(io.BytesIO(mask_bytes)) as m_im:
+                full_m = np.asarray(m_im) > 0
+            if rect_tuple is not None and source_rgb is not None and full_m.shape == source_rgb.shape[:2]:
+                rx_m, ry_m, rw_m, rh_m = rect_tuple
+                return full_m[ry_m:ry_m + rh_m, rx_m:rx_m + rw_m]
+            if full_m.shape == (h, w):
+                return full_m
+            return None
+
+        active_report = None
+        crop_mosaic_mask = None
+        crop_irregular_mask = None
+        mosaic_source_size = None
+
+        if valid_rect is not None:
+            _, m_rep, m_ev = prepare_mosaics(source_rgb)
+            if m_rep is not None:
+                c_mask = _extract_mask(m_ev.get('full-image-pixelation-mask.png'), valid_rect)
+                if c_mask is None or bool(c_mask.any()):
+                    active_report = m_rep
+                    crop_mosaic_mask = c_mask
+                    crop_irregular_mask = _extract_mask(m_ev.get('irregular-region-mask.png'), valid_rect)
+                    mosaic_source_size = (int(source_rgb.shape[1]), int(source_rgb.shape[0]))
+        if active_report is None and max(h, w) <= 64 and min(h, w) >= 32:
+            _, t_rep, t_ev = tiny_crop_pixelation(native)
+            if t_rep is not None:
+                active_report = t_rep
+                crop_mosaic_mask = _extract_mask(t_ev.get('tiny-crop-pixelation-mask.png'))
+        if active_report is None:
+            _, m_rep, m_ev = prepare_mosaics(native)
+            if m_rep is not None:
+                active_report = m_rep
+                crop_mosaic_mask = _extract_mask(m_ev.get('full-image-pixelation-mask.png'))
+                crop_irregular_mask = _extract_mask(m_ev.get('irregular-region-mask.png'))
+
+        if active_report is not None:
+            geom_pattern = active_report.get('geometric_mosaic_pattern')
+            base_radius_native = compute_uniform_crop_gaussian_radius(
+                native,
+                crop_mosaic_mask,
+                active_report,
+                source_size=mosaic_source_size,
+                irregular_mask=crop_irregular_mask,
+            )
+            cal_radius = float(base_radius_native)
+            sweep_rep = None
+            if min(h, w) >= 64:
+                try:
+                    cal_radius, _, sweep_rep = choose_closed_loop_mosaic_sigma(
+                        native,
+                        base_radius_native,
+                        geometric_pattern=geom_pattern,
+                        detected_period=active_report.get('detected_period_native'),
+                    )
+                except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                    logging.getLogger(__name__).warning('Closed-loop mosaic sigma sweep failed; using base radius: %s', exc)
+                    cal_radius = float(base_radius_native)
+            eff_radius = max(0.4 * scale_px, min(12.0 * scale_px, float(cal_radius) * (strength_f / 3.0)))
+            out = apply_uniform_crop_gaussian(native, eff_radius, geometric_pattern=geom_pattern)
+            if np.array_equal(out, native):
+                sig_sub = max(0.35, float(eff_radius))
+                out = cv2.GaussianBlur(native, (0, 0), sigmaX=sig_sub, sigmaY=sig_sub, borderType=cv2.BORDER_REFLECT_101)
+            sigma_at256 = round(float(eff_radius) / max(1e-6, scale_px), 2)
+            details = {
+                'preset': preset_key,
+                'strength': round(strength_f, 2),
+                'sigma_at256': sigma_at256,
+                'base_radius_native': round(float(base_radius_native), 4),
+                'calibrated_radius_native': round(float(cal_radius), 4),
+                'used_solver': True,
+                'used_mosaic_solver': True,
+            }
+            if sweep_rep is not None:
+                details['closed_loop_sigma_refinement'] = sweep_rep
+            return out, f'{label} ({sigma_at256:.1f} px calibrated)', details
+
         sigma_256 = 0.9 * strength_f
         sigma_nat = max(0.4, sigma_256 * scale_px)
         out = cv2.GaussianBlur(native, (0, 0), sigmaX=sigma_nat, sigmaY=sigma_nat, borderType=cv2.BORDER_REFLECT_101)
         return out, f'{label} ({sigma_256:.1f} px smoothing)', {
             'preset': preset_key, 'strength': round(strength_f, 2),
-            'sigma_at256': round(sigma_256, 2), 'used_solver': True,
+            'sigma_at256': round(sigma_256, 2), 'used_solver': False,
+            'used_mosaic_solver': False,
         }
 
     if preset_key == 'lcd_moire_scanlines':
@@ -1920,152 +2219,262 @@ def _apply_operator_prep_preset(native, preset, strength=3.0, *, source_rgb=None
 
         cur = native.copy()
         used = []
-        p_out, _ = prepare_periodic_lines(cur)
-        if p_out is not None and p_out.shape == cur.shape:
-            cur = p_out
-            used.append('periodic_lines')
-        v_out, _ = prepare_vertical_moire(cur)
-        if v_out is not None and v_out.shape == cur.shape:
-            cur = v_out
-            used.append('vertical_moire')
-        s_out, _ = prepare_scanlines(cur)
-        if s_out is not None and s_out.shape == cur.shape:
-            cur = s_out
-            used.append('scanlines')
-        lcd_rep = detect_lcd_grid_moire(cur)
-        if lcd_rep is not None:
-            cur = _apply_diagonal_lcd_grid_notch(cur, lcd_rep)
-            used.append('diagonal_lcd_notch')
+        det_type = ''
+        if valid_rect is not None:
+            rx_l, ry_l, rw_l, rh_l = valid_rect
+            p_out, p_info = prepare_periodic_lines(source_rgb)
+            if p_out is not None and isinstance(p_info, dict) and p_out.shape == source_rgb.shape:
+                cur = p_out[ry_l:ry_l + rh_l, rx_l:rx_l + rw_l].copy()
+                det_type = str(p_info.get('filter_type') or '')
+                used.append(det_type or 'periodic_lines')
+        if not used:
+            p_out, p_info = prepare_periodic_lines(cur)
+            if p_out is not None and isinstance(p_info, dict) and p_out.shape == cur.shape:
+                cur = p_out
+                det_type = str(p_info.get('filter_type') or '')
+                used.append(det_type or 'periodic_lines')
+
+        # 2D rectangular LCD grids: only run the orthogonal pass, never duplicate the axis already run.
+        if det_type == 'horizontal_scanlines':
+            v_out, _ = prepare_vertical_moire(cur)
+            if v_out is not None and v_out.shape == cur.shape and not np.array_equal(v_out, cur):
+                cur = v_out
+                used.append('vertical_moire')
+        elif det_type == 'vertical_moire':
+            s_out, _ = prepare_scanlines(cur)
+            if s_out is not None and s_out.shape == cur.shape and not np.array_equal(s_out, cur):
+                cur = s_out
+                used.append('scanlines')
+
+        diag_rep = _detect_diagonal_lcd_grid_moire(source_rgb) if valid_rect is not None else None
+        if diag_rep is None:
+            diag_rep = _detect_diagonal_lcd_grid_moire(cur)
+        if diag_rep is not None:
+            notched = _apply_diagonal_lcd_grid_notch(cur, diag_rep)
+            if not np.array_equal(notched, cur):
+                cur = notched
+                used.append('diagonal_lcd_notch')
+
+        mod_mode = 'fallback'
+        used_solver = bool(used) and not np.array_equal(cur, native)
+        if used_solver:
+            cur, mod_mode = _modulate_solver_strength(native, cur, strength_f)
+        else:
+            used = []
+            cur = native.copy()
+
         # Suppress residual chroma moire waves; if auto-SNR gates didn't trip, add gentle de-grid smoothing.
         ycrcb = cv2.cvtColor(cur, cv2.COLOR_RGB2YCrCb)
-        sig_c = max(0.8, 0.95 * strength_f * scale_px)
+        sig_c = max(0.35, 0.95 * strength_f * scale_px)
         ycrcb[..., 1] = cv2.GaussianBlur(ycrcb[..., 1], (0, 0), sigmaX=sig_c, sigmaY=sig_c, borderType=cv2.BORDER_REFLECT_101)
         ycrcb[..., 2] = cv2.GaussianBlur(ycrcb[..., 2], (0, 0), sigmaX=sig_c, sigmaY=sig_c, borderType=cv2.BORDER_REFLECT_101)
-        if not used:
-            sig_y = max(0.5, 0.55 * strength_f * scale_px)
+        if not used_solver:
+            sig_y = max(0.25, 0.55 * strength_f * scale_px)
             ycrcb[..., 0] = cv2.GaussianBlur(ycrcb[..., 0], (0, 0), sigmaX=sig_y, sigmaY=sig_y, borderType=cv2.BORDER_REFLECT_101)
             used.append('degrid_smooth_fallback')
         out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
         return out, f'{label} ({", ".join(used)})', {
             'preset': preset_key, 'strength': round(strength_f, 2),
-            'stages': used, 'used_solver': True,
+            'stages': used, 'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     def _first_rgb(res):
-        cand = res[0] if isinstance(res, tuple) and len(res) >= 1 else res
-        if isinstance(cand, np.ndarray) and cand.shape == native.shape and cand.dtype == np.uint8:
-            return cand
-        return None
+        return _first_rgb_match(res, native.shape)
 
     if preset_key == 'macroblock_deblocking':
         from .macroblock_deblocking import prepare_macroblock_deblocking
 
-        out = _first_rgb(prepare_macroblock_deblocking(native, allow_fbcnn=False))
-        used_solver = out is not None
-        if not used_solver:
+        crop_origin = (parsed_rect[0], parsed_rect[1]) if parsed_rect is not None else (0, 0)
+        use_fbcnn = bool(allow_fbcnn)
+        try:
+            out = _first_rgb(prepare_macroblock_deblocking(native, origin=crop_origin, allow_fbcnn=use_fbcnn))
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            logging.getLogger(__name__).warning('Macroblock deblocking with FBCNN failed; falling back to CPU solver: %s', exc)
+            use_fbcnn = False
+            out = _first_rgb(prepare_macroblock_deblocking(native, origin=crop_origin, allow_fbcnn=False))
+        if (out is None or np.array_equal(out, native)) and use_fbcnn:
+            try:
+                from .jpeg_deblocking import prepare_fbcnn_deblocking
+
+                fb_out = _first_rgb(prepare_fbcnn_deblocking(native, origin=crop_origin, require_seams=True))
+                if fb_out is not None and not np.array_equal(fb_out, native):
+                    out = fb_out
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                logging.getLogger(__name__).warning('FBCNN fallback deblocking failed: %s', exc)
+        used_solver = out is not None and not np.array_equal(out, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            out, mod_mode = _modulate_solver_strength(
+                native,
+                out,
+                strength_f,
+                second_pass_fn=lambda img: prepare_macroblock_deblocking(img, origin=crop_origin, allow_fbcnn=False),
+            )
+        else:
             sig_c = float(12.0 + 6.0 * strength_f)
             sig_s = max(1.5, float(0.85 * strength_f * scale_px))
             out = cv2.bilateralFilter(native, d=0, sigmaColor=sig_c, sigmaSpace=sig_s)
         return out, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     if preset_key == 'noise_denoise':
         from .noise_denoise import prepare_noise_denoise
 
         out = _first_rgb(prepare_noise_denoise(native))
-        used_solver = out is not None
-        if not used_solver:
+        used_solver = out is not None and not np.array_equal(out, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            out, mod_mode = _modulate_solver_strength(
+                native, out, strength_f, second_pass_fn=prepare_noise_denoise
+            )
+        else:
             h_luma = float(3.0 + 1.8 * strength_f)
             h_col = float(4.0 + 2.0 * strength_f)
             out = cv2.fastNlMeansDenoisingColored(native, None, h_luma, h_col, 7, 15)
         return out, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     if preset_key == 'motion_blur':
         from .motion_blur import prepare_motion_deblur
 
         out = _first_rgb(prepare_motion_deblur(native))
-        used_solver = out is not None
-        if not used_solver:
-            sig_nat = max(0.5, 0.45 * strength_f * scale_px)
+        used_solver = out is not None and not np.array_equal(out, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            out, mod_mode = _modulate_solver_strength(
+                native, out, strength_f, second_pass_fn=prepare_motion_deblur
+            )
+        else:
+            sig_nat = max(0.55, 0.45 * strength_f * scale_px)
             blur = cv2.GaussianBlur(native, (0, 0), sigmaX=sig_nat, sigmaY=sig_nat, borderType=cv2.BORDER_REFLECT_101)
-            out = cv2.addWeighted(native, 1.35, blur, -0.35, 0.0)
+            amount = min(0.85, 0.15 + 0.10 * strength_f)
+            out = cv2.addWeighted(native, 1.0 + amount, blur, -amount, 0.0)
         return out, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     if preset_key == 'edge_deringing':
         from .deringing import prepare_deringing
 
         out = _first_rgb(prepare_deringing(native))
-        used_solver = out is not None
-        if not used_solver:
+        used_solver = out is not None and not np.array_equal(out, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            out, mod_mode = _modulate_solver_strength(
+                native, out, strength_f, second_pass_fn=prepare_deringing
+            )
+        else:
             out = cv2.bilateralFilter(native, d=5, sigmaColor=float(14.0 + 5.0 * strength_f), sigmaSpace=max(1.5, float(0.7 * strength_f * scale_px)))
         return out, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     if preset_key == 'gradient_debanding':
         from .debanding import prepare_debanding
 
         out = _first_rgb(prepare_debanding(native))
-        used_solver = out is not None
-        if not used_solver:
+        used_solver = out is not None and not np.array_equal(out, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            out, mod_mode = _modulate_solver_strength(
+                native, out, strength_f, second_pass_fn=prepare_debanding
+            )
+        else:
             out = cv2.bilateralFilter(native, d=7, sigmaColor=float(8.0 + 3.0 * strength_f), sigmaSpace=max(2.0, float(1.1 * strength_f * scale_px)))
         return out, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     if preset_key == 'tangent_antialiasing':
         from .antialiasing import prepare_antialiasing
 
         out = _first_rgb(prepare_antialiasing(native))
-        used_solver = out is not None
-        if not used_solver:
-            sig_nat = max(0.4, 0.45 * strength_f * scale_px)
+        used_solver = out is not None and not np.array_equal(out, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            out, mod_mode = _modulate_solver_strength(
+                native, out, strength_f, second_pass_fn=prepare_antialiasing
+            )
+        else:
+            sig_nat = max(0.5, 0.45 * strength_f * scale_px)
             out = cv2.GaussianBlur(native, (0, 0), sigmaX=sig_nat, sigmaY=sig_nat, borderType=cv2.BORDER_REFLECT_101)
         return out, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     if preset_key == 'chroma_debleeding':
         from .color_bleeding import prepare_color_bleeding
 
-        out = _first_rgb(prepare_color_bleeding(native))
-        used_solver = out is not None
-        if not used_solver:
+        solver_out = _first_rgb(prepare_color_bleeding(native))
+        used_solver = solver_out is not None and not np.array_equal(solver_out, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            out, mod_mode = _modulate_solver_strength(
+                native, solver_out, strength_f, second_pass_fn=prepare_color_bleeding
+            )
+            if strength_f > 3.0 and float(np.mean(np.abs(out.astype(np.float32) - solver_out.astype(np.float32)))) < 0.08:
+                ycrcb = cv2.cvtColor(out, cv2.COLOR_RGB2YCrCb)
+                sig_c = float(10.0 + 4.0 * (strength_f - 3.0))
+                sig_s = max(1.5, float(0.7 * (strength_f - 2.0) * scale_px))
+                ycrcb[..., 1] = cv2.bilateralFilter(ycrcb[..., 1], d=5, sigmaColor=sig_c, sigmaSpace=sig_s)
+                ycrcb[..., 2] = cv2.bilateralFilter(ycrcb[..., 2], d=5, sigmaColor=sig_c, sigmaSpace=sig_s)
+                out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
+                mod_mode = 'chroma_bilateral_boost'
+        else:
             ycrcb = cv2.cvtColor(native, cv2.COLOR_RGB2YCrCb)
-            sig_s = max(1.5, float(0.9 * strength_f * scale_px))
+            sig_s = max(1.0, float(1.1 * strength_f * scale_px))
             sig_c = float(12.0 + 4.0 * strength_f)
-            ycrcb[..., 1] = cv2.bilateralFilter(ycrcb[..., 1], d=5, sigmaColor=sig_c, sigmaSpace=sig_s)
-            ycrcb[..., 2] = cv2.bilateralFilter(ycrcb[..., 2], d=5, sigmaColor=sig_c, sigmaSpace=sig_s)
-            out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
+            d_k = max(5, int(round(3.0 + 2.0 * strength_f)) | 1)
+            ycrcb[..., 1] = cv2.bilateralFilter(ycrcb[..., 1], d=d_k, sigmaColor=sig_c, sigmaSpace=sig_s)
+            ycrcb[..., 2] = cv2.bilateralFilter(ycrcb[..., 2], d=d_k, sigmaColor=sig_c, sigmaSpace=sig_s)
+            base_out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
+            if strength_f < 3.0:
+                alpha_c = max(0.25, strength_f / 3.0)
+                out = np.clip(
+                    np.rint(
+                        native.astype(np.float32)
+                        + alpha_c * (base_out.astype(np.float32) - native.astype(np.float32))
+                    ),
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
+            else:
+                out = base_out
         return out, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     if preset_key == 'low_light_haze_glare':
         from .cast_dehaze import prepare_cast_dehaze, prepare_low_light_glare
 
         cur = native.copy()
-        used_solver = False
         c_out = _first_rgb(prepare_cast_dehaze(cur))
         if c_out is not None:
             cur = c_out
-            used_solver = True
         l_out = _first_rgb(prepare_low_light_glare(cur))
         if l_out is not None:
             cur = l_out
-            used_solver = True
-        if not used_solver:
+        used_solver = not np.array_equal(cur, native)
+        mod_mode = 'fallback'
+        if used_solver:
+            cur, mod_mode = _modulate_solver_strength(native, cur, strength_f)
+        else:
             lab = cv2.cvtColor(cur, cv2.COLOR_RGB2LAB)
             clahe = cv2.createCLAHE(clipLimit=float(1.2 + 0.35 * strength_f), tileGridSize=(4, 4))
             lab[..., 0] = clahe.apply(lab[..., 0])
             cur = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
         return cur, f'{label} (strength {strength_f:.1f})', {
-            'preset': preset_key, 'strength': round(strength_f, 2), 'used_solver': used_solver,
+            'preset': preset_key, 'strength': round(strength_f, 2),
+            'used_solver': used_solver, 'modulation': mod_mode,
         }
 
     raise ValueError(f'Unknown preparation filter preset: {preset_key}')
@@ -2085,9 +2494,9 @@ def _summarize_prep_preview(auto_decision, step2_modified):
     if isinstance(stages, list) and stages:
         pretty = ', '.join(str(s).replace('_', ' ') for s in stages)
         return f'Auto: {pretty}'
-    radius = auto_decision.get('Gaussian_radius_at256')
-    if isinstance(radius, (int, float)):
-        return f'Auto: {float(radius):.1f} px smoothing ({route.replace("_", " ")})'
+    radius = _finite_num(auto_decision.get('Gaussian_radius_at256'))
+    if radius is not None:
+        return f'Auto: {radius:.1f} px smoothing ({route.replace("_", " ")})'
     return f'Auto: {route.replace("_", " ")}'
 
 
@@ -2713,11 +3122,11 @@ def assess_operating_condition(
         and math.isfinite(float(face_roi_occlusion_pct))
         else None
     )
-    if coverage_tier == 'blocked' or (occ_pct is not None and occ_pct >= 65.0):
+    if coverage_tier == 'blocked' or (coverage_tier is None and occ_pct is not None and occ_pct >= 65.0):
         tier = 'hard_blocked'
     elif any(code in _OUT_OF_SCOPE_ADVISORY_CODES for code in advisory_codes):
         tier = 'out_of_scope_warning'
-    elif advisory_codes or coverage_tier == 'caution' or (occ_pct is not None and occ_pct >= 50.0):
+    elif advisory_codes or coverage_tier == 'caution' or (coverage_tier is None and occ_pct is not None and occ_pct >= 50.0):
         tier = 'advisory'
     else:
         tier = 'optimal'
@@ -2866,7 +3275,28 @@ def _execute_restore_pipeline(
                 strength_val,
                 source_rgb=working_full_rgb,
                 selected_rect=rectangle,
+                allow_fbcnn=(not preview_only),
             )
+            if preset_key != 'none':
+                prepared_native, preset_align = _apply_upright_roll_on_crop(
+                    prepared_native,
+                    source_rgb=working_full_rgb,
+                    selected_rect=rectangle,
+                    signals=signals,
+                    min_abs_roll=15.0,
+                )
+                if preset_align is not None:
+                    alignment_info = preset_align
+                try:
+                    from .v34_probe import probe_v34
+
+                    v34_before = probe_v34(native, include_photo=True)
+                    v34_after = probe_v34(prepared_native, include_photo=True)
+                    preset_details['v34_probe'] = {'before': v34_before, 'after': v34_after}
+                except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                    logging.getLogger(__name__).warning('V3.4 probe telemetry failed for preset %s: %s', preset_key, exc)
+                    preset_details['v34_probe'] = None
+                    preset_details['v34_probe_error'] = type(exc).__name__
             selected = png(prepared_native)
             prepared, _, _, _ = prepare_crop(prepared_native)
             changed_native_px = int(np.any(prepared_native != native, axis=2).sum())
@@ -2881,6 +3311,8 @@ def _execute_restore_pipeline(
                 'changed_native_pixels': changed_native_px,
                 'details': preset_details,
             }
+            if alignment_info is not None:
+                auto_decision['alignment'] = alignment_info
             operator_prep_report = {
                 'preset': preset_key,
                 'preset_label': OPERATOR_PREP_PRESETS[preset_key],
@@ -3725,7 +4157,29 @@ def _execute_restore_pipeline(
                         cur_probe = probe_v34(current_rgb, include_photo=True) or cur_probe
                     else:
                         diag_rep = _detect_diagonal_lcd_grid_moire(current_rgb)
-                        if diag_rep is not None and float(diag_rep.get('peak_snr', 0.0)) >= 100.0:
+                        if (
+                            diag_rep is None
+                            and selected_rectangle is not None
+                            and source_rgb is not None
+                            and not applied_stages
+                        ):
+                            diag_rep = _detect_diagonal_lcd_grid_moire(source_rgb)
+                        _diag_snr = float(diag_rep.get('peak_snr', 0.0)) if diag_rep is not None else 0.0
+                        _diag_q = [float(v) for v in (diag_rep.get('quadrant_snrs') or [])] if diag_rep is not None else []
+                        _diag_pwr = float(diag_rep.get('peak_power', 0.0)) if diag_rep is not None else 0.0
+                        _diag_confirmed = (
+                            diag_rep is not None
+                            and (
+                                _diag_snr >= 100.0
+                                or (
+                                    _diag_snr >= 75.0
+                                    and len(_diag_q) == 4
+                                    and all(v >= 18.0 for v in _diag_q)
+                                    and _diag_pwr >= 1800.0
+                                )
+                            )
+                        )
+                        if _diag_confirmed:
                             notched = _apply_diagonal_lcd_grid_notch(current_rgb, diag_rep)
                             if not np.array_equal(notched, current_rgb):
                                 current_rgb = notched
@@ -3771,19 +4225,32 @@ def _execute_restore_pipeline(
                         cur_probe = noise_after or cur_probe
 
                 # 3) Linear motion-blur conditioning (closes V3.4's motion-smear p_clean blindspot).
-                if not applied_stages and censor_bar_mask is None:
-                    mot_out, mot_report, mot_evidence = prepare_motion(current_rgb, probe_fn=probe_v34)
-                    if mot_out is not None and mot_report is not None:
-                        current_rgb = mot_out
-                        applied_stages.append('motion_deblur')
-                        stage_reports['motion_deblur'] = mot_report
-                        stage_evidence.update(mot_evidence)
-                        cur_probe = probe_v34(current_rgb, include_photo=True) or cur_probe
+                _MOTION_COMPATIBLE_STAGES = {'scanline_cleanup', 'vertical_moire', 'lcd_grid_notch', 'noise_denoise'}
+                if censor_bar_mask is None and (
+                    not applied_stages or set(applied_stages).issubset(_MOTION_COMPATIBLE_STAGES)
+                ):
+                    if not applied_stages or not is_clean_control_probe(cur_probe):
+                        mot_out, mot_report, mot_evidence = prepare_motion(current_rgb, probe_fn=probe_v34)
+                        if mot_out is not None and mot_report is not None:
+                            mot_after = probe_v34(mot_out, include_photo=True)
+                            accept_mot = True
+                            if applied_stages:
+                                accept_mot = bool(
+                                    not is_clean_control_probe(cur_probe)
+                                    and stage_reflection_accept(cur_probe, mot_after, 'motion_deblur')[0]
+                                )
+                            if accept_mot:
+                                current_rgb = mot_out
+                                applied_stages.append('motion_deblur')
+                                stage_reports['motion_deblur'] = mot_report
+                                stage_evidence.update(mot_evidence)
+                                cur_probe = mot_after or cur_probe
 
                 # 4) Photometric conditioning (color cast, haze, low-light Retinex, glare shoulder)
                 # damped by V34PhotoCorrectNet g_photo and verified by V3.4 reflection rollback.
                 # Guardrail #1: skip photometric contrast expansion after vertical_moire/lcd_grid_notch
                 # so haze_dehaze never re-amplifies any faint residual monitor stripes.
+                photo_applied = False
                 if 'vertical_moire' not in applied_stages and 'lcd_grid_notch' not in applied_stages:
                     cd_out, cd_route, cd_report, cd_evidence = prepare_photometric(current_rgb, v34_probe=cur_probe)
                     if cd_out is not None and cd_route is not None and cd_report is not None:
@@ -3795,10 +4262,31 @@ def _execute_restore_pipeline(
                             stage_reports[cd_route] = cd_report
                             stage_evidence.update(cd_evidence)
                             cur_probe = cd_after or cur_probe
+                            photo_applied = True
 
-                # 4b) Guardrail #2: strictly gated mild shadow lift for extreme-blur dark eye sockets only
-                # (only when no other artifact restoration stage has already conditioned the crop).
-                if not applied_stages:
+                # 4a) Guarded post-photometric motion-blur check when photometric lifting exposed linear motion blur.
+                _MOTION_POST_PHOTO_STAGES = _MOTION_COMPATIBLE_STAGES | {
+                    'color_cast_balance', 'haze_dehaze', 'low_light_recovery', 'glare_recovery'
+                }
+                if (
+                    photo_applied
+                    and 'motion_deblur' not in applied_stages
+                    and censor_bar_mask is None
+                    and set(applied_stages).issubset(_MOTION_POST_PHOTO_STAGES)
+                    and not is_clean_control_probe(cur_probe)
+                ):
+                    mot_out, mot_report, mot_evidence = prepare_motion(current_rgb, probe_fn=probe_v34)
+                    if mot_out is not None and mot_report is not None:
+                        mot_after = probe_v34(mot_out, include_photo=True)
+                        if stage_reflection_accept(cur_probe, mot_after, 'motion_deblur')[0]:
+                            current_rgb = mot_out
+                            applied_stages.append('motion_deblur')
+                            stage_reports['motion_deblur'] = mot_report
+                            stage_evidence.update(mot_evidence)
+                            cur_probe = mot_after or cur_probe
+
+                # 4b) Guardrail #2: strictly gated mild shadow lift for extreme-blur dark eye sockets only.
+                if not applied_stages or set(applied_stages).issubset({'low_light_recovery', 'noise_denoise', 'color_cast_balance'}):
                     from .cast_dehaze import (
                         apply_extreme_blur_dark_socket_lift,
                         detect_extreme_blur_dark_sockets,
@@ -4299,6 +4787,15 @@ def _execute_restore_pipeline(
         diagnostics['after'] = {
             name: output_signals[name] for name in ('blur_variance', 'noise_sigma_255')
         }
+        if (
+            applied
+            and isinstance(worker, dict)
+            and isinstance(worker.get('face_isolation'), dict)
+            and worker['face_isolation'].get('applied')
+        ):
+            _face_bv = worker['face_isolation'].get('face_blur_variance')
+            if isinstance(_face_bv, (int, float)) and not isinstance(_face_bv, bool) and math.isfinite(float(_face_bv)):
+                diagnostics['after']['face_blur_variance'] = float(_face_bv)
         metadata = {'selection': ARMS[model], 'model': model, 'restoration_requested': restoration,
                     'input_review': input_review,
                     'restoration_applied': bool(applied), 'preparation_applied': preparation is not None,

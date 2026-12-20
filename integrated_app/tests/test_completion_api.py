@@ -1684,5 +1684,423 @@ class Phase3MaskRefinerAndAdaptiveRerankApiTests(unittest.TestCase):
             self.assertIn(key_c, api.ADMISSIONS)
             self.assertIn(key_d, api.ADMISSIONS)
 
+    def test_b3_prepare_face_roi_refine_mask_clean_edges_and_step5_alt_view(self):
+        from fastapi import FastAPI
+        from implementation.completion_runtime import model_contract
+
+        # Build isolated face canvas (#808080 background) + distinct full-background canvas.
+        iso_rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        iso_rgb[50:220, 60:196] = (185, 148, 130)
+        iso_rgb[140:200, 90:166] = (40, 120, 215)  # blue mask
+        full_bg_rgb = np.full((256, 256, 3), (30, 55, 85), dtype=np.uint8)
+        full_bg_rgb[50:220, 60:196] = iso_rgb[50:220, 60:196]
+
+        iso_raw = api.png(iso_rgb)
+        full_bg_raw = api.png(full_bg_rgb)
+        _, _, _, geom = api.restoration.prepare_crop(iso_rgb)
+        meta = {
+            'model': 'v3',
+            'selection': 'preconditioned_v34_codeformer',
+            'uploaded_bytes_sha256': api.sha(iso_raw),
+            'result_file_sha256': api.sha(iso_raw),
+            'restoration_applied': True,
+            'geometry': geom,
+        }
+        admit_resp = {
+            'metadata': meta,
+            'original_input': api.restoration.url(iso_raw),
+            'prepared_input': api.restoration.url(iso_raw),
+            'result': api.restoration.url(iso_raw),
+            'full_background_result': api.restoration.url(full_bg_raw),
+        }
+        api.admit_restoration(api.canonical(admit_resp))
+
+        # 1) /prepare returns additive face_roi_* metadata (valid L256 binary PNG + bounds + pixels + source).
+        prep = api.prepare(iso_raw, iso_raw, api.canonical(meta))
+        sid = prep['session_id']
+        self.assertIn('face_roi_png', prep)
+        self.assertTrue(prep['face_roi_png'].startswith('data:image/png;base64,'))
+        roi_arr = api.read_png(base64.b64decode(prep['face_roi_png'].split(',', 1)[1]), 'L')
+        self.assertEqual(int((roi_arr > 0).sum()), prep['face_roi_pixels'])
+        self.assertGreater(prep['face_roi_pixels'], 0)
+        self.assertEqual(len(prep['face_roi_bounds']), 4)
+        self.assertIn(prep['face_roi_source'], ('2d106det_hull', 'yunet_ellipse', 'static_ellipse'))
+
+        # 2) /refine-mask route registered, zero neural calls, fills pinhole, does not mutate record['review'].
+        app = FastAPI()
+        api.register(app)
+        refine_routes = [r for r in app.routes if getattr(r, 'path', '') == '/face/completion/refine-mask']
+        self.assertEqual(len(refine_routes), 1)
+
+        raw_mask = np.zeros((256, 256), dtype=np.uint8)
+        raw_mask[141:199, 91:165] = 255
+        raw_mask[162:172, 120:136] = 0  # interior pinhole (160 px)
+        raw_mask[238:246, 10:26] = 255  # exterior spill at y > 232
+        raw_mask_bytes = api.png(raw_mask)
+
+        det_before = api.STATE['detector_calls']
+        comp_before = api.STATE['completion_calls']
+        with patch.object(api, 'run_worker', side_effect=AssertionError('refine-mask must not spawn worker')):
+            ref = api.refine_mask(sid, raw_mask_bytes)
+        self.assertEqual(ref['neural_calls'], 0)
+        self.assertEqual(api.STATE['detector_calls'], det_before)
+        self.assertEqual(api.STATE['completion_calls'], comp_before)
+        self.assertIsNone(api.SESSIONS[sid]['review'])
+        self.assertGreater(ref['holes_filled_px'], 100)
+        self.assertGreater(ref['spill_trimmed_px'], 50)
+        refined_bytes = base64.b64decode(ref['refined_mask_png'].split(',', 1)[1])
+        self.assertEqual(api.sha(refined_bytes), ref['refined_mask_sha256'])
+        refined_arr = api.read_png(refined_bytes, 'L')
+        self.assertTrue((refined_arr[162:172, 120:136] == 255).all())
+        self.assertEqual(int(refined_arr[238:246, 10:26].sum()), 0)
+
+        # Negative control: non-binary mask rejected by refine_mask
+        bad_mask = raw_mask.copy()
+        bad_mask[150, 120] = 127
+        with self.assertRaisesRegex(ValueError, 'only black and white'):
+            api.refine_mask(sid, api.png(bad_mask))
+
+        # 3) /review with clean_edges=False echoes exact raw bytes; clean_edges=True refines & pins cleaned SHA-256.
+        rev_plain = api.review(sid, raw_mask_bytes)
+        self.assertFalse(rev_plain['clean_edges_applied'])
+        self.assertEqual(rev_plain['reviewed_mask_sha256'], api.sha(raw_mask_bytes))
+        self.assertEqual(rev_plain['mask_png'], api.restoration.url(raw_mask_bytes))
+
+        rev_clean = api.review(sid, raw_mask_bytes, clean_edges=True)
+        self.assertTrue(rev_clean['clean_edges_applied'])
+        cleaned_bytes = base64.b64decode(rev_clean['mask_png'].split(',', 1)[1])
+        self.assertEqual(rev_clean['reviewed_mask_sha256'], api.sha(cleaned_bytes))
+        self.assertEqual(api.SESSIONS[sid]['review']['mask_sha256'], api.sha(cleaned_bytes))
+        self.assertNotEqual(api.sha(cleaned_bytes), api.sha(raw_mask_bytes))
+
+        # Stale uncleaned raw bytes MUST be refused by /generate after clean_edges=True review!
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            api.generate(sid, raw_mask_bytes, rev_clean['review_id'], True, True)
+
+        # 4) /generate with cleaned bytes succeeds bit-exact AND adds display-only full_background_result.
+        cleaned_mask = api.read_png(cleaned_bytes, 'L')
+        comp_out = Path(self.temp.name) / 'comp-b3-iso'
+        comp_out.mkdir()
+        comp_rgb = iso_rgb.copy()
+        comp_rgb[cleaned_mask > 0] = (182, 146, 128)
+        comp_f = comp_rgb.astype(np.float32) / np.float32(255)
+        comp_rep = np.rint(comp_f * np.float32(255)).clip(0, 255).astype(np.uint8)
+        comp_rep[cleaned_mask == 0] = iso_rgb[cleaned_mask == 0]
+        comp_png_b = api.png(comp_rep)
+        (comp_out / 'completion.png').write_bytes(comp_png_b)
+        np.save(comp_out / 'raw.npy', comp_f, allow_pickle=False)
+        np.savez_compressed(
+            comp_out / 'stages.npz',
+            input_rgb=iso_rgb,
+            removal_mask=(cleaned_mask // 255).astype(np.uint8),
+            completed_rgb=comp_f,
+            output_rgb=comp_rep,
+        )
+        comp_meta = {
+            **model_contract(),
+            'neural_calls': 1,
+            'output_pins': {},
+            'source_pins': {
+                'input': {'sha256': api.sha(iso_raw)},
+                'mask': {'sha256': api.sha(cleaned_bytes)},
+            },
+        }
+        (comp_out / 'receipt.json').write_bytes(api.canonical(comp_meta))
+        comp_res = {
+            'png_path': str(comp_out / 'completion.png'),
+            'raw_path': str(comp_out / 'raw.npy'),
+            'stages_path': str(comp_out / 'stages.npz'),
+            'metadata': comp_meta,
+        }
+        with patch.object(api, 'run_worker', return_value=(comp_out, comp_res, {'seconds': .02, 'active_owned_processes': 0})):
+            gen = api.generate(sid, cleaned_bytes, rev_clean['review_id'], True, True)
+        self.assertIn('full_background_result', gen)
+        self.assertNotIn('visible_face_result', gen)
+        # output_diagnostics exact key sets preserved
+        diag = gen['metadata']['output_diagnostics']
+        self.assertEqual(set(diag), {'before', 'after'})
+        for phase in ('before', 'after'):
+            self.assertEqual(set(diag[phase]), {'blur_variance', 'noise_sigma_255'})
+        alt_arr = api.read_png(base64.b64decode(gen['full_background_result'].split(',', 1)[1]), 'RGB')
+        # Non-face background restored to full_bg color while completed face stays bit-exact!
+        self.assertTrue(np.array_equal(alt_arr[5, 5], (30, 55, 85)))
+        self.assertTrue(np.array_equal(alt_arr[cleaned_mask > 0], comp_rep[cleaned_mask > 0]))
+
+        # 5) Reverse direction: preparing from restoration-full-bg.png produces additive visible_face_result.
+        prep_bg = api.prepare(iso_raw, full_bg_raw, api.canonical(meta))
+        sid_bg = prep_bg['session_id']
+        rev_bg = api.review(sid_bg, cleaned_bytes)
+        comp_out_bg = Path(self.temp.name) / 'comp-b3-bg'
+        comp_out_bg.mkdir()
+        comp_bg_rgb = full_bg_rgb.copy()
+        comp_bg_rgb[cleaned_mask > 0] = (182, 146, 128)
+        comp_bg_f = comp_bg_rgb.astype(np.float32) / np.float32(255)
+        comp_bg_rep = np.rint(comp_bg_f * np.float32(255)).clip(0, 255).astype(np.uint8)
+        comp_bg_rep[cleaned_mask == 0] = full_bg_rgb[cleaned_mask == 0]
+        (comp_out_bg / 'completion.png').write_bytes(api.png(comp_bg_rep))
+        np.save(comp_out_bg / 'raw.npy', comp_bg_f, allow_pickle=False)
+        np.savez_compressed(
+            comp_out_bg / 'stages.npz',
+            input_rgb=full_bg_rgb,
+            removal_mask=(cleaned_mask // 255).astype(np.uint8),
+            completed_rgb=comp_bg_f,
+            output_rgb=comp_bg_rep,
+        )
+        comp_bg_meta = {
+            **model_contract(),
+            'neural_calls': 1,
+            'output_pins': {},
+            'source_pins': {
+                'input': {'sha256': api.sha(full_bg_raw)},
+                'mask': {'sha256': api.sha(cleaned_bytes)},
+            },
+        }
+        (comp_out_bg / 'receipt.json').write_bytes(api.canonical(comp_bg_meta))
+        comp_bg_res = {
+            'png_path': str(comp_out_bg / 'completion.png'),
+            'raw_path': str(comp_out_bg / 'raw.npy'),
+            'stages_path': str(comp_out_bg / 'stages.npz'),
+            'metadata': comp_bg_meta,
+        }
+        with patch.object(api, 'run_worker', return_value=(comp_out_bg, comp_bg_res, {'seconds': .02, 'active_owned_processes': 0})):
+            gen_bg = api.generate(sid_bg, cleaned_bytes, rev_bg['review_id'], True, True)
+        self.assertIn('visible_face_result', gen_bg)
+        self.assertNotIn('full_background_result', gen_bg)
+        vis_alt = api.read_png(base64.b64decode(gen_bg['visible_face_result'].split(',', 1)[1]), 'RGB')
+        self.assertTrue(np.array_equal(vis_alt[5, 5], (128, 128, 128)))
+        self.assertTrue(np.array_equal(vis_alt[cleaned_mask > 0], comp_bg_rep[cleaned_mask > 0]))
+
+    def test_security_audit_guards_csrf_413_detect_rgb_redaction_and_kaggle_loader(self):
+        import asyncio
+        import importlib.util
+        import torch
+        from fastapi import FastAPI
+        from starlette.requests import Request
+        from implementation import completion_assets, completion_runtime, covering_detector
+
+        app = FastAPI()
+        api.register(app)
+        routes = {getattr(r, 'path', ''): r.endpoint for r in app.routes}
+
+        def _req(path, *, host='127.0.0.1:8000', origin=None, sec_fetch_site=None):
+            hdrs = []
+            if host is not None:
+                hdrs.append((b'host', host.encode('ascii')))
+            if origin is not None:
+                hdrs.append((b'origin', origin.encode('ascii')))
+            if sec_fetch_site is not None:
+                hdrs.append((b'sec-fetch-site', sec_fetch_site.encode('ascii')))
+            scope = {
+                'type': 'http',
+                'asgi': {'version': '3.0'},
+                'http_version': '1.1',
+                'method': 'POST',
+                'scheme': 'http',
+                'path': path,
+                'raw_path': path.encode('ascii'),
+                'query_string': b'',
+                'headers': hdrs,
+                'client': ('127.0.0.1', 51234),
+                'server': ('127.0.0.1', 8000),
+            }
+            return Request(scope)
+
+        class _FakeUpload:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            async def read(self, n: int = -1) -> bytes:
+                return self._payload[:n] if n >= 0 else self._payload
+
+        # 1) MEDIUM-1: Cross-origin Origin, Sec-Fetch-Site, and non-local Host must return 403.
+        with self.assertRaises(api.HTTPException) as ctx_origin:
+            asyncio.run(routes['/face/completion/refine-mask'](
+                _req('/face/completion/refine-mask', origin='https://evil.example'),
+                session_id='a' * 32,
+                mask=_FakeUpload(b'x'),
+            ))
+        self.assertEqual(ctx_origin.exception.status_code, 403)
+
+        with self.assertRaises(api.HTTPException) as ctx_sec:
+            asyncio.run(routes['/face/completion/review'](
+                _req('/face/completion/review', sec_fetch_site='cross-site'),
+                session_id='a' * 32,
+                mask=_FakeUpload(b'x'),
+                proposal_id='',
+                clean_edges=False,
+            ))
+        self.assertEqual(ctx_sec.exception.status_code, 403)
+
+        with self.assertRaises(api.HTTPException) as ctx_host:
+            routes['/face/completion/status'](_req('/face/completion/status', host='attacker.example:8000'))
+        self.assertEqual(ctx_host.exception.status_code, 403)
+
+        # 2) LOW-3: Oversized mask returns 413 and invalid session_id returns 422 before reading.
+        with self.assertRaises(api.HTTPException) as ctx_413:
+            asyncio.run(routes['/face/completion/refine-mask'](
+                _req('/face/completion/refine-mask', origin='http://127.0.0.1:8000'),
+                session_id='a' * 32,
+                mask=_FakeUpload(b'\x00' * (api.MAX_PNG + 1)),
+            ))
+        self.assertEqual(ctx_413.exception.status_code, 413)
+
+        with self.assertRaises(api.HTTPException) as ctx_422:
+            asyncio.run(routes['/face/completion/refine-mask'](
+                _req('/face/completion/refine-mask', origin='http://127.0.0.1:8000'),
+                session_id='../escape',
+                mask=_FakeUpload(b'x'),
+            ))
+        self.assertEqual(ctx_422.exception.status_code, 422)
+
+        # 3) LOW-1: OSError paths are redacted in invoke() and /status.
+        def _boom_oserror():
+            raise FileNotFoundError(r'C:\Users\secret_user\private.png')
+
+        with self.assertRaises(api.HTTPException) as ctx_os:
+            api.invoke(_boom_oserror)
+        self.assertEqual(ctx_os.exception.status_code, 503)
+        self.assertNotIn('secret_user', str(ctx_os.exception.detail))
+
+        with patch.object(completion_assets, 'verify_assets', side_effect=OSError(r'C:\Users\secret_user\weights.pth')):
+            st = routes['/face/completion/status'](_req('/face/completion/status'))
+        self.assertFalse(st['available'])
+        self.assertNotIn('secret_user', st['error'])
+
+        # 4) MEDIUM-2: review() and refine_mask() both pass full-background detect_rgb to visibility_check256.
+        iso_rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        iso_rgb[72:192, 72:184] = (176, 140, 122)
+        full_bg_rgb = np.full((256, 256, 3), (35, 65, 95), dtype=np.uint8)
+        full_bg_rgb[72:192, 72:184] = (176, 140, 122)
+        iso_raw = api.png(iso_rgb)
+        full_bg_raw = api.png(full_bg_rgb)
+        _, _, _, geom = api.restoration.prepare_crop(iso_rgb)
+        meta = {
+            'model': 'v3',
+            'selection': 'preconditioned_v34_codeformer',
+            'uploaded_bytes_sha256': api.sha(iso_raw),
+            'result_file_sha256': api.sha(iso_raw),
+            'restoration_applied': True,
+            'preparation_applied': False,
+            'geometry': geom,
+        }
+        api.admit_restoration(api.canonical({
+            'metadata': meta,
+            'original_input': api.restoration.url(iso_raw),
+            'prepared_input': api.restoration.url(iso_raw),
+            'result': api.restoration.url(iso_raw),
+            'full_background_result': api.restoration.url(full_bg_raw),
+        }))
+        sid = api.prepare(iso_raw, iso_raw, api.canonical(meta))['session_id']
+        mask_arr = np.zeros((256, 256), dtype=np.uint8)
+        mask_arr[135:175, 100:156] = 255
+        mask_raw = api.png(mask_arr)
+        seen_rgbs = []
+        real_vis = completion_runtime.visibility_check256
+
+        def _capture_vis(unavail, observed=None, rgb=None):
+            seen_rgbs.append(rgb.copy() if rgb is not None else None)
+            return real_vis(unavail, observed=observed, rgb=rgb)
+
+        with patch.object(completion_runtime, 'visibility_check256', side_effect=_capture_vis):
+            api.refine_mask(sid, mask_raw)
+            api.review(sid, mask_raw, clean_edges=False)
+        self.assertEqual(len(seen_rgbs), 2)
+        for captured in seen_rgbs:
+            self.assertIsNotNone(captured)
+            self.assertTrue(np.array_equal(captured, full_bg_rgb))
+
+        # 5) LOW-4: load_segmenter_v2_unpinned rejects out-of-range width and float16 tensors.
+        bad_w_path = Path(self.temp.name) / 'bad_w.pth'
+        torch.save({'format': 'covering-segmenter-portable-v2', 'arch': 'resunet-v2', 'size': 256, 'width': 4096,
+                    'segmenter': {'w': torch.zeros(1, dtype=torch.float32)}}, bad_w_path)
+        with self.assertRaises(ValueError):
+            covering_detector.load_segmenter_v2_unpinned(bad_w_path)
+        bad_dt_path = Path(self.temp.name) / 'bad_dt.pth'
+        torch.save({'format': 'covering-segmenter-portable-v2', 'arch': 'resunet-v2', 'size': 256, 'width': 16,
+                    'segmenter': {'w': torch.zeros(1, dtype=torch.float16)}}, bad_dt_path)
+        with self.assertRaises(ValueError):
+            covering_detector.load_segmenter_v2_unpinned(bad_dt_path)
+
+        # 6) MEDIUM-3: Kaggle V3 loader rejects path traversal and content_sha256 val/train leakage.
+        script_path = Path(__file__).resolve().parents[2] / 'scripts' / 'train_covering_detector_v3_kaggle.py'
+        spec = importlib.util.spec_from_file_location('train_v3_audit_mod', script_path)
+        v3_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v3_mod)
+        ds_root = Path(self.temp.name) / 'v3_sec_ds'
+        ds_root.mkdir()
+        (ds_root / 'manifest.json').write_text(json.dumps({
+            'records': [{'split': 'train', 'image': '../../etc/passwd', 'mask': 'm.png', 'kind': 'covered'}]
+        }), encoding='utf-8')
+        with self.assertRaises(RuntimeError):
+            v3_mod.load_real_train_records(ds_root)
+
+        ds_leak = Path(self.temp.name) / 'v3_leak_ds'
+        ds_leak.mkdir()
+        same_png = api.png(iso_rgb)
+        same_mask = api.png(mask_arr)
+        (ds_leak / 'val.png').write_bytes(same_png)
+        (ds_leak / 'tr.png').write_bytes(same_png)
+        (ds_leak / 'm.png').write_bytes(same_mask)
+        (ds_leak / 'manifest.json').write_text(json.dumps({
+            'records': [
+                {'split': 'validation', 'image': 'val.png', 'mask': 'm.png', 'source_sha256': 'val_tag_1'},
+                {'split': 'train', 'image': 'tr.png', 'mask': 'm.png', 'image_sha256': 'train_tag_2', 'kind': 'covered'},
+            ]
+        }), encoding='utf-8')
+        with self.assertRaises(RuntimeError):
+            v3_mod.load_real_train_records(ds_leak)
+
+        # 7) SKEPTIC-3: TOCTOU 99->100 SESSIONS cap race removes orphan session directory on disk.
+        sessions_root = api.STORE / 'sessions'
+        before_dirs = set(p.name for p in sessions_root.iterdir()) if sessions_root.exists() else set()
+        saved_sessions = dict(api.SESSIONS)
+        try:
+            api.SESSIONS.clear()
+            for idx in range(99):
+                api.SESSIONS[f'{idx:032x}'] = {'dummy': True}
+            real_geo = completion_runtime.compute_face_roi_geometry
+
+            def _racy_geo(detect_rgb, observed=None):
+                api.SESSIONS[f'{99:032x}'] = {'dummy': True}
+                return real_geo(detect_rgb, observed=observed)
+
+            with patch.object(completion_runtime, 'compute_face_roi_geometry', side_effect=_racy_geo):
+                with self.assertRaisesRegex(ValueError, 'Completion review is full'):
+                    api.prepare(iso_raw, iso_raw, api.canonical(meta))
+            self.assertEqual(len(api.SESSIONS), 100)
+            after_dirs = set(p.name for p in sessions_root.iterdir()) if sessions_root.exists() else set()
+            self.assertEqual(after_dirs, before_dirs)
+        finally:
+            api.SESSIONS.clear()
+            api.SESSIONS.update(saved_sessions)
+
+        # 8) SKEPTIC-STRIKE2: _merge_completion_operating_condition finite guards + truthful >=65% caution tier,
+        #    and Kaggle V3 benchmark_cpu_latency / run_evaluate_gate fail-closed on NaN/bool inputs.
+        for bad_pct in (None, True, float('nan'), float('inf')):
+            m_bad = api._merge_completion_operating_condition(
+                None,
+                {'face_roi_occlusion_pct': bad_pct, 'coverage_tier': 'ok', 'rejected': False},
+            )
+            self.assertEqual(m_bad['measurements']['face_roi_occlusion_pct'], 0.0)
+        m_override = api._merge_completion_operating_condition(
+            {'operating_condition': {'tier': 'optimal', 'advisory_codes': [], 'measurements': {}}},
+            {'face_roi_occlusion_pct': 72.4, 'coverage_tier': 'caution', 'rejected': False, 'tight_closeup_override': True},
+        )
+        self.assertEqual(m_override['tier'], 'advisory')
+        self.assertEqual(m_override['measurements']['face_roi_occlusion_pct'], 72.4)
+
+        class _NanModel(torch.nn.Module):
+            def forward(self, x):
+                return torch.full((x.shape[0], 1, 256, 256), float('nan'), dtype=x.dtype, device=x.device)
+
+        nan_bench = v3_mod._measure_cpu_latency_and_sanity(_NanModel(), runs=1)
+        self.assertFalse(nan_bench['prob_finite'])
+
+        good_ckpt = Path(self.temp.name) / 'gate_v3_test.pth'
+        v3_mod.export_portable_checkpoint(v3_mod.ResUNetV2(width=8), good_ckpt, width=8, meta={'test': True})
+        bad_metrics = Path(self.temp.name) / 'bad_metrics.json'
+        bad_metrics.write_text(json.dumps({'review_zip_fp': False, 'masked_03_coverage': float('nan')}), encoding='utf-8')
+        self.assertEqual(v3_mod.run_evaluate_gate(good_ckpt, metrics_json=bad_metrics), 1)
+
 
 if __name__=='__main__': unittest.main()

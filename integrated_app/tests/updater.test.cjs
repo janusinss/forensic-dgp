@@ -1685,7 +1685,7 @@ test('Static markup, CSS, CSP, and regression guardrails remain intact', () => {
 
   // Cache-busting versions and script/link references
   assert.match(html, /\/static\/implementation\.js\?v=5\d+/);
-  assert.match(html, /\/static\/viewport-workbench\.css\?v=37/);
+  assert.match(html, /\/static\/viewport-workbench\.css\?v=38/);
   assert.match(html, /\/static\/updater\.css\?v=1/);
   assert.match(html, /\/static\/updater\.js\?v=1/);
 

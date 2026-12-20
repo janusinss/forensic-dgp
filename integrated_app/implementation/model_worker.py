@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -1126,10 +1127,22 @@ def _compute_visible_face_components(restored_u8, aligned_obs, pts106_fallback, 
                 areas = [int((c_lbl == lbl).sum()) for lbl in range(1, num_c)]
                 face_keep = c_lbl == (1 + int(np.argmax(areas)))
 
-    if int(face_keep.sum()) < 100:
+    keep_px = int(face_keep.sum())
+    if keep_px < 100:
         return None, None, seg, px, {
             "applied": False,
             "reason": "insufficient_face_pixels",
+            "bisenet_face_pixels": bisenet_face_pixels,
+            "bisenet_hair_pixels": 0,
+            "bisenet_hat_pixels": 0,
+        }
+    keep_frac = float(keep_px) / 65536.0
+    if keep_px < 4000 or keep_frac < 0.08:
+        return None, None, seg, px, {
+            "applied": False,
+            "reason": "occluded_matte_collapse_fallback",
+            "collapsed_face_keep_px": keep_px,
+            "collapsed_face_keep_fraction": round(keep_frac, 4),
             "bisenet_face_pixels": bisenet_face_pixels,
             "bisenet_hair_pixels": 0,
             "bisenet_hat_pixels": 0,
@@ -1358,6 +1371,13 @@ def _execute_request(request, contract, output, counters):
         ).astype(np.float32, copy=False)
 
         _, pixels_full_bg = delivered_views(raw_full_bg_enh, canvas, observed)
+        face_inner = (cv2.erode(face_keep.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & observed
+        face_eval_support = face_inner if int(face_inner.sum()) >= 400 else (face_keep & observed)
+        if bool(face_eval_support.any()):
+            gray_face = cv2.cvtColor(pixels_full_bg, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            face_bv = float(cv2.Laplacian(gray_face, cv2.CV_32F)[face_eval_support].var())
+            if math.isfinite(face_bv):
+                isolation_info["face_blur_variance"] = round(face_bv, 2)
         full_bg_path = output / "restoration_full_bg.png"
         with full_bg_path.open("xb") as stream:
             Image.fromarray(pixels_full_bg).save(stream, format="PNG")

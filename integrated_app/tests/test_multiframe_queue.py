@@ -1125,6 +1125,111 @@ class MultiFrameQueueTests(unittest.TestCase):
         self.assertEqual(snap_lock["completed_count"], 1)
         self.assertEqual(snap_lock["items"][0]["status"], "done")
 
+    def test_soft_review_tier_and_weak_fallback_staging(self):
+        from implementation import capture_api
+
+        img_soft = encode_png(_sharp_face(640, 640, 21))
+        img_cctv_low = encode_png(_sharp_face(620, 640, 22))
+        img_weak_fb = encode_png(_sharp_face(600, 640, 23))
+        img_primary = encode_png(_sharp_face(580, 640, 24))
+        img_bad_low = encode_png(_sharp_face(560, 640, 25))
+
+        valid_lms = [[130.0, 140.0], [154.0, 140.0], [142.0, 155.0], [133.0, 168.0], [151.0, 168.0]]
+
+        def _fake_detect(pil_im):
+            if pil_im.size == (640, 640):
+                # Three soft-tier faces (0.35..0.59) + malformed score records -> NMS cap 2, malformed ignored.
+                return [
+                    {"box": [60, 60, 100, 110], "crop": [30, 30, 160, 170], "score": 0.52},
+                    {"box": [240, 80, 100, 110], "crop": [210, 50, 160, 170], "score": 0.45},
+                    {"box": [430, 100, 100, 110], "crop": [400, 70, 160, 170], "score": 0.39},
+                    {"box": [120, 300, 90, 90], "crop": [90, 270, 150, 150], "score": None},
+                    {"box": [260, 300, 90, 90], "crop": [230, 270, 150, 150], "score": True},
+                    {"box": [400, 300, 90, 90], "crop": [370, 270, 150, 150], "score": float("nan")},
+                    {"box": [480, 300, 90, 90], "crop": [450, 270, 150, 150], "score": "0.85"},
+                ]
+            if pil_im.size == (640, 620):
+                # Wide-angle CCTV face (score=0.311) with valid 5-pt landmarks & >=24px box -> soft-review staged.
+                return [
+                    {"box": [112, 119, 60, 75], "crop": [88, 95, 108, 123], "score": 0.311, "landmarks": valid_lms},
+                ]
+            if pil_im.size == (640, 600):
+                # Only weak <0.28 noise -> must trigger _fallback_inspect_face_box even though raw_recs is non-empty!
+                return [
+                    {"box": [10, 10, 40, 40], "crop": [0, 0, 60, 60], "score": 0.21},
+                ]
+            if pil_im.size == (640, 580):
+                # Confident primary + soft-tier clutter -> soft tier MUST NOT activate!
+                return [
+                    {"box": [120, 100, 120, 140], "crop": [80, 60, 200, 220], "score": 0.88},
+                    {"box": [420, 340, 110, 120], "crop": [390, 310, 170, 180], "score": 0.42},
+                ]
+            # Score 0.31 WITHOUT 5-pt landmarks -> must be rejected when fallback returns None.
+            return [{"box": [100, 100, 80, 90], "crop": [70, 70, 140, 150], "score": 0.31}]
+
+        def _fake_fallback(_rgb, w, h):
+            if (w, h) == (640, 600):
+                return [200, 150, 110, 130]
+            return None
+
+        with (
+            mock.patch.object(capture_api, "detect_face_details", side_effect=_fake_detect),
+            mock.patch.object(controller, "_fallback_inspect_face_box", side_effect=_fake_fallback),
+        ):
+            res = qa.QUEUE_MANAGER.stage_batch_photos(
+                [
+                    ("soft_three.png", img_soft),
+                    ("cctv_low.png", img_cctv_low),
+                    ("weak_fallback.png", img_weak_fb),
+                    ("primary_wins.png", img_primary),
+                    ("bad_low_nolms.png", img_bad_low),
+                ]
+            )
+
+        staged = res["staged"]
+        self.assertGreater(len(staged), 0)
+        by_file = {}
+        for item in staged:
+            by_file.setdefault(item["source_filename"], []).append(item)
+
+        # soft_three.png capped to top 2 soft candidates with needs_crop_review=True
+        self.assertEqual(len(by_file["soft_three.png"]), 2)
+        self.assertTrue(all(it["needs_crop_review"] is True for it in by_file["soft_three.png"]))
+        self.assertEqual(
+            sorted(it["detection_score"] for it in by_file["soft_three.png"]),
+            [0.45, 0.52],
+        )
+        # Advisory reason present on Review crop pill
+        self.assertTrue(
+            all(
+                it["precheck_pill"]["label"] == "Review crop"
+                or any("Low-confidence" in r for r in (it["precheck_pill"].get("reasons") or []))
+                for it in by_file["soft_three.png"]
+            )
+        )
+
+        # cctv_low.png (0.311 with valid 5-pt landmarks) staged for review
+        self.assertEqual(len(by_file["cctv_low.png"]), 1)
+        self.assertTrue(by_file["cctv_low.png"][0]["needs_crop_review"])
+        self.assertAlmostEqual(by_file["cctv_low.png"][0]["detection_score"], 0.311, places=3)
+
+        # weak_fallback.png triggered fallback even with non-empty weak raw_recs
+        self.assertEqual(len(by_file["weak_fallback.png"]), 1)
+        self.assertTrue(by_file["weak_fallback.png"][0]["needs_crop_review"])
+        self.assertAlmostEqual(by_file["weak_fallback.png"][0]["detection_score"], 0.5, places=2)
+
+        # primary_wins.png staged ONLY the 0.88 primary face (needs_crop_review=False)
+        self.assertEqual(len(by_file["primary_wins.png"]), 1)
+        self.assertFalse(by_file["primary_wins.png"][0]["needs_crop_review"])
+        self.assertAlmostEqual(by_file["primary_wins.png"][0]["detection_score"], 0.88, places=2)
+
+        # bad_low_nolms.png skipped with error referencing both 0.35 and 0.28 thresholds
+        self.assertNotIn("bad_low_nolms.png", by_file)
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertEqual(res["errors"][0]["filename"], "bad_low_nolms.png")
+        self.assertIn("0.35", res["errors"][0]["error"])
+        self.assertIn("0.28", res["errors"][0]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

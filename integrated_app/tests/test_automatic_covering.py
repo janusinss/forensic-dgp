@@ -985,6 +985,160 @@ class SafetyAndZeroFalsePositiveInvariantTests(unittest.TestCase):
                 self.assertIsNone(ac._resolve_occlusion_model_dir())
                 bad_bise.unlink()
 
+    def test_b2_calibrated_gate3_and_gate5_prevent_false_q49_while_catching_defects(self):
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        # Build realistic 106-pt landmarks matching _synthetic_valid_face_setup geometry.
+        pts106 = np.full((106, 2), [128.0, 140.0], dtype=np.float32)
+        theta_j = np.linspace(0.0, np.pi, 33)
+        pts106[0:33, 0] = 128.0 - 74.0 * np.cos(theta_j)
+        pts106[0:33, 1] = 115.0 + 112.0 * np.sin(theta_j)
+        pts106[43:52, 0] = np.linspace(76.0, 112.0, 9)
+        pts106[43:52, 1] = 84.0
+        pts106[97:106, 0] = np.linspace(144.0, 180.0, 9)
+        pts106[97:106, 1] = 84.0
+        pts106[33:43, 0] = np.linspace(83.0, 107.0, 10)
+        pts106[33:43, 1] = [103, 97, 97, 97, 103, 109, 109, 109, 103, 103]
+        pts106[87:97, 0] = np.linspace(149.0, 173.0, 10)
+        pts106[87:97, 1] = [103, 97, 97, 97, 103, 109, 109, 109, 103, 103]
+        pts106[72:87, 0] = np.linspace(116.0, 140.0, 15)
+        pts106[72:87, 1] = np.linspace(112.0, 156.0, 15)
+        pts106[86] = [128.0, 152.0]
+
+        # 1) Gate 3 positive (non-veto): sunglasses touching only top of nose bridge (< 25% of nose_band)
+        # must NOT falsely fire missing_nose even if lower nose is low-contrast.
+        sg_mask = np.zeros((256, 256), dtype=np.uint8)
+        sg_mask[88:118, 70:186] = 255  # touches top nose rows y=106..117 (~16% of nose_band)
+        rgb_soft = rgb.copy()
+        rgb_soft[136:168, 100:156] = (205, 162, 138)
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            q_sg = ac.evaluate_completion_quality(rgb, rgb_soft, sg_mask, obs)
+        self.assertNotIn("missing_nose", q_sg["veto_reasons"])
+
+        # 2) Gate 3 soft lighting advisory: 10.5 <= ln_contrast < 18.0 adds warning WITHOUT hard Q=49 veto!
+        rgb_mid_nose = rgb.copy()
+        rgb_mid_nose[134:166, 100:156] = (196, 156, 134)
+        rgb_mid_nose[134:146, 114:142] = (214, 172, 150)  # gentle lighting delta (~14 L* units in [10.5, 18.0))
+        nose_mask = np.zeros((256, 256), dtype=np.uint8)
+        nose_mask[110:166, 102:154] = 255
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            q_soft = ac.evaluate_completion_quality(rgb, rgb_mid_nose, nose_mask, obs)
+        self.assertFalse(q_soft["anatomical_veto"])
+        self.assertNotIn("missing_nose", q_soft["veto_reasons"])
+        self.assertTrue(any("soft lighting contrast" in w for w in q_soft["warnings"]))
+        self.assertGreaterEqual(q_soft["score_0_100"], 70)
+
+        # 3) Gate 3 negative (true defect): completely flat blob (ln_contrast < 10.5) STILL vetoes missing_nose.
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            q_flat = ac.evaluate_completion_quality(rgb, rgb_soft, nose_mask, obs)
+        self.assertTrue(q_flat["anatomical_veto"])
+        self.assertIn("missing_nose", q_flat["veto_reasons"])
+        self.assertLessEqual(q_flat["score_0_100"], 49)
+
+        # 4) Gate 5 positive (non-veto): large lower-face mask grazing bottom of eye_socket_zone (y=118..123,
+        # 0% of landmark eye boxes, < 35% of total mask) must NOT veto unmasked asymmetric eyes!
+        seg_asym = seg.copy()
+        seg_asym[seg_asym == 5] = 1
+        lower_graze = np.zeros((256, 256), dtype=np.uint8)
+        lower_graze[124:212, 74:182] = 255  # 9,504 px lower mask
+        lower_graze[119:124, 114:142] = 255  # 140 px bridge graze inside eye_socket_zone (y<124), 0 px of le_box/re_box
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_asym), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            q_graze = ac.evaluate_completion_quality(rgb, rgb, lower_graze, obs)
+        self.assertFalse(q_graze["anatomical_veto"])
+        self.assertNotIn("missing_or_asymmetric_eye", q_graze["veto_reasons"])
+
+    def test_b3_refine_manual_mask_hole_fill_spill_trim_edge_snap_and_validation(self):
+        rgb = np.full((256, 256, 3), (190, 150, 130), dtype=np.uint8)
+        # Sharp high-contrast blue surgical mask region inside face
+        rgb[135:205, 86:170] = (35, 115, 220)
+        obs = np.zeros((256, 256), dtype=bool)
+        obs[8:248, 8:248] = True
+
+        # Empty mask -> zero output and zero stats
+        empty_out, empty_stats = ac.refine_manual_mask(np.zeros((256, 256), dtype=np.uint8), rgb, obs, face_roi=ac._FACE_ELLIPSE)
+        self.assertEqual(int(empty_out.sum()), 0)
+        self.assertEqual(empty_stats["pixels_before"], 0)
+        self.assertEqual(empty_stats["pixels_after"], 0)
+
+        # Paint mask with: interior pinhole, extreme bottom spill (y>232 outside face), stray exterior speck (<32px),
+        # and a deliberate thin 2px glasses-rim stroke inside face.
+        raw = np.zeros((256, 256), dtype=np.uint8)
+        raw[136:204, 87:169] = 255
+        raw[162:174, 120:136] = 0  # interior 192px pinhole
+        raw[236:244, 14:30] = 255  # extreme bottom spill outside face_roi | _INNER_FACE
+        raw[20:24, 20:24] = 255    # tiny 16px exterior speck outside face_roi | _INNER_FACE
+        raw[92:94, 82:112] = 255   # thin 2px rim stroke inside face
+
+        refined, stats = ac.refine_manual_mask(raw, rgb, obs, face_roi=ac._FACE_ELLIPSE)
+        self.assertEqual(refined.dtype, np.uint8)
+        self.assertTrue(set(np.unique(refined).tolist()).issubset({0, 255}))
+        self.assertFalse(refined[~obs].any())
+        # Interior pinhole filled
+        self.assertGreater(stats["holes_filled_px"], 150)
+        self.assertTrue((refined[162:174, 120:136] == 255).all())
+        # Exterior bottom spill and tiny exterior speck trimmed
+        self.assertGreater(stats["spill_trimmed_px"], 100)
+        self.assertEqual(int(refined[236:244, 14:30].sum()), 0)
+        self.assertEqual(int(refined[20:24, 20:24].sum()), 0)
+        # Thin 2px rim stroke inside face preserved
+        self.assertTrue((refined[92:94, 82:112] == 255).all())
+
+        # Negative validation checks
+        bad_mask = raw.copy()
+        bad_mask[100, 100] = 127
+        with self.assertRaises(ValueError):
+            ac.refine_manual_mask(bad_mask, rgb, obs)
+        with self.assertRaises(ValueError):
+            ac.refine_manual_mask(raw, rgb[:128], obs)
+
+    def test_b4_ofiq_lower_seed_floor_and_low_light_dark_mask_boost_zero_fp(self):
+        rgb, seg, bprob, px_clean, obs = _synthetic_valid_face_setup()
+        # 1) _expand_neural_seeds: 55px strong lower-zone seed accepted ONLY when OFIQ confirms px < 0.30.
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        prob = np.zeros((256, 256), dtype=np.float32)
+        prob[160:165, 118:129] = np.float32(0.45)  # 55 px in _LOWER_ZONE (45 <= 55 < 80)
+        px_occ = px_clean.copy()
+        px_occ[150:190, 100:156] = np.float32(0.15)
+        grown_occ, seed_px_occ = ac._expand_neural_seeds(lab, prob, ac._INNER_FACE & obs, obs, px=px_occ)
+        self.assertGreater(seed_px_occ, 0)
+        self.assertTrue(grown_occ.any())
+
+        # Negative controls: same 55px seed on clean visible skin (px=0.88) OR beard_suppress MUST stay 0 px!
+        grown_clean, seed_px_clean = ac._expand_neural_seeds(lab, prob, ac._INNER_FACE & obs, obs, px=px_clean)
+        self.assertEqual(seed_px_clean, 0)
+        self.assertFalse(grown_clean.any())
+        beard_sup = ac._YY >= 145
+        grown_beard, seed_px_beard = ac._expand_neural_seeds(
+            lab, prob, ac._INNER_FACE & obs, obs, px=px_occ, beard_suppress=beard_sup
+        )
+        self.assertEqual(seed_px_beard, 0)
+        self.assertFalse(grown_beard.any())
+
+        # 2) Low-light dark-shadow black cloth mask (l_ref < 95, OFIQ lower-face < 0.35, not beard_guard)
+        # detected while dim uncovered portrait (px_clean) stays 0 FP.
+        dim_rgb = np.clip((rgb.astype(np.float32) * 0.35), 0, 255).astype(np.uint8)
+        zp = np.zeros((256, 256), dtype=np.float32)
+        zb = np.zeros((256, 256), dtype=np.uint8)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px_clean)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            dim_clean_mask, _ = ac.detect_face_covering(dim_rgb, zp, zb, obs)
+        self.assertEqual(int((dim_clean_mask > 0).sum()), 0)
+
+        dim_masked = dim_rgb.copy()
+        dim_masked[136:208, 84:172] = (10, 10, 12)  # dark cloth in deep shadow
+        seg_no_lips = seg.copy()
+        seg_no_lips[np.isin(seg_no_lips, (11, 12, 13))] = 1
+        px_low_occ = px_clean.copy()
+        px_low_occ[130:215, 76:180] = np.float32(0.10)
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_no_lips), px_low_occ)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            dim_occ_mask, dim_meta = ac.detect_face_covering(dim_masked, zp, zb, obs)
+        self.assertIn("mask_or_scarf", dim_meta["families_triggered"])
+        self.assertGreater(int((dim_occ_mask[136:208, 84:172] > 0).sum()), 3000)
+
 
 if __name__ == "__main__":
     unittest.main()

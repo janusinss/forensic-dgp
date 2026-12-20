@@ -96,7 +96,7 @@
     let overlayPixels, dirty, renderFrame = 0, protectCount = 0, applyCount = 0;
     let lastReferenceFile = null;
     let prefilterState = null, prefilterSeq = 0;
-    let prepPreviewState = null, prepPreviewSeq = 0, prepDebounceTimer = null;
+    let prepPreviewState = null, prepPreviewSeq = 0, prepDebounceTimer = null, prepPreviewInFlight = false, prepPreviewPending = false;
     let step2PreviewIdx = 0, prepFilterVariants = [], videoRunPrepKey = '';
     const MAX_PREP_VARIANTS = 6;
     const PREP_PRESET_SHORT_LABELS = {
@@ -1231,17 +1231,29 @@
     const syncStep2PrepControlUI = () => {
         const box = byId('step2-prep-controls');
         const strengthRow = byId('step2-prep-strength-row');
+        const strengthInput = byId('step2-prep-strength');
         const strengthVal = byId('step2-prep-strength-value');
+        const strengthHint = byId('step2-prep-strength-hint');
         const preset = currentPrepPreset();
+        const strength = currentPrepStrength();
         const showControls = automatic();
         if (box) box.classList.toggle('hidden', !showControls);
         const needsStrength = showControls && preset !== 'auto' && preset !== 'none';
         if (strengthRow) strengthRow.classList.toggle('hidden', !needsStrength);
-        if (strengthVal) strengthVal.textContent = currentPrepStrength().toFixed(1);
+        if (strengthInput) strengthInput.disabled = !needsStrength;
+        if (strengthVal) strengthVal.textContent = strength.toFixed(1);
+        if (strengthHint) {
+            strengthHint.textContent = strength < 2.5
+                ? 'Lighter than calibrated default'
+                : strength > 3.5
+                    ? 'Stronger conditioning'
+                    : 'Calibrated default (3.0)';
+        }
         renderPrepFilterVariants();
     };
     const resetStep2PrepPreview = ({ resetSelection = false } = {}) => {
         prepPreviewSeq++;
+        prepPreviewPending = false;
         prepPreviewState = null;
         if (prepDebounceTimer !== null && typeof clearTimeout === 'function') {
             clearTimeout(prepDebounceTimer);
@@ -1399,6 +1411,12 @@
             renderStep2Prefilter();
             return;
         }
+        if (prepPreviewInFlight) {
+            prepPreviewPending = true;
+            return;
+        }
+        prepPreviewInFlight = true;
+        prepPreviewPending = false;
         const seq = ++prepPreviewSeq;
         const sumEl = byId('step2-prep-summary');
         if (sumEl) {
@@ -1474,6 +1492,12 @@
                     sumEl.textContent = 'Prepared preview unavailable.';
                     sumEl.classList.remove('hidden');
                 }
+            }
+        } finally {
+            prepPreviewInFlight = false;
+            if (prepPreviewPending && automatic() && available && !busy) {
+                prepPreviewPending = false;
+                void runStep2PrepPreview({ force: true });
             }
         }
     };
@@ -1756,8 +1780,29 @@
     const pillClassForTone = tone => (
         tone === 'danger' ? 'precheck-pill is-danger'
             : tone === 'warning' ? 'precheck-pill is-warning'
-                : 'precheck-pill is-optimal'
+                : tone === 'advisory' ? 'precheck-pill is-advisory'
+                    : 'precheck-pill is-optimal'
     );
+    const buildReviewCropTooltip = entry => {
+        if (Number.isFinite(entry?.detection_score)) {
+            return `Low-confidence detection (score ${Number(entry.detection_score).toFixed(2)}) — verify framing before restoring`;
+        }
+        return 'Low-confidence detection — verify framing before restoring';
+    };
+    const appendSoftReviewBadge = (parent, pill, pillInfo, entry) => {
+        if (entry?.needs_crop_review !== true) return;
+        const tip = buildReviewCropTooltip(entry);
+        if (pillInfo?.label === 'Review crop') {
+            pill.className = `${pill.className} staged-review-badge`;
+            pill.title = pill.title ? `${pill.title} · ${tip}` : tip;
+            return;
+        }
+        const badge = document.createElement('span');
+        badge.className = 'precheck-pill is-advisory staged-review-badge';
+        badge.textContent = 'Review crop';
+        badge.title = tip;
+        parent.append(badge);
+    };
 
     const stageCropOnServer = async (file, opts = {}) => {
         const data = new FormData();
@@ -1927,7 +1972,9 @@
                 if (basketBatchActive) syncBasketGallery();
                 update();
             });
-            card.append(img, info, pill, removeBtn);
+            card.append(img, info, pill);
+            appendSoftReviewBadge(card, pill, pillInfo, entry);
+            card.append(removeBtn);
             strip.append(card);
         }
         if (continueBtn) {
@@ -1976,7 +2023,9 @@
             const pillInfo = entry.precheck_pill || { label: 'Optimal', tone: 'optimal' };
             pill.className = pillClassForTone(pillInfo.tone);
             pill.textContent = pillInfo.label;
-            card.append(title, pill, images);
+            card.append(title, pill);
+            appendSoftReviewBadge(card, pill, pillInfo, entry);
+            card.append(images);
             gallery.append(card);
         });
         syncRunButtonTextForVariants();
@@ -3221,11 +3270,18 @@
             }
             return base;
         };
+        const formatAfterSharpness = entry => {
+            const base = value(entry?.blur_variance);
+            if (Number.isFinite(entry?.face_blur_variance)) {
+                return `${base} (face ${entry.face_blur_variance.toFixed(2)})`;
+            }
+            return base;
+        };
         metric(
             'Sharpness (px² variance)',
             value(diagnostics?.before?.blur_variance),
             value(diagnostics?.prepared?.blur_variance),
-            value(diagnostics?.after?.blur_variance)
+            formatAfterSharpness(diagnostics?.after)
         );
         metric(
             'Noise estimate (σ, RGB levels)',

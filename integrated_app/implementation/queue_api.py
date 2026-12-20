@@ -359,6 +359,8 @@ class RestorationQueueManager:
         capture_id: str = '',
         capture_owner: str | None = None,
         source_filename: str = '',
+        needs_crop_review: bool = False,
+        detection_score: float | None = None,
     ) -> dict:
         from . import app as appmod
 
@@ -422,6 +424,26 @@ class RestorationQueueManager:
             face_box=face_box_for_check,
         )
         pill = precheck_pill_from_operating_condition(operating_condition, advisories)
+        review_needed = bool(needs_crop_review)
+        clean_det_score = (
+            round(float(detection_score), 3)
+            if (isinstance(detection_score, (int, float)) and not isinstance(detection_score, bool) and math.isfinite(float(detection_score)))
+            else None
+        )
+        if review_needed:
+            review_reason = 'Low-confidence face detection \u2014 verify framing before restoring.'
+            if pill.get('tone') == 'optimal':
+                pill = {
+                    'label': 'Review crop',
+                    'tone': 'advisory',
+                    'tier': 'advisory',
+                    'reasons': [review_reason],
+                }
+            else:
+                pill = {
+                    **pill,
+                    'reasons': [review_reason] + list(pill.get('reasons') or ()),
+                }
         thumb = _thumbnail_data_url(native)
         crop_png = png(native)
         crop_token = uuid.uuid4().hex
@@ -457,6 +479,8 @@ class RestorationQueueManager:
             'input_advisories': advisories,
             'precheck_pill': pill,
             'precheck_blur_variance': signals.get('blur_variance'),
+            'needs_crop_review': review_needed,
+            'detection_score': clean_det_score,
         }
 
         with self._lock:
@@ -487,6 +511,8 @@ class RestorationQueueManager:
             'operating_condition': operating_condition,
             'input_advisories': advisories,
             'precheck_pill': pill,
+            'needs_crop_review': review_needed,
+            'detection_score': clean_det_score,
             'neural_calls': 0,
         }
 
@@ -538,64 +564,148 @@ class RestorationQueueManager:
 
                 candidates: list[dict] = []
                 min_batch_score = 0.60
+                soft_review_score = 0.35
+                soft_review_landmark_score = 0.28
+
+                def _finite_score(val):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        fval = float(val)
+                        if math.isfinite(fval):
+                            return fval
+                    return None
+
+                def _valid_box4(box):
+                    if isinstance(box, (list, tuple)) and len(box) == 4:
+                        vals = [_finite_score(v) for v in box]
+                        if all(v is not None for v in vals):
+                            return [int(v) for v in vals]
+                    return None
+
+                def _valid_lms5(lms):
+                    if isinstance(lms, (list, tuple)) and len(lms) == 5:
+                        pts = []
+                        for pt in lms:
+                            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                                return None
+                            px, py = _finite_score(pt[0]), _finite_score(pt[1])
+                            if px is None or py is None:
+                                return None
+                            pts.append((px, py))
+                        return pts
+                    return None
+
                 if use_details:
                     from .capture_worker import _box_iou, _valid_face_landmarks
 
-                    raw_recs = list(records or [])
-                    if not raw_recs and not unavailable:
-                        fb_box = appmod._fallback_inspect_face_box(work_rgb, width, height)
-                        if fb_box is not None:
-                            raw_recs = [{
-                                'box': fb_box,
-                                'crop': _padded_face_crop(fb_box, width, height),
-                                'score': 0.65,
-                                'is_blur_island_fallback': True,
-                            }]
-                    # 1) Filter weak non-face clutter (< 0.60 confidence or invalid landmarks below 0.72).
+                    def _dedup_recs(rec_list):
+                        def _sort_key(r):
+                            sc_k = _finite_score(r.get('score')) if isinstance(r, dict) else None
+                            b4 = _valid_box4(r.get('box')) if isinstance(r, dict) else None
+                            area = max(0, b4[2]) * max(0, b4[3]) if b4 is not None else 0
+                            return (-(sc_k if sc_k is not None else float('-inf')), -area)
+
+                        ordered = sorted(rec_list, key=_sort_key)
+                        kept = []
+                        for rec in ordered:
+                            b1 = _valid_box4(rec.get('box')) if isinstance(rec, dict) else None
+                            if b1 is None:
+                                continue
+                            area1 = max(1, b1[2] * b1[3])
+                            dup = False
+                            for prev in kept:
+                                b2 = [int(v) for v in prev['box']]
+                                if _box_iou(b1, b2) > 0.35:
+                                    dup = True
+                                    break
+                                ix0, iy0 = max(b1[0], b2[0]), max(b1[1], b2[1])
+                                ix1, iy1 = min(b1[0] + b1[2], b2[0] + b2[2]), min(b1[1] + b1[3], b2[1] + b2[3])
+                                inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+                                min_area = max(1, min(area1, b2[2] * b2[3]))
+                                if float(inter) / float(min_area) > 0.60:
+                                    dup = True
+                                    break
+                            if not dup:
+                                kept.append(rec)
+                        return kept
+
+                    raw_recs = [r for r in (records or []) if isinstance(r, dict)]
+                    # 1) Primary confident faces (>= 0.60 confidence; valid landmarks below 0.72).
                     filtered_recs = []
                     for rec in raw_recs:
-                        sc = float(rec.get('score', 0.0))
-                        if sc < min_batch_score:
+                        sc = _finite_score(rec.get('score'))
+                        if sc is None or sc < min_batch_score:
                             continue
-                        bx, by, bw, bh = [int(v) for v in rec['box']]
+                        b4 = _valid_box4(rec.get('box'))
+                        if b4 is None:
+                            continue
+                        bx, by, bw, bh = b4
                         if min(bw, bh) < 16:
                             continue
-                        lms = rec.get('landmarks')
-                        if sc < 0.72 and isinstance(lms, (list, tuple)) and len(lms) == 5:
+                        pts5 = _valid_lms5(rec.get('landmarks'))
+                        if sc < 0.72 and pts5 is not None:
                             row_chk = [float(bx), float(by), float(bw), float(bh)]
-                            for pt in lms:
-                                row_chk.extend((float(pt[0]), float(pt[1])))
+                            for px, py in pts5:
+                                row_chk.extend((px, py))
                             if not _valid_face_landmarks(row_chk, float(bw), float(bh)):
                                 continue
                         filtered_recs.append(rec)
 
-                    # 2) IoU NMS deduplication (IoU > 0.35 or > 60% nested containment) keeping highest confidence.
-                    filtered_recs.sort(key=lambda r: (-float(r.get('score', 0.0)), -(int(r['box'][2]) * int(r['box'][3]))))
-                    kept_recs = []
-                    for rec in filtered_recs:
-                        b1 = [int(v) for v in rec['box']]
-                        area1 = max(1, b1[2] * b1[3])
-                        dup = False
-                        for prev in kept_recs:
-                            b2 = [int(v) for v in prev['box']]
-                            if _box_iou(b1, b2) > 0.35:
-                                dup = True
-                                break
-                            ix0, iy0 = max(b1[0], b2[0]), max(b1[1], b2[1])
-                            ix1, iy1 = min(b1[0] + b1[2], b2[0] + b2[2]), min(b1[1] + b1[3], b2[1] + b2[3])
-                            inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
-                            min_area = max(1, min(area1, b2[2] * b2[3]))
-                            if float(inter) / float(min_area) > 0.60:
-                                dup = True
-                                break
-                        if not dup:
-                            kept_recs.append(rec)
+                    # 2) Soft-review tier (0.35 <= score < 0.60, or 0.28 <= score < 0.35 with valid
+                    #    5-pt landmarks & >= 24px face box; NMS cap 2) ONLY when primary tier is empty.
+                    soft_recs = []
+                    if not filtered_recs:
+                        for rec in raw_recs:
+                            sc = _finite_score(rec.get('score'))
+                            if sc is None or sc < soft_review_landmark_score or sc >= min_batch_score:
+                                continue
+                            b4 = _valid_box4(rec.get('box'))
+                            if b4 is None:
+                                continue
+                            bx, by, bw, bh = b4
+                            if min(bw, bh) < 16:
+                                continue
+                            pts5 = _valid_lms5(rec.get('landmarks'))
+                            if sc < soft_review_score and (pts5 is None or min(bw, bh) < 24):
+                                continue
+                            if pts5 is not None:
+                                row_chk = [float(bx), float(by), float(bw), float(bh)]
+                                for px, py in pts5:
+                                    row_chk.extend((px, py))
+                                if not _valid_face_landmarks(row_chk, float(bw), float(bh)):
+                                    continue
+                            soft_recs.append(rec)
+
+                    # 3) Fallback blur-island/mosaic inspection whenever BOTH primary & soft tiers are empty.
+                    fallback_recs = []
+                    if not filtered_recs and not soft_recs and not unavailable:
+                        fb_box = appmod._fallback_inspect_face_box(work_rgb, width, height)
+                        if fb_box is not None:
+                            fallback_recs = [{
+                                'box': fb_box,
+                                'crop': _padded_face_crop(fb_box, width, height),
+                                'score': 0.50,
+                                'is_blur_island_fallback': True,
+                                'needs_crop_review': True,
+                            }]
+
+                    if filtered_recs:
+                        kept_recs = _dedup_recs(filtered_recs)
+                        tier_needs_review = False
+                    elif soft_recs:
+                        kept_recs = _dedup_recs(soft_recs)[:2]
+                        tier_needs_review = True
+                    else:
+                        kept_recs = fallback_recs
+                        tier_needs_review = True
 
                     for rec in sorted(kept_recs, key=lambda r: (r['box'][0], r['box'][1])):
+                        sc_clean = _finite_score(rec.get('score'))
                         candidates.append({
                             'box': [int(v) for v in rec['box']],
                             'crop': [int(v) for v in rec['crop']],
                             'landmarks': rec.get('landmarks'),
+                            'needs_crop_review': bool(rec.get('needs_crop_review', tier_needs_review)),
+                            'detection_score': sc_clean,
                         })
                 else:
                     from .capture_worker import _box_iou
@@ -621,9 +731,14 @@ class RestorationQueueManager:
                     aspect = float(width) / float(max(1, height))
                     is_tight_crop = (max(width, height) <= 512) and (0.55 <= aspect <= 1.85)
                     if not is_tight_crop:
+                        err_msg = (
+                            f'No confident face detected (>= {soft_review_score:.2f}, or >= {soft_review_landmark_score:.2f} with valid 5-pt landmarks); skipped non-face clutter.'
+                            if use_details
+                            else 'No confident face detected; skipped non-face clutter.'
+                        )
                         errors.append({
                             'filename': fname,
-                            'error': 'No confident face detected (>= 0.60); skipped non-face clutter.',
+                            'error': err_msg,
                         })
                         continue
                     staged = self.stage_crop(
@@ -657,6 +772,8 @@ class RestorationQueueManager:
                             landmarks_5pt=cand['landmarks'],
                             subject_group=clean_group,
                             source_filename=fname,
+                            needs_crop_review=bool(cand.get('needs_crop_review', False)),
+                            detection_score=cand.get('detection_score'),
                         )
                         staged_items.append(staged)
             except ValueError as exc:

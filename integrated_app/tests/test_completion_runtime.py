@@ -2102,6 +2102,138 @@ class Phase4CompletionRuntimeUpgradeTests(unittest.TestCase):
             self.assertEqual(cand["output_rgb"].shape, (256, 256, 3))
             self.assertTrue(np.array_equal(cand["output_rgb"][mask == 0], rgb[mask == 0]))
 
+    def test_b1_compute_face_roi_geometry_rejects_collapsed_or_drifted_106_hull(self):
+        rgb = np.full((256, 256, 3), 150, dtype=np.uint8)
+        obs = np.ones((256, 256), dtype=bool)
+        # 1) Collapsed 2d106det hull (< 4000 px / height < 64 / width < 56) falls through to Tier 3 static_ellipse.
+        small_hull = np.zeros((256, 256), dtype=bool)
+        small_hull[100:145, 105:145] = True  # 1800 px, h=45, w=40
+        valid_pts5 = np.array([[115.0, 112.0], [135.0, 112.0], [125.0, 125.0], [118.0, 136.0], [132.0, 136.0]], np.float32)
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=np.zeros((106, 2), np.float32)), \
+             patch("implementation.automatic_covering.face_hull_from_106", return_value=small_hull), \
+             patch("implementation.automatic_covering.landmarks_5pt_from_106", return_value=valid_pts5), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=None):
+            geo = runtime.compute_face_roi_geometry(rgb, obs)
+        self.assertEqual(geo["source"], "static_ellipse")
+
+        # 2) Drifted 2d106det hull disagreeing with high-confidence YuNet (> 36 px eye shift) on a tight close-up
+        # mask (covered >= 0.65, canvas_mask_frac <= 0.55) switches to yunet_ellipse inside visibility_check256.
+        big_hull = np.zeros((256, 256), dtype=bool)
+        big_hull[60:220, 50:210] = True
+        drifted_pts5 = np.array([[96.0, 108.0], [170.0, 108.0], [130.0, 148.0], [100.0, 175.0], [160.0, 175.0]], np.float32)
+        yunet_pts5 = np.array([[68.0, 32.0], [160.0, 30.0], [112.0, 70.0], [78.0, 120.0], [162.0, 116.0]], np.float32)
+        mask_on_lower = np.zeros((256, 256), dtype=np.uint8)
+        mask_on_lower[60:220, 50:210] = 255  # 39% of canvas, 100% of drifted 106 hull, 0% of true YuNet eyes at y~31!
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=np.zeros((106, 2), np.float32)), \
+             patch("implementation.automatic_covering.face_hull_from_106", return_value=big_hull), \
+             patch("implementation.automatic_covering.landmarks_5pt_from_106", return_value=drifted_pts5), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(yunet_pts5, 0.91)):
+            vis_yn = runtime.visibility_check256(mask_on_lower, observed=obs, rgb=rgb)
+        self.assertEqual(vis_yn["face_roi_source"], "yunet_ellipse")
+        self.assertFalse(vis_yn["rejected"])
+        self.assertEqual(vis_yn["coverage_tier"], "caution")
+
+    def test_b1_visibility_check256_tight_closeup_eye_override_and_hard_blocks(self):
+        obs = np.ones((256, 256), dtype=bool)
+        rgb = np.full((256, 256, 3), 160, dtype=np.uint8)
+
+        # 1) Tight close-up mask: >= 65% of detector-verified face ROI covered, both eyes unoccluded (<0.35),
+        #    canvas_mask_frac <= 0.55. MUST unblock cleanly AND report truthful raw covered % without clamping!
+        face_roi = np.zeros((256, 256), dtype=bool)
+        face_roi[80:220, 60:196] = True  # 19,040 px
+        bands = {
+            "left_eye": (64, 82, 116, 112),
+            "right_eye": (140, 82, 192, 112),
+            "nose": (108, 120, 148, 162),
+            "mouth": (86, 164, 170, 206),
+        }
+        fake_geo = {"face_roi": face_roi, "bands": bands, "source": "2d106det_hull"}
+        closeup_mask = np.zeros((256, 256), dtype=np.uint8)
+        closeup_mask[118:225, 55:201] = 255  # covers ~73% of face_roi, ~24% of canvas, 0% of both eyes!
+        with patch.object(runtime, "compute_face_roi_geometry", return_value=fake_geo):
+            vis_ok = runtime.visibility_check256(closeup_mask, observed=obs, rgb=rgb)
+        self.assertFalse(vis_ok["rejected"])
+        self.assertEqual(vis_ok["coverage_tier"], "caution")
+        self.assertTrue(vis_ok["tight_closeup_override"])
+        self.assertGreaterEqual(vis_ok["raw_face_roi_occlusion_pct"], 65.0)
+        self.assertEqual(vis_ok["face_roi_occlusion_pct"], vis_ok["raw_face_roi_occlusion_pct"])
+        self.assertGreaterEqual(vis_ok["face_covered_fraction"], 0.65)
+        self.assertGreaterEqual(vis_ok["visible_feature_count"], 2)
+
+        # 2) Negative control: static_ellipse fallback (>= 65% ROI covered) MUST stay hard-blocked
+        #    even when upper/eye rows appear clear (never override hard gate without landmark confirmation).
+        static_geo = runtime.compute_face_roi_geometry(None, obs)
+        upper_clear_mask = np.zeros((256, 256), dtype=np.uint8)
+        upper_clear_mask[33:80, 44:212] = 255    # forehead cap
+        upper_clear_mask[116:245, 44:212] = 255  # lower mask (~80% static_ellipse)
+        with patch.object(runtime, "compute_face_roi_geometry", return_value=static_geo):
+            vis_upper = runtime.visibility_check256(upper_clear_mask, observed=obs, rgb=rgb)
+        self.assertTrue(vis_upper["rejected"])
+        self.assertEqual(vis_upper["coverage_tier"], "blocked")
+        self.assertFalse(vis_upper["tight_closeup_override"])
+        self.assertEqual(vis_upper["face_roi_occlusion_pct"], vis_upper["raw_face_roi_occlusion_pct"])
+        self.assertGreaterEqual(vis_upper["face_roi_occlusion_pct"], 65.0)
+
+        # 3) Negative control: giant mask (> 55% canvas) MUST remain hard-blocked even if eyes clear.
+        giant_mask = np.zeros((256, 256), dtype=np.uint8)
+        giant_mask[112:256, :] = 255  # 56.25% of canvas > 0.55
+        with patch.object(runtime, "compute_face_roi_geometry", return_value=fake_geo):
+            vis_giant = runtime.visibility_check256(giant_mask, observed=obs, rgb=rgb)
+        self.assertTrue(vis_giant["rejected"])
+        self.assertEqual(vis_giant["coverage_tier"], "blocked")
+        self.assertFalse(vis_giant["tight_closeup_override"])
+
+        # 4) Negative control: >= 3/4 core features obliterated MUST remain hard-blocked.
+        combo_mask = closeup_mask.copy()
+        combo_mask[82:112, 64:116] = 255  # obliterates left_eye too -> 3/4 features obliterated
+        with patch.object(runtime, "compute_face_roi_geometry", return_value=fake_geo):
+            vis_combo = runtime.visibility_check256(combo_mask, observed=obs, rgb=rgb)
+        self.assertTrue(vis_combo["rejected"])
+        self.assertEqual(vis_combo["coverage_tier"], "blocked")
+        self.assertFalse(vis_combo["tight_closeup_override"])
+
+        # 5) Negative control: sliver crop (insufficient_observed_face) MUST remain hard-blocked.
+        sliver_obs = np.zeros((256, 256), dtype=bool)
+        sliver_obs[:, 120:136] = True
+        sliver_unavail = np.where(sliver_obs, 0, 255).astype(np.uint8)
+        vis_sliver = runtime.visibility_check256(sliver_unavail, observed=sliver_obs, rgb=rgb)
+        self.assertTrue(vis_sliver["rejected"])
+        self.assertFalse(vis_sliver["tight_closeup_override"])
+
+        # 6) Negative control: 20px horizontal eye censor bar (y=92:112) + lower mask (y=126:240) under static_ellipse
+        #    MUST remain hard-blocked (cannot bypass 65% gate with zero visible core features via forehead rows).
+        eyebar_mask = np.zeros((256, 256), dtype=np.uint8)
+        eyebar_mask[92:112, 44:212] = 255
+        eyebar_mask[126:240, 44:212] = 255
+        with patch.object(runtime, "compute_face_roi_geometry", return_value=static_geo):
+            vis_eyebar = runtime.visibility_check256(eyebar_mask, observed=obs, rgb=rgb)
+        self.assertTrue(vis_eyebar["rejected"])
+        self.assertEqual(vis_eyebar["coverage_tier"], "blocked")
+        self.assertFalse(vis_eyebar["tight_closeup_override"])
+        self.assertEqual(vis_eyebar["visible_feature_count"], 0)
+
+        # 7) Negative control: narrow 10px pupil-slit censor bar (y=95:105) + cap + lower mask under static_ellipse
+        #    MUST remain hard-blocked.
+        narrow_bar_mask = np.zeros((256, 256), dtype=np.uint8)
+        narrow_bar_mask[33:78, 44:212] = 255
+        narrow_bar_mask[95:105, 44:212] = 255
+        narrow_bar_mask[128:245, 44:212] = 255
+        with patch.object(runtime, "compute_face_roi_geometry", return_value=static_geo):
+            vis_narrow = runtime.visibility_check256(narrow_bar_mask, observed=obs, rgb=rgb)
+        self.assertTrue(vis_narrow["rejected"])
+        self.assertEqual(vis_narrow["coverage_tier"], "blocked")
+        self.assertFalse(vis_narrow["tight_closeup_override"])
+
+        # 8) Negative control: YuNet cross-check with NaN or bool y_score MUST NOT switch ROI source.
+        fake_pts5_106 = np.array([[90, 180], [166, 180], [128, 200], [95, 225], [160, 225]], dtype=np.float32)
+        fake_pts5_yn = np.array([[88, 92], [168, 92], [128, 134], [96, 172], [160, 172]], dtype=np.float32)
+        fake_geo_pts = {**fake_geo, "pts5": fake_pts5_106}
+        for bad_score in (float("nan"), True, None):
+            with patch.object(runtime, "compute_face_roi_geometry", return_value=fake_geo_pts), \
+                 patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(fake_pts5_yn, bad_score)):
+                vis_bad_yn = runtime.visibility_check256(closeup_mask, observed=obs, rgb=rgb)
+            self.assertEqual(vis_bad_yn["face_roi_source"], "2d106det_hull")
+
 
 if __name__ == "__main__":
     unittest.main()

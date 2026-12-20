@@ -1208,13 +1208,20 @@ html:has(#image-dialog[open]) { overflow:hidden; }
   background: #dcf3e5;
   color: #12583d;
 }
-.precheck-pill.is-warning {
+.precheck-pill.is-warning,
+.precheck-pill.is-advisory,
+.staged-review-badge {
   background: #fdf0d2;
   color: #7c5206;
+  border: 1px solid #d99b38;
 }
 .precheck-pill.is-danger {
   background: #fde0dc;
   color: #8f231e;
+}
+.staged-review-badge {
+  margin-left: 4px;
+  white-space: nowrap;
 }
 .staged-basket-actions {
   display: flex;
@@ -1534,6 +1541,11 @@ html:has(#image-dialog[open]) { overflow:hidden; }
 .step2-prep-strength-row input[type="range"] {
   width: 100%;
   accent-color: #176c56;
+}
+#step2-prep-strength-hint {
+  margin: 0;
+  font-size: 12px;
+  color: #3f5c4e;
 }
 .step2-prep-summary {
   margin: 0;

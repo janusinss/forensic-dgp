@@ -740,6 +740,101 @@ class Stage1AlignmentAndIsolationTests(unittest.TestCase):
             max_step_y = int(dy[obs_inner[:-1, :] & obs_inner[1:, :]].max())
             self.assertLessEqual(max(max_step_x, max_step_y), 8)
 
+    def test_occluded_matte_collapse_guard_and_face_blur_variance(self):
+        from implementation import model_worker
+
+        yy, xx = np.mgrid[:256, :256]
+        obs = np.ones((256, 256), dtype=bool)
+        dummy_rgb = np.full((256, 256, 3), [170, 140, 120], dtype=np.uint8)
+        dummy_rgb[::4, ::4] = [210, 180, 155]
+
+        # 1) <100 px with glasses-only / insufficient visible face pixels returns insufficient_face_pixels.
+        bprob_tiny = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob_tiny[0] = 1.0
+        tiny_skin = (yy >= 120) & (yy < 128) & (xx >= 120) & (xx < 128)  # 64 px skin
+        detached_glasses = (yy >= 40) & (yy < 55) & (xx >= 40) & (xx < 55)  # 225 px detached glasses -> filtered out
+        bprob_tiny[0, tiny_skin | detached_glasses] = 0.0
+        bprob_tiny[1, tiny_skin] = 1.0
+        bprob_tiny[6, detached_glasses] = 1.0
+        with (
+            patch.object(model_worker, "_run_bisenet_safe", return_value=bprob_tiny),
+            patch.object(model_worker, "_detect_landmarks_106_safe", return_value=(None, None)),
+            patch.object(model_worker, "_detect_scrfd_5pt_and_box", return_value=(None, None)),
+            patch.object(model_worker, "_detect_yunet_5pt_and_box", return_value=(None, None)),
+        ):
+            fk_tiny, ps_tiny, _, _, info_tiny = model_worker._compute_visible_face_components(
+                dummy_rgb, obs, None, "none"
+            )
+        self.assertIsNone(fk_tiny)
+        self.assertIsNone(ps_tiny)
+        self.assertFalse(info_tiny["applied"])
+        self.assertEqual(info_tiny["reason"], "insufficient_face_pixels")
+
+        # 2) Collapsed matte (1200 px, 1.8% < 8% and < 4000 px) aborts cleanly with occluded_matte_collapse_fallback.
+        bprob_collapse = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob_collapse[0] = 1.0
+        sliver = (yy >= 90) & (yy < 120) & (xx >= 100) & (xx < 140)  # 1200 px
+        bprob_collapse[0, sliver] = 0.0
+        bprob_collapse[1, sliver] = 1.0
+        with (
+            patch.object(model_worker, "_run_bisenet_safe", return_value=bprob_collapse),
+            patch.object(model_worker, "_detect_landmarks_106_safe", return_value=(None, None)),
+        ):
+            fk_col, ps_col, _, _, info_col = model_worker._compute_visible_face_components(
+                dummy_rgb, obs, None, "none"
+            )
+        self.assertIsNone(fk_col)
+        self.assertIsNone(ps_col)
+        self.assertFalse(info_col["applied"])
+        self.assertEqual(info_col["reason"], "occluded_matte_collapse_fallback")
+        self.assertEqual(info_col["collapsed_face_keep_px"], 1200)
+        self.assertLess(info_col["collapsed_face_keep_fraction"], 0.08)
+
+        # 3) End-to-end run_request: collapsed matte preserves full canvas (no #808080 wipe) & omits face_blur_variance,
+        #    while healthy matte (>= 4000 px & >= 8%) emits finite face_blur_variance inside eroded matte!
+        bprob_healthy = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob_healthy[0] = 1.0
+        healthy_mask = (yy >= 68) & (yy < 198) & (xx >= 68) & (xx < 188)  # 15600 px (~23.8%)
+        bprob_healthy[0, healthy_mask] = 0.0
+        bprob_healthy[1, healthy_mask] = 1.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            img_path = folder / "face.png"
+            Image.fromarray(dummy_rgb).save(img_path, format="PNG")
+            capture_a, capture_b = {}, {}
+
+            with (
+                patch.object(model_worker, "_detect_landmarks_106_safe", return_value=(None, None)),
+                patch.object(model_worker, "_detect_scrfd_5pt_and_box", return_value=(None, None)),
+                patch.object(model_worker, "_detect_yunet_5pt_and_box", return_value=(None, None)),
+                patch.object(model_worker, "_run_bisenet_safe", return_value=bprob_collapse),
+                patch.object(model_worker, "_probe_v34_safe", return_value={"p_clean": 0.9, "blur": 0.0, "exposure": 0.0, "noise": 0.0}),
+                patch.object(model_worker, "load_frozen_cpu_restorer", return_value=self._make_fake_net(capture_a)),
+            ):
+                res_col = model_worker.run_request({"input_path": str(img_path), "model": "v3", "output_dir": str(folder / "out_col")})
+            self.assertFalse(res_col["metadata"]["face_isolation"]["applied"])
+            self.assertEqual(res_col["metadata"]["face_isolation"]["reason"], "occluded_matte_collapse_fallback")
+            self.assertNotIn("face_blur_variance", res_col["metadata"]["face_isolation"])
+            self.assertNotIn("full_bg_png_path", res_col)
+            px_col = np.asarray(Image.open(folder / "out_col" / "restoration.png"))
+            self.assertGreater(int(px_col[10, 10, 0]), 155)  # full canvas preserved, not neutral 128
+
+            with (
+                patch.object(model_worker, "_detect_landmarks_106_safe", return_value=(None, None)),
+                patch.object(model_worker, "_detect_scrfd_5pt_and_box", return_value=(None, None)),
+                patch.object(model_worker, "_detect_yunet_5pt_and_box", return_value=(None, None)),
+                patch.object(model_worker, "_run_bisenet_safe", return_value=bprob_healthy),
+                patch.object(model_worker, "_probe_v34_safe", return_value={"p_clean": 0.9, "blur": 0.0, "exposure": 0.0, "noise": 0.0}),
+                patch.object(model_worker, "load_frozen_cpu_restorer", return_value=self._make_fake_net(capture_b)),
+            ):
+                res_ok = model_worker.run_request({"input_path": str(img_path), "model": "v3", "output_dir": str(folder / "out_ok")})
+            iso_ok = res_ok["metadata"]["face_isolation"]
+            self.assertTrue(iso_ok["applied"])
+            self.assertIn("face_blur_variance", iso_ok)
+            self.assertIsInstance(iso_ok["face_blur_variance"], float)
+            self.assertGreater(iso_ok["face_blur_variance"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

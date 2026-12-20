@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -26,7 +27,7 @@ import uuid
 import numpy as np
 from PIL import Image
 import psutil
-from fastapi import File, Form, HTTPException, UploadFile
+from fastapi import File, Form, HTTPException, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from .completion_process_guard import OwnedWorker
@@ -43,6 +44,14 @@ ADMISSIONS = OrderedDict()
 SESSIONS = {}
 STATE = {'uncertain': False, 'active_worker': False, 'detector_calls': 0, 'completion_calls': 0}
 HEX = re.compile(r'^[0-9a-f]{32}$')
+
+
+def _finite_pct(value, default: float = 0.0) -> float:
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)):
+        fval = float(value)
+        if math.isfinite(fval):
+            return fval
+    return default
 
 
 def need(ok, message):
@@ -322,8 +331,15 @@ def invoke(function, *args):
         raise
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    except (OSError, RuntimeError) as exc:
+    except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
+    except OSError as exc:
+        logging.getLogger(__name__).error(
+            'Completion I/O error in %s: %s',
+            getattr(function, '__name__', 'unknown'),
+            exc,
+        )
+        raise HTTPException(503, 'Service temporarily unavailable.') from exc
     except Exception as exc:
         logging.getLogger(__name__).error(
             'Unhandled completion error in %s: %s: %s',
@@ -337,13 +353,18 @@ def invoke(function, *args):
 
 
 def session(ident):
-    need(isinstance(ident, str) and HEX.fullmatch(ident) and ident in SESSIONS,
-         'Review a current restoration result before completing a covering.')
-    record = SESSIONS[ident]
+    with REGISTRY_LOCK:
+        need(isinstance(ident, str) and HEX.fullmatch(ident) and ident in SESSIONS,
+             'Review a current restoration result before completing a covering.')
+        record = SESSIONS[ident]
+    _require_ordinary_path(record['path'], directory=True)
     for name, expected in record['pins'].items():
-        need(sha((record['path'] / name).read_bytes()) == expected, 'The reviewed source changed; start a new review.')
+        pin_path = record['path'] / name
+        _require_ordinary_path(pin_path, directory=False)
+        need(sha(pin_path.read_bytes()) == expected, 'The reviewed source changed; start a new review.')
     if record.get('context_pin'):
         ctx_path = record['path'] / 'restoration-full-bg.png'
+        _require_ordinary_path(ctx_path, directory=False)
         need(ctx_path.is_file() and sha(ctx_path.read_bytes()) == record['context_pin'],
              'The reviewed source changed; start a new review.')
     return record
@@ -354,35 +375,42 @@ def prepare(original, image, metadata_raw):
          'Input or restoration record exceeds bounds.')
     metadata = json.loads(metadata_raw)
     key = metadata_key(metadata)
-    need(key in ADMISSIONS, 'This restoration result was not produced in the current app session. Restore or choose Off again.')
-    admitted = ADMISSIONS[key]
-    for name, expected in admitted['pins'].items():
-        pin_path = admitted['path'] / name
-        _require_ordinary_path(pin_path, directory=False)
-        need(sha(pin_path.read_bytes()) == expected, 'Retained restoration evidence changed.')
-    effective_original = original
-    if sha(original) != metadata['uploaded_bytes_sha256']:
+    with REGISTRY_LOCK:
+        need(key in ADMISSIONS, 'This restoration result was not produced in the current app session. Restore or choose Off again.')
+        admitted = ADMISSIONS[key]
+        admitted_files = {}
+        for name, expected in admitted['pins'].items():
+            pin_path = admitted['path'] / name
+            _require_ordinary_path(pin_path, directory=False)
+            raw_item = pin_path.read_bytes()
+            need(sha(raw_item) == expected, 'Retained restoration evidence changed.')
+            admitted_files[name] = raw_item
+        retained_orig = None
         retained_path = admitted['path'] / 'uploaded-original.bin'
-        if isinstance(metadata.get('queue_item'), dict) and os.path.lexists(retained_path):
+        if sha(original) != metadata['uploaded_bytes_sha256'] and isinstance(metadata.get('queue_item'), dict) and os.path.lexists(retained_path):
             _require_ordinary_path(retained_path, directory=False)
             retained_orig = retained_path.read_bytes()
+        context_pin = admitted.get('context_pin')
+        context_raw = None
+        if context_pin:
+            ctx_src = admitted['path'] / 'restoration-full-bg.png'
+            need(os.path.lexists(ctx_src), 'Retained restoration evidence changed.')
+            _require_ordinary_path(ctx_src, directory=False)
+            context_raw = ctx_src.read_bytes()
+            need(sha(context_raw) == context_pin, 'Retained restoration evidence changed.')
+        session_count = len(SESSIONS)
+    effective_original = original
+    if sha(original) != metadata['uploaded_bytes_sha256']:
+        if retained_orig is not None:
             need(sha(retained_orig) == metadata['uploaded_bytes_sha256'],
                  'The original or restoration result changed. Start a new review.')
             effective_original = retained_orig
         else:
             need(False, 'The original or restoration result changed. Start a new review.')
-    context_pin = admitted.get('context_pin')
     image_sha = sha(image)
     is_full_bg = bool(context_pin) and image_sha == context_pin
     need(image_sha == metadata['result_file_sha256'] or is_full_bg,
          'The original or restoration result changed. Start a new review.')
-    context_raw = None
-    if context_pin:
-        ctx_src = admitted['path'] / 'restoration-full-bg.png'
-        need(os.path.lexists(ctx_src), 'Retained restoration evidence changed.')
-        _require_ordinary_path(ctx_src, directory=False)
-        context_raw = ctx_src.read_bytes()
-        need(sha(context_raw) == context_pin, 'Retained restoration evidence changed.')
     rgb = read_png(image, 'RGB')
     bounds = metadata['geometry']['observed_bounds_256']
     need(isinstance(bounds, list) and len(bounds) == 4 and all(type(v) is int for v in bounds), 'Invalid observed support.')
@@ -403,32 +431,58 @@ def prepare(original, image, metadata_raw):
     )
     original256, observed, _, geometry = restoration.prepare_crop(native)
     need(bounds == geometry['observed_bounds_256'] and
-         np.array_equal(read_png((admitted['path']/'original-256.png').read_bytes(), 'RGB'), original256),
+         np.array_equal(read_png(admitted_files['original-256.png'], 'RGB'), original256),
          'The original geometry differs from the restoration record.')
     # Bilinear resizing can blend prepared edge pixels into the padding fringe.
     # Restoration preserves the selected input there, which may differ from the original.
-    selected256 = read_png((admitted['path']/'selected-input-256.png').read_bytes(), 'RGB')
+    selected256 = read_png(admitted_files['selected-input-256.png'], 'RGB')
     need(np.array_equal(rgb[~observed], selected256[~observed]), 'Restoration padding changed.')
-    need(len(SESSIONS) < 100, 'Completion review is full; restart the app to review more outputs.')
+    need(session_count < 100, 'Completion review is full; restart the app to review more outputs.')
     ident = uuid.uuid4().hex
     path = STORE / 'sessions' / ident
     path.mkdir(parents=True, exist_ok=False)
-    files = {name: (admitted['path']/name).read_bytes() for name in admitted['pins']}
-    files.update({'uploaded-original.bin': effective_original, 'input.png': image, 'observed.png': png(observed.astype(np.uint8)*255)})
-    for name, value in files.items():
-        save(path/name, value)
-    if context_raw is not None:
-        save(path/'restoration-full-bg.png', context_raw)
-    input_source_name = 'restoration-full-bg.png' if is_full_bg else 'restoration-result.png'
-    SESSIONS[ident] = {'path': path, 'pins': {name: sha(value) for name, value in files.items()},
-                      'admission_key': key,
-                      'context_pin': context_pin,
-                      'input_source_name': input_source_name,
-                      'bounds': bounds, 'restoration': metadata, 'proposals': {}, 'review': None}
-    save(path/'session.json', canonical({'session_id': ident, 'input_sha256': sha(image), 'bounds': bounds,
-                                       'restoration_metadata_sha256': key}))
+    registered = False
+    try:
+        files = dict(admitted_files)
+        files.update({'uploaded-original.bin': effective_original, 'input.png': image, 'observed.png': png(observed.astype(np.uint8)*255)})
+        for name, value in files.items():
+            save(path/name, value)
+        if context_raw is not None:
+            save(path/'restoration-full-bg.png', context_raw)
+        from .completion_runtime import compute_face_roi_geometry
+        detect_rgb = read_png(context_raw, 'RGB') if context_raw is not None else rgb
+        roi_geo = compute_face_roi_geometry(detect_rgb, observed)
+        face_roi_bool = roi_geo['face_roi'].astype(bool) & observed
+        face_roi_raw = png(face_roi_bool.astype(np.uint8) * np.uint8(255))
+        face_roi_pixels = int(face_roi_bool.sum())
+        if face_roi_pixels > 0:
+            ys_roi, xs_roi = np.nonzero(face_roi_bool)
+            face_roi_bounds = [int(xs_roi.min()), int(ys_roi.min()), int(xs_roi.max()) + 1, int(ys_roi.max()) + 1]
+        else:
+            face_roi_bounds = list(bounds)
+        face_roi_source = str(roi_geo['source'])
+        save(path / 'face-roi.png', face_roi_raw)
+        input_source_name = 'restoration-full-bg.png' if is_full_bg else 'restoration-result.png'
+        save(path/'session.json', canonical({'session_id': ident, 'input_sha256': sha(image), 'bounds': bounds,
+                                           'restoration_metadata_sha256': key}))
+        with REGISTRY_LOCK:
+            need(len(SESSIONS) < 100, 'Completion review is full; restart the app to review more outputs.')
+            SESSIONS[ident] = {'path': path, 'pins': {name: sha(value) for name, value in files.items()},
+                              'admission_key': key,
+                              'context_pin': context_pin,
+                              'input_source_name': input_source_name,
+                              'face_roi_mask': face_roi_bool.copy(),
+                              'bounds': bounds, 'restoration': metadata, 'proposals': {}, 'review': None}
+            registered = True
+    finally:
+        if not registered:
+            shutil.rmtree(path, ignore_errors=True)
     return {'session_id': ident, 'input_png': restoration.url(image), 'bounds': bounds,
-            'completion_source': 'Exact reviewed restoration result; completion does not rerun restoration.'}
+            'completion_source': 'Exact reviewed restoration result; completion does not rerun restoration.',
+            'face_roi_png': restoration.url(face_roi_raw),
+            'face_roi_bounds': face_roi_bounds,
+            'face_roi_pixels': face_roi_pixels,
+            'face_roi_source': face_roi_source}
 
 
 def run_worker(record, kind, mask=None):
@@ -549,7 +603,7 @@ def _merge_completion_operating_condition(restoration_meta, visibility):
             },
         }
     vis = visibility if isinstance(visibility, dict) else {}
-    occ_pct = round(float(vis.get('face_roi_occlusion_pct', 0.0)), 1)
+    occ_pct = round(_finite_pct(vis.get('face_roi_occlusion_pct'), 0.0), 1)
     cov_tier = str(vis.get('coverage_tier', 'ok'))
     rejected = bool(vis.get('rejected', False))
     measurements = merged.setdefault('measurements', {})
@@ -637,7 +691,7 @@ def propose(ident):
 
     if proposed.any():
         proposal_visibility = auto_meta.get('visibility') if isinstance(auto_meta.get('visibility'), dict) else visibility_check256(
-            np.where(observed, proposed, 255).astype(np.uint8), observed=observed, rgb=rgb
+            np.where(observed, proposed, 255).astype(np.uint8), observed=observed, rgb=detect_rgb
         )
     else:
         proposal_visibility = {
@@ -650,11 +704,12 @@ def propose(ident):
         }
 
     operating_condition = _merge_completion_operating_condition(record.get('restoration'), proposal_visibility)
+    prop_occ_pct = _finite_pct(proposal_visibility.get('face_roi_occlusion_pct'), 0.0)
     metadata = {
         **result_meta,
         'auto_covering': auto_meta,
         'visibility': proposal_visibility,
-        'face_roi_occlusion_pct': float(proposal_visibility.get('face_roi_occlusion_pct', 0.0)),
+        'face_roi_occlusion_pct': prop_occ_pct,
         'coverage_tier': str(proposal_visibility.get('coverage_tier', 'ok')),
         'operating_condition': operating_condition,
         'proposed_mask_pixels': int((proposed > 0).sum()),
@@ -671,7 +726,7 @@ def propose(ident):
         msg = proposal_visibility.get('rejection_reason') or 'Occlusion too high — reliable reconstruction is not possible; face is indistinguishable.'
     elif proposal_visibility.get('coverage_tier') == 'caution':
         msg = (
-            f"Moderate-high occlusion ({float(proposal_visibility.get('face_roi_occlusion_pct', 0.0)):.1f}% of face covered) "
+            f"Moderate-high occlusion ({prop_occ_pct:.1f}% of face covered) "
             "— verify or refine the detected mask before generating."
         )
     else:
@@ -682,25 +737,90 @@ def propose(ident):
             'metadata': metadata}
 
 
-def review(ident, mask_raw, proposal_id=''):
+def _session_detect_rgb(record, fallback_rgb):
+    """Return pinned full-background RGB when present, else the session input RGB."""
+    if record.get('context_pin'):
+        ctx_path = record['path'] / 'restoration-full-bg.png'
+        _require_ordinary_path(ctx_path, directory=False)
+        need(ctx_path.is_file(), 'The reviewed source changed; start a new review.')
+        ctx_raw = ctx_path.read_bytes()
+        need(sha(ctx_raw) == record['context_pin'], 'The reviewed source changed; start a new review.')
+        return read_png(ctx_raw, 'RGB')
+    return fallback_rgb
+
+
+def refine_mask(ident, mask_raw):
+    """Zero-neural deterministic cleanup for manual masks (hole fill, spill trim, 2px edge-snap)."""
+    record = session(ident)
+    mask = read_png(mask_raw, 'L')
+    from .automatic_covering import refine_manual_mask
+    from .completion_runtime import visibility_check256
+    obs_path = record['path'] / 'observed.png'
+    inp_path = record['path'] / 'input.png'
+    _require_ordinary_path(obs_path, directory=False)
+    _require_ordinary_path(inp_path, directory=False)
+    observed = read_png(obs_path.read_bytes(), 'L') > 0
+    rgb = read_png(inp_path.read_bytes(), 'RGB')
+    need(not mask[~observed].any(), 'Removal must not include neutral padding.')
+    detect_rgb = _session_detect_rgb(record, rgb)
+    refined, stats = refine_manual_mask(mask, detect_rgb, observed, face_roi=record.get('face_roi_mask'))
+    refined_raw = png(refined)
+    visibility = visibility_check256(
+        np.where(observed, refined, 255),
+        observed=observed,
+        rgb=(detect_rgb if refined.any() else None),
+    )
+    return {
+        'refined_mask_png': restoration.url(refined_raw),
+        'refined_mask_sha256': sha(refined_raw),
+        'visibility': visibility,
+        'pixels_before': int(stats['pixels_before']),
+        'pixels_after': int(stats['pixels_after']),
+        'holes_filled_px': int(stats['holes_filled_px']),
+        'spill_trimmed_px': int(stats['spill_trimmed_px']),
+        'edge_snapped_px': int(stats['edge_snapped_px']),
+        'neural_calls': 0,
+    }
+
+
+def review(ident, mask_raw, proposal_id='', clean_edges=False):
     record = session(ident)
     mask = read_png(mask_raw, 'L')
     from .completion_runtime import visibility_check256
-    observed = read_png((record['path']/'observed.png').read_bytes(), 'L') > 0
-    rgb = read_png((record['path']/'input.png').read_bytes(), 'RGB')
+    obs_path = record['path'] / 'observed.png'
+    inp_path = record['path'] / 'input.png'
+    _require_ordinary_path(obs_path, directory=False)
+    _require_ordinary_path(inp_path, directory=False)
+    observed = read_png(obs_path.read_bytes(), 'L') > 0
+    rgb = read_png(inp_path.read_bytes(), 'RGB')
     need(not mask[~observed].any(), 'Removal must not include neutral padding.')
-    visibility = visibility_check256(np.where(observed, mask, 255), observed=observed, rgb=(rgb if mask.any() else None))
+    clean_edges_applied = bool(clean_edges)
+    effective_mask = mask
+    effective_mask_raw = mask_raw
+    detect_rgb = _session_detect_rgb(record, rgb) if mask.any() else None
+    if clean_edges_applied and mask.any():
+        from .automatic_covering import refine_manual_mask
+        effective_mask, _ = refine_manual_mask(mask, detect_rgb, observed, face_roi=record.get('face_roi_mask'))
+        effective_mask_raw = png(effective_mask)
+    visibility = visibility_check256(
+        np.where(observed, effective_mask, 255),
+        observed=observed,
+        rgb=(detect_rgb if effective_mask.any() else None),
+    )
     need(
         not visibility['rejected'],
         visibility.get('rejection_reason') or 'Too little visible face remains. Upload a clearer or less-covered crop.',
     )
     need(not proposal_id or proposal_id in record['proposals'], 'The proposal is stale. Review this mask again.')
     review_id = uuid.uuid4().hex
+    effective_sha = sha(effective_mask_raw)
     operating_condition = _merge_completion_operating_condition(record.get('restoration'), visibility)
-    record['review'] = {'id': review_id, 'mask_sha256': sha(mask_raw), 'proposal_id': proposal_id}
+    record['review'] = {'id': review_id, 'mask_sha256': effective_sha, 'proposal_id': proposal_id}
     record['review_visibility'] = visibility
-    save(record['path']/('review-'+review_id+'.json'), canonical({**record['review'], 'visibility': visibility, 'operating_condition': operating_condition}))
-    return {'review_id': review_id, 'mask_png': restoration.url(mask_raw), 'visibility': visibility, 'operating_condition': operating_condition}
+    save(record['path']/('review-'+review_id+'.json'), canonical({**record['review'], 'clean_edges_applied': clean_edges_applied, 'visibility': visibility, 'operating_condition': operating_condition}))
+    return {'review_id': review_id, 'mask_png': restoration.url(effective_mask_raw),
+            'reviewed_mask_sha256': effective_sha, 'clean_edges_applied': clean_edges_applied,
+            'visibility': visibility, 'operating_condition': operating_condition}
 
 
 def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, proposal_id=''):
@@ -760,7 +880,8 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
         try:
             from .automatic_covering import evaluate_completion_quality
             completion_quality = evaluate_completion_quality(original, final, mask, observed_bool)
-        except _quality_errors:
+        except _quality_errors as exc:
+            logging.getLogger(__name__).warning('Completion quality evaluation failed: %s', exc)
             completion_quality = None
     raw_neural_calls = receipt.get('neural_calls')
     has_mask = bool(mask.any())
@@ -774,7 +895,8 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
     review_vis = record.get('review_visibility')
     if not isinstance(review_vis, dict):
         from .completion_runtime import visibility_check256
-        review_vis = visibility_check256(np.where(observed_bool, mask, 255), observed=observed_bool, rgb=(original if mask.any() else None))
+        detect_rgb = _session_detect_rgb(record, original) if mask.any() else None
+        review_vis = visibility_check256(np.where(observed_bool, mask, 255), observed=observed_bool, rgb=detect_rgb)
     operating_condition = _merge_completion_operating_condition(record.get('restoration'), review_vis)
     metadata = {**result['metadata'], 'source': source, 'proposal_id': proposal_id or None,
                 'auto_covering': proposal['metadata'].get('auto_covering') if proposal else None,
@@ -805,8 +927,33 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
     bundle = restoration.bundle(payloads)
     save(output/'evidence.zip', bundle)
     record['review'] = None
-    return {'result_png': restoration.url(output_raw), 'mask_png': restoration.url(mask_raw),
-            'bundle': restoration.url(bundle, 'application/zip'), 'metadata': metadata, 'neural_calls': neural_calls}
+    response = {'result_png': restoration.url(output_raw), 'mask_png': restoration.url(mask_raw),
+                'bundle': restoration.url(bundle, 'application/zip'), 'metadata': metadata, 'neural_calls': neural_calls}
+    if record.get('context_pin'):
+        ctx_path = record['path'] / 'restoration-full-bg.png'
+        _require_ordinary_path(ctx_path, directory=False)
+        ctx_raw = ctx_path.read_bytes()
+        need(sha(ctx_raw) == record['context_pin'], 'The reviewed source changed; start a new review.')
+        full_bg_rgb = read_png(ctx_raw, 'RGB')
+        iso_path = record['path'] / 'restoration-result.png'
+        _require_ordinary_path(iso_path, directory=False)
+        iso_raw = iso_path.read_bytes()
+        need(sha(iso_raw) == record['pins']['restoration-result.png'], 'The reviewed source changed; start a new review.')
+        iso_rgb = read_png(iso_raw, 'RGB')
+        alt_rgb = final.copy()
+        neutral_bg = (
+            (iso_rgb[..., 0] == 128)
+            & (iso_rgb[..., 1] == 128)
+            & (iso_rgb[..., 2] == 128)
+            & (mask == 0)
+        )
+        if input_source_name == 'restoration-result.png':
+            alt_rgb[neutral_bg] = full_bg_rgb[neutral_bg]
+            response['full_background_result'] = restoration.url(png(alt_rgb))
+        elif input_source_name == 'restoration-full-bg.png':
+            alt_rgb[neutral_bg] = np.uint8(128)
+            response['visible_face_result'] = restoration.url(png(alt_rgb))
+    return response
 
 
 def register(app):
@@ -818,35 +965,69 @@ def register(app):
     app.add_middleware(BoundedResponseMiddleware)
 
     @app.get('/face/completion/status')
-    def status():
-        from .completion_assets import verify_assets
+    def status(request: Request = None):
+        if request is not None:
+            restoration._enforce_local_host(request)
+        from .completion_assets import CompletionAssetError, verify_assets
         try:
             verify_assets()
             available, error = True, None
-        except (OSError, ValueError, RuntimeError) as exc:
+        except CompletionAssetError as exc:
             available, error = False, str(exc)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning('Completion status check failed: %s', exc)
+            available, error = False, 'Required local model assets are unavailable.'
         return {'available': available, 'error': error, 'model': 'completion_r2', 'state': dict(STATE),
                 'automatic_proposal_requires_review': True, 'model_qualified': False, 'local_cpu': True}
 
     @app.post('/face/completion/prepare')
-    async def prepare_route(file: UploadFile = File(...), original: UploadFile = File(...), restoration_metadata: str = Form(...)):
+    async def prepare_route(request: Request, file: UploadFile = File(...), original: UploadFile = File(...), restoration_metadata: str = Form(...)):
+        restoration._enforce_same_origin_post(request)
         image = await file.read(MAX_PNG+1)
+        if len(image) > MAX_PNG:
+            raise HTTPException(413, 'Use a PNG smaller than 1 MiB.')
         contents = await original.read(restoration.MAX_UPLOAD_BYTES+1)
+        if len(contents) > restoration.MAX_UPLOAD_BYTES:
+            raise HTTPException(413, 'Upload exceeds the maximum allowed size.')
         return await run_in_threadpool(invoke, prepare, contents, image, restoration_metadata.encode())
 
     @app.post('/face/completion/propose')
-    async def propose_route(session_id: str = Form(...)):
+    async def propose_route(request: Request, session_id: str = Form(...)):
+        restoration._enforce_same_origin_post(request)
+        if not HEX.fullmatch(session_id or ''):
+            raise HTTPException(422, 'Review a current restoration result before completing a covering.')
         return await run_in_threadpool(invoke, propose, session_id)
 
-    @app.post('/face/completion/review')
-    async def review_route(session_id: str = Form(...), mask: UploadFile = File(...), proposal_id: str = Form('')):
+    @app.post('/face/completion/refine-mask')
+    async def refine_mask_route(request: Request, session_id: str = Form(...), mask: UploadFile = File(...)):
+        restoration._enforce_same_origin_post(request)
+        if not HEX.fullmatch(session_id or ''):
+            raise HTTPException(422, 'Review a current restoration result before completing a covering.')
         raw = await mask.read(MAX_PNG+1)
-        return await run_in_threadpool(invoke, review, session_id, raw, proposal_id)
+        if len(raw) > MAX_PNG:
+            raise HTTPException(413, 'Use a PNG smaller than 1 MiB.')
+        return await run_in_threadpool(invoke, refine_mask, session_id, raw)
+
+    @app.post('/face/completion/review')
+    async def review_route(request: Request, session_id: str = Form(...), mask: UploadFile = File(...), proposal_id: str = Form(''),
+                           clean_edges: bool = Form(False)):
+        restoration._enforce_same_origin_post(request)
+        if not HEX.fullmatch(session_id or ''):
+            raise HTTPException(422, 'Review a current restoration result before completing a covering.')
+        raw = await mask.read(MAX_PNG+1)
+        if len(raw) > MAX_PNG:
+            raise HTTPException(413, 'Use a PNG smaller than 1 MiB.')
+        return await run_in_threadpool(invoke, review, session_id, raw, proposal_id, clean_edges)
 
     @app.post('/face/completion/generate')
-    async def generate_route(session_id: str = Form(...), mask: UploadFile = File(...), review_id: str = Form(''),
+    async def generate_route(request: Request, session_id: str = Form(...), mask: UploadFile = File(...), review_id: str = Form(''),
                              mask_confirmed: bool = Form(False), visible_confirmed: bool = Form(False), proposal_id: str = Form('')):
+        restoration._enforce_same_origin_post(request)
+        if not HEX.fullmatch(session_id or ''):
+            raise HTTPException(422, 'Review a current restoration result before completing a covering.')
         raw = await mask.read(MAX_PNG+1)
+        if len(raw) > MAX_PNG:
+            raise HTTPException(413, 'Use a PNG smaller than 1 MiB.')
         return await run_in_threadpool(invoke, generate, session_id, raw, review_id, mask_confirmed, visible_confirmed, proposal_id)
 
 

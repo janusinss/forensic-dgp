@@ -16,7 +16,7 @@ import threading
 import cv2
 import numpy as np
 
-from .completion_runtime import visibility_check256
+from .completion_runtime import compute_face_roi_geometry, visibility_check256
 from .managed_paths import ManagedPathError, data_path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -236,7 +236,7 @@ def _expand_neural_seeds(
         comp = labels == idx
         comp_prob = probability[comp]
         strong_px = int((comp_prob >= 0.35).sum())
-        if strong_px < 80:
+        if strong_px < 45:
             continue
         core = comp & (probability >= 0.35)
         ref_pts = core if core.any() else comp
@@ -245,6 +245,15 @@ def _expand_neural_seeds(
             continue
         if hairline_suppress is not None and float(hairline_suppress[ref_pts].mean()) >= 0.55:
             continue
+
+        if strong_px < 80:
+            ofiq_lower_confirmed = (
+                px is not None
+                and float(_LOWER_ZONE[ref_pts].mean()) >= 0.70
+                and float(px[ref_pts].mean()) < 0.30
+            )
+            if not ofiq_lower_confirmed:
+                continue
 
         lab_spread = float(
             lab[..., 0][ref_pts].std() + lab[..., 1][ref_pts].std() + lab[..., 2][ref_pts].std()
@@ -2896,6 +2905,32 @@ def detect_face_covering(
     else:
         allowed_lower = (~collar_suppress) if onnx_used else None
         lower_mask = _detect_masks_and_scarves(lab, skin, inner_face, delta_e, l_ref, allowed_lower=allowed_lower)
+        lower_inner = _LOWER_ZONE & inner_face
+        if (
+            l_ref < 95.0
+            and px is not None
+            and not beard_guard
+            and lower_inner.any()
+            and float(px[lower_inner].mean()) < 0.35
+        ):
+            l_u8 = np.rint(np.clip(lab[..., 0], 0.0, 255.0)).astype(np.uint8)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+            l_eq = clahe.apply(l_u8).astype(np.float32)
+            lab_norm = lab.copy()
+            lab_norm[..., 0] = np.where(observed, l_eq, lab[..., 0])
+            l_ref_norm, a_ref_norm, b_ref_norm = _reference_skin_lab(
+                lab_norm, skin, observed, inner_face, bface=bface, seg=seg, px=px
+            )
+            delta_e_norm = np.sqrt(
+                (lab_norm[..., 0] - np.float32(l_ref_norm)) ** 2
+                + np.float32(1.4) * (lab_norm[..., 1] - np.float32(a_ref_norm)) ** 2
+                + np.float32(1.4) * (lab_norm[..., 2] - np.float32(b_ref_norm)) ** 2
+            )
+            allowed_low_light = (allowed_lower & (px < 0.35)) if allowed_lower is not None else (px < 0.35)
+            low_light_mask = _detect_masks_and_scarves(
+                lab_norm, skin, inner_face, delta_e_norm, l_ref_norm, allowed_lower=allowed_low_light
+            )
+            lower_mask = lower_mask | low_light_mask
     ofiq_has_lower = int((ofiq_extra & (_YY >= 122)).sum()) >= 500
     if lower_mask.any() or ((onnx_has_lower or ofiq_has_lower) and not lips_visible):
         families_triggered.append("mask_or_scarf")
@@ -3078,10 +3113,29 @@ def detect_face_covering(
         else:
             censor_tight = np.zeros((256, 256), dtype=bool)
 
+        grad_mag = None
+        if ear_strap_mask.any() or opaque_mask.any():
+            gx_l = cv2.Sobel(lab[..., 0], cv2.CV_32F, 1, 0)
+            gy_l = cv2.Sobel(lab[..., 0], cv2.CV_32F, 0, 1)
+            grad_mag = np.hypot(gx_l, gy_l)
+
         if ear_strap_mask.any():
             strap_tight = (cv2.dilate(ear_strap_mask.astype(np.uint8), _ERODE_1PX) > 0) & observed
+            strap_5px = (
+                (cv2.dilate(ear_strap_mask.astype(np.uint8), _ELLIPSE_11PX) > 0)
+                & observed
+                & (~skin)
+                & (grad_mag >= np.float32(14.0))
+            )
+            if hull_clip is not None:
+                strap_5px &= hull_clip
+            strap_tight = strap_tight | strap_5px
             if seg is not None:
                 strap_tight &= ~np.isin(seg, (0, 7, 8, 9, 14, 15, 17))
+            if strict_eye_cores.any():
+                strap_tight &= ~strict_eye_cores
+            if clear_eye_protect.any():
+                strap_tight &= ~clear_eye_protect
         else:
             strap_tight = np.zeros((256, 256), dtype=bool)
 
@@ -3109,6 +3163,26 @@ def detect_face_covering(
                 opaque_dilated = (opaque_dilated & (~collar_suppress)) | keep_chin | lower_fill | keep_eye_wings
             if hull_clip is not None:
                 opaque_dilated = (opaque_dilated & hull_clip) | keep_chin | keep_eye_wings
+            if not lips_visible and int((opaque_dilated & (_YY >= 134) & _FACE_ELLIPSE).sum()) >= 1200:
+                cheek_ring = (
+                    (cv2.dilate(opaque_dilated.astype(np.uint8), _ELLIPSE_11PX) > 0)
+                    & (~opaque_dilated)
+                    & observed
+                    & (~skin)
+                    & (grad_mag >= np.float32(16.0))
+                    & (~protect_clear_eyes)
+                )
+                if hull_clip is not None:
+                    cheek_ring &= hull_clip
+                if seg is not None:
+                    cheek_ring &= ~np.isin(seg, (0, 7, 8, 9, 14, 15, 17))
+                if px is not None:
+                    cheek_ring &= (px < 0.55)
+                if strict_eye_cores.any():
+                    cheek_ring &= ~strict_eye_cores
+                if clear_eye_protect.any():
+                    cheek_ring &= ~clear_eye_protect
+                opaque_dilated |= cheek_ring
             if nose_bridge_apex.any():
                 opaque_dilated |= nose_bridge_apex
             if eye_landmark_exclude.any():
@@ -3364,12 +3438,20 @@ def detect_face_covering(
     if not final_mask.any():
         families_triggered = []
 
+    _raw_occ = visibility_report.get("face_roi_occlusion_pct", 0.0)
+    _clean_occ = (
+        float(_raw_occ)
+        if isinstance(_raw_occ, (int, float, np.integer, np.floating))
+        and not isinstance(_raw_occ, (bool, np.bool_))
+        and bool(np.isfinite(float(_raw_occ)))
+        else 0.0
+    )
     summary = {
         "auto_detected_pixels": int(final_mask.sum()),
         "families_triggered": families_triggered,
         "visibility_trimmed": bool(visibility_trimmed),
         "over_coverage_blocked": bool(visibility_report.get("rejected", False)),
-        "face_roi_occlusion_pct": float(visibility_report.get("face_roi_occlusion_pct", 0.0)),
+        "face_roi_occlusion_pct": _clean_occ,
         "coverage_tier": str(visibility_report.get("coverage_tier", "ok")),
         "visibility": visibility_report,
         "neural_seed_pixels": int(seed_pixels),
@@ -3377,6 +3459,100 @@ def detect_face_covering(
         "p3_refiner_actions": p3_refiner_actions,
     }
     return final_mask.astype(np.uint8) * 255, summary
+
+
+def refine_manual_mask(
+    mask: np.ndarray,
+    rgb: np.ndarray,
+    observed: np.ndarray,
+    *,
+    face_roi: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Deterministic zero-neural manual-mask parity cleanup: hole fill, safe spill trim, 2px Lab edge-snap."""
+    if not (isinstance(rgb, np.ndarray) and rgb.dtype == np.uint8 and rgb.shape == (256, 256, 3)):
+        raise ValueError("Expected RGB256 uint8 array.")
+    if not (
+        isinstance(mask, np.ndarray)
+        and mask.shape == (256, 256)
+        and mask.dtype in (np.dtype("uint8"), np.dtype("bool"))
+    ):
+        raise ValueError("Expected uint8 or bool 256x256 manual mask.")
+    if mask.dtype == np.dtype("uint8"):
+        vals = set(np.unique(mask).tolist())
+        if not (vals.issubset({0, 1}) or vals.issubset({0, 255})):
+            raise ValueError("Expected strictly binary 0/1 or 0/255 values in manual mask.")
+    if not (isinstance(observed, np.ndarray) and observed.shape == (256, 256) and observed.dtype == np.bool_):
+        raise ValueError("Expected boolean 256x256 observed support.")
+
+    raw_bool = (mask > 0) & observed
+    pixels_before = int(raw_bool.sum())
+    if pixels_before == 0:
+        return np.zeros((256, 256), dtype=np.uint8), {
+            "pixels_before": 0,
+            "pixels_after": 0,
+            "holes_filled_px": 0,
+            "spill_trimmed_px": 0,
+            "edge_snapped_px": 0,
+        }
+
+    # Step 1: Fill interior brush pinholes strictly inside observed canvas.
+    filled = _fill_mask_holes(raw_bool) & observed
+    holes_filled_px = int((filled & (~raw_bool)).sum())
+
+    # Step 2: Light exterior spill trim — remove ONLY extreme non-face pixels outside (face_roi | _INNER_FACE)
+    # beyond _YY > 232 or disconnected tiny (< 32 px) specks completely outside the face ROI.
+    if face_roi is not None and isinstance(face_roi, np.ndarray) and face_roi.shape == (256, 256):
+        roi_bool = face_roi.astype(bool)
+    else:
+        roi_bool = compute_face_roi_geometry(rgb, observed)["face_roi"].astype(bool)
+    safe_face = (roi_bool | _INNER_FACE) & observed
+
+    trimmed = filled & (~((~safe_face) & (_YY > 232)))
+    if trimmed.any():
+        n_cc, lbl_cc, st_cc, _ = cv2.connectedComponentsWithStats(trimmed.astype(np.uint8), connectivity=8)
+        if n_cc > 2:
+            kept_cc = np.zeros_like(trimmed)
+            for idx in range(1, n_cc):
+                area_cc = int(st_cc[idx, cv2.CC_STAT_AREA])
+                comp = lbl_cc == idx
+                if area_cc < 32 and not (comp & safe_face).any():
+                    continue
+                kept_cc |= comp
+            if kept_cc.any():
+                trimmed = kept_cc
+    cur = trimmed if trimmed.any() else filled
+    spill_trimmed_px = int((filled & (~cur)).sum())
+
+    # Step 3: Bounded 2px CIELAB guided edge-snap inside observed (preserves thin manual strokes).
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    guide_f = (lab / np.float32(255.0)).astype(np.float32, copy=False)
+    cur_u8 = cur.astype(np.uint8)
+    ring_outer = (cv2.dilate(cur_u8, _ELLIPSE_5PX) > 0) & observed
+    core_inner = (cv2.erode(cur_u8, _ELLIPSE_5PX) > 0) & observed
+    edge_band = ring_outer & (~core_inner)
+    guided = _fast_guided_filter(guide_f, cur.astype(np.float32), radius=2, eps=5e-3)
+    snapped = (core_inner | (edge_band & (guided >= np.float32(0.55)))) & observed
+
+    # Preserve thin painted strokes (components without a 5px-eroded interior core) intact while allowing outward snap.
+    n_c, lbl_c, _, _ = cv2.connectedComponentsWithStats(cur_u8, connectivity=8)
+    for idx in range(1, n_c):
+        comp = lbl_c == idx
+        if not (comp & core_inner).any():
+            snapped |= comp
+
+    snapped = _fill_mask_holes(snapped) & ring_outer & observed
+    if not snapped.any():
+        snapped = cur
+    edge_snapped_px = int(np.count_nonzero(snapped != cur))
+
+    out_u8 = (snapped.astype(np.uint8) * np.uint8(255))
+    return out_u8, {
+        "pixels_before": pixels_before,
+        "pixels_after": int(snapped.sum()),
+        "holes_filled_px": holes_filled_px,
+        "spill_trimmed_px": spill_trimmed_px,
+        "edge_snapped_px": edge_snapped_px,
+    }
 
 
 def evaluate_completion_quality(
@@ -3534,13 +3710,36 @@ def evaluate_completion_quality(
             if dup_mouth:
                 veto_reasons.append("duplicate_or_split_mouth")
 
-    # Veto Gate 3: missing_nose
-    nose_band = (_YY >= 108) & (_YY < 168) & (_XX >= 100) & (_XX < 156)
-    if int((mask_bool & nose_band).sum()) >= 160:
+    # Veto Gate 3: missing_nose (landmark-anchored when pts_comp available; split flat-blob veto vs soft lighting warning)
+    nose_band = None
+    lower_nose_band = None
+    if pts_comp is not None:
+        nose_pts = pts_comp[72:87]
+        if nose_pts.shape == (15, 2) and np.isfinite(nose_pts).all():
+            nx0, nx1 = float(nose_pts[:, 0].min()), float(nose_pts[:, 0].max())
+            ny0, ny1 = float(nose_pts[:, 1].min()), float(nose_pts[:, 1].max())
+            if (nx1 - nx0) >= 8.0 and (ny1 - ny0) >= 8.0:
+                bx0 = max(0, int(round(nx0 - 10.0)))
+                bx1 = min(256, int(round(nx1 + 10.0)))
+                by0 = max(0, int(round(ny0 - 6.0)))
+                by1 = min(256, int(round(ny1 + 10.0)))
+                cand_nb = (_YY >= by0) & (_YY < by1) & (_XX >= bx0) & (_XX < bx1)
+                if cand_nb.any():
+                    nose_band = cand_nb
+                    ln_y = int(round(ny0 + 0.48 * (ny1 - ny0)))
+                    lower_nose_band = nose_band & (_YY >= ln_y)
+    if nose_band is None or lower_nose_band is None:
+        nose_band = (_YY >= 108) & (_YY < 168) & (_XX >= 100) & (_XX < 156)
+        lower_nose_band = nose_band & (_YY >= 136)
+
+    nose_obs_px = max(1, int((nose_band & obs).sum()))
+    nose_mask_px = int((mask_bool & nose_band).sum())
+    nose_mask_frac = float(nose_mask_px) / float(nose_obs_px)
+    if nose_mask_px >= 160 and nose_mask_frac >= 0.25:
         nose_in_band = (seg == 10) & nose_band & obs
         nose_failed = int(nose_in_band.sum()) < 120
-        lower_nose_band = nose_band & (_YY >= 136)
-        if not nose_failed and int((mask_bool & lower_nose_band).sum()) >= 80:
+        lower_nose_obs_px = max(1, int((lower_nose_band & obs).sum()))
+        if not nose_failed and int((mask_bool & lower_nose_band).sum()) >= max(80, int(0.25 * lower_nose_obs_px)):
             lower_nose_seg = (seg == 10) & lower_nose_band & obs
             if int(lower_nose_seg.sum()) < 35:
                 nose_failed = True
@@ -3552,8 +3751,10 @@ def evaluate_completion_quality(
                     if l_vals_ln.size >= 20
                     else 0.0
                 )
-                if ln_contrast < 18.0:
+                if ln_contrast < 10.5:
                     nose_failed = True
+                elif ln_contrast < 18.0:
+                    warnings.append("Completed nose region has soft lighting contrast.")
         if nose_failed:
             veto_reasons.append("missing_nose")
 
@@ -3570,11 +3771,45 @@ def evaluate_completion_quality(
     if (spill_px >= 280 and (float(spill_px) / float(mask_total_px)) >= 0.10) or spill_px >= 400:
         veto_reasons.append("outside_jaw_skin_spill")
 
-    # Veto Gate 5: missing_or_asymmetric_eye
+    # Veto Gate 5: missing_or_asymmetric_eye (landmark-anchored per-eye boxes; ignores minor lower-mask graze)
     eye_socket_zone = (_YY >= 68) & (_YY < 124) & (_XX >= 46) & (_XX < 210)
-    eye_band_masked = (
-        int((mask_bool & eye_socket_zone).sum()) >= 60
-        or int((mask_bool & eye_core_mask).sum()) >= 15
+    le_box = None
+    re_box = None
+    if pts_comp is not None:
+        for attr_idx, eye_sl in enumerate((slice(33, 43), slice(87, 97))):
+            e_pts = pts_comp[eye_sl]
+            if e_pts.shape == (10, 2) and np.isfinite(e_pts).all():
+                ex0, ex1 = float(e_pts[:, 0].min()), float(e_pts[:, 0].max())
+                ey0, ey1 = float(e_pts[:, 1].min()), float(e_pts[:, 1].max())
+                ew, eh = ex1 - ex0, ey1 - ey0
+                if ew >= 4.0 and eh >= 2.0:
+                    px_pad = max(4, int(round(0.25 * ew)))
+                    py_pad = max(4, int(round(0.35 * eh)))
+                    bx0 = max(0, int(round(ex0)) - px_pad)
+                    bx1 = min(256, int(round(ex1)) + px_pad + 1)
+                    by0 = max(0, int(round(ey0)) - py_pad)
+                    by1 = min(256, int(round(ey1)) + py_pad + 1)
+                    cand_box = (_YY >= by0) & (_YY < by1) & (_XX >= bx0) & (_XX < bx1)
+                    if cand_box.any():
+                        if attr_idx == 0:
+                            le_box = cand_box
+                        else:
+                            re_box = cand_box
+    if le_box is None:
+        le_box = (_YY >= 90) & (_YY < 118) & (_XX >= 74) & (_XX < 114)
+    if re_box is None:
+        re_box = (_YY >= 90) & (_YY < 118) & (_XX >= 142) & (_XX < 182)
+
+    le_cov = float((mask_bool & le_box & obs).sum()) / float(max(1, int((le_box & obs).sum())))
+    re_cov = float((mask_bool & re_box & obs).sum()) / float(max(1, int((re_box & obs).sum())))
+    eye_sock_px = int((mask_bool & eye_socket_zone).sum())
+    is_thin_rim_eye_mask = (
+        eye_sock_px >= 60 and (float(eye_sock_px) / float(mask_total_px)) >= 0.35
+    )
+    eye_band_masked = bool(
+        max(le_cov, re_cov) >= 0.25
+        or eye_core_masked >= 20
+        or is_thin_rim_eye_mask
     )
     if eye_band_masked and not clear_glasses_unmasked_eyes:
         le_m = (seg_eye == 4) & obs

@@ -1547,3 +1547,24 @@ test('Step 2 conditional pre-restore preview stays hidden on normal photos and s
   assert.equal(h.getLastRestoreBody().get('apply_periodic_filter'), 'false');
   assert.equal(h.getLastRestoreBody().get('prefilter_token'), undefined);
 });
+
+test('appendResultMetrics displays face_blur_variance inline alongside after sharpness without shifting table rows', () => {
+  const h = createImplementationHarness();
+  const container = new MockNode('div');
+  h.windowObj.appendResultMetrics(container, 'Isolated metrics', {
+    original_input: PNG_1X1,
+    result: PNG_1X1,
+    metadata: {
+      output_diagnostics: {
+        before: { blur_variance: 15.2, noise_sigma_255: 2.0 },
+        after: { blur_variance: 68.4, face_blur_variance: 112.75, noise_sigma_255: 1.0 },
+      },
+    },
+  });
+  const table = container.querySelector('table');
+  const rows = table._bodies[0].children;
+  assert.equal(rows.length, 5);
+  assert.equal(rows[0].children[0].textContent, 'Sharpness (px² variance)');
+  assert.equal(rows[0].children[1].textContent, '15.20');
+  assert.equal(rows[0].children[2].textContent, '68.40 (face 112.75)');
+});

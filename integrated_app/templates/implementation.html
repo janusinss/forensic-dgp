@@ -17,9 +17,9 @@
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/face_workflow.css">
   <link rel="stylesheet" href="/static/protection_editor.css">
-  <link rel="stylesheet" href="/static/completion.css">
+  <link rel="stylesheet" href="/static/completion.css?v=5">
   <link rel="stylesheet" href="/static/workbench.css">
-  <link rel="stylesheet" href="/static/viewport-workbench.css?v=37">
+  <link rel="stylesheet" href="/static/viewport-workbench.css?v=38">
   <link rel="stylesheet" href="/static/left-progress.css?v=1">
   <link rel="stylesheet" href="/static/capture.css?v=11">
   <link rel="stylesheet" href="/static/capture-modern.css?v=2">
@@ -187,6 +187,7 @@
           <div id="step2-prep-strength-row" class="step2-prep-strength-row hidden">
             <label class="brush-size-label" for="step2-prep-strength">Filter strength <output id="step2-prep-strength-value" for="step2-prep-strength">3.0</output></label>
             <input id="step2-prep-strength" type="range" min="0.5" max="8.0" step="0.5" value="3.0">
+            <span id="step2-prep-strength-hint" class="field-hint">Calibrated default (3.0)</span>
           </div>
           <p id="step2-prep-summary" class="step2-prep-summary hidden" role="status" aria-live="polite"></p>
           <div id="step2-prep-variants-bar" class="step2-prep-variants-bar">
@@ -296,7 +297,7 @@
       <div id="brush-full-picture-result" class="hidden"><a id="brush-download-full-picture" class="tool-btn" download="full-image-smoothed.png">Download smoothed full picture (PNG)</a><p id="brush-full-picture-note" class="field-hint">Original framing with Gaussian smoothing in the regions Auto flagged.</p></div>
       <p class="field-hint">Results are experimental. A clearer face does not prove identity.</p>
       <div class="feedback-slot"></div>
-      <div class="work-actions"><button id="result-back-inspect" class="tool-btn" type="button" data-nav="inspect">Back to Step 1</button><button class="tool-btn" type="button" data-nav="options">Change input settings</button><button id="result-add-more-face" class="tool-btn hidden" type="button">+ Add Another Face / Frame</button><button id="completion-start" class="execute-btn" type="button" disabled>Remove covering</button></div>
+      <div class="work-actions"><button id="result-back-inspect" class="tool-btn" type="button" data-nav="inspect">Back to Step 1</button><button class="tool-btn" type="button" data-nav="options">Change input settings</button><button id="result-add-more-face" class="tool-btn hidden" type="button">+ Add Another Face / Frame</button><button id="completion-start" class="execute-btn" type="button" disabled>Remove covering</button><button id="completion-manual-start" class="tool-btn" type="button" disabled>Paint manually</button></div>
     </div>
     <div class="work-visual gallery-visual picture-result-visual"><div id="brush-results" class="picture-results hidden">
       <div id="result-side-by-side" class="result-side-by-side hidden" aria-label="Side-by-side multi-frame comparison"></div>
@@ -318,7 +319,8 @@
             <p id="completion-coverage-banner" class="completion-coverage-banner hidden"></p>
           </div>
           <div class="completion-choices"><fieldset class="choice-group"><legend>Action</legend><select id="completion-action" hidden><option value="paint">Paint removal</option><option value="erase">Erase removal</option></select><div class="choice-list two"><label class="choice-option"><input class="choice-input" type="radio" name="completion-action-choice" value="paint" data-select="completion-action" checked><span class="choice-content">Paint removal</span></label><label class="choice-option"><input class="choice-input" type="radio" name="completion-action-choice" value="erase" data-select="completion-action"><span class="choice-content">Erase removal</span></label></div></fieldset><label class="brush-size-label" for="completion-size">Brush size (px)<input id="completion-size" type="number" min="1" max="100" step="1" value="17"></label></div>
-          <div class="compact-actions"><button id="completion-propose" class="tool-btn" type="button">Auto-detect</button><button id="completion-undo" class="tool-btn" type="button" disabled>Undo</button><button id="completion-clear" class="tool-btn" type="button">Clear area</button></div>
+          <div class="completion-opacity-control brush-size-control"><label class="brush-size-label" for="completion-opacity">Mask opacity <output id="completion-opacity-value" for="completion-opacity">45%</output></label><input id="completion-opacity" type="range" min="15" max="85" step="5" value="45"></div>
+          <div class="compact-actions"><button id="completion-propose" class="tool-btn" type="button">Auto-detect</button><button id="completion-refine-mask" class="tool-btn" type="button" disabled>Clean edges &amp; fill holes</button><button id="completion-undo" class="tool-btn" type="button" disabled>Undo</button><button id="completion-redo" class="tool-btn" type="button" disabled>Redo</button><button id="completion-clear" class="tool-btn" type="button">Clear area</button></div>
           <div class="feedback-slot"></div><div class="work-actions"><button class="tool-btn" type="button" data-nav="result" data-wizard-nav>Back</button><button class="tool-btn" type="button" data-nav="completion-tools" data-wizard-nav>More tools</button><button class="execute-btn" type="button" data-nav="completion-confirm" data-wizard-nav>Review</button></div>
         </div>
         <aside class="work-visual editor-visual"><canvas id="completion-editor" width="256" height="256" tabindex="0" role="img" aria-label="Removal-area editor. Arrow keys move the cursor. Space paints or erases. Coordinate and rectangle controls are available in More tools."></canvas><p id="completion-cursor" class="visual-caption" aria-live="polite">0 pixels selected</p></aside>
@@ -362,7 +364,7 @@
         <div class="visual-gallery three-up picture-before-after" aria-label="Before removal, Auto-detected mask, and Completed result">
           <figure><img id="completion-input" width="256" height="256" alt="Unchanged restoration result supplied to completion"><figcaption>Before removal</figcaption><div class="video-image-actions"><a id="completion-input-download" class="tool-btn" download="before-removal-256.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="completion-input" aria-label="Enlarge Before removal image">Enlarge</button></div></figure>
           <figure><img id="completion-result-mask" width="256" height="256" alt="Auto-detected face covering mask"><figcaption id="completion-result-mask-heading">Auto-detected mask</figcaption><div class="video-image-actions"><a id="completion-mask-download" class="tool-btn" download="auto-detected-covering-mask.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="completion-result-mask" aria-label="Enlarge Auto-detected mask">Enlarge</button></div></figure>
-          <figure><img id="completion-result" width="256" height="256" alt="Estimated result after removal"><figcaption>Completed result</figcaption><div class="video-image-actions"><a id="completion-result-download" class="tool-btn" download="completed-result.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="completion-result" aria-label="Enlarge Completed result image">Enlarge</button></div></figure>
+          <figure><img id="completion-result" width="256" height="256" alt="Estimated result after removal"><figcaption>Completed result</figcaption><div class="video-image-actions"><button id="completion-toggle-full-bg" class="tool-btn hidden" type="button" aria-pressed="false" disabled>Show Full Background</button><a id="completion-result-download" class="tool-btn" download="completed-result.png">Download PNG</a><button class="zoom-btn" type="button" data-wizard-nav data-zoom="completion-result" aria-label="Enlarge Completed result image">Enlarge</button></div></figure>
         </div>
         <div id="completion-result-metrics" class="video-face-details"></div>
       </div></div>
@@ -462,8 +464,8 @@
 </dialog>
 <script src="/static/restoration_queue.js?v=4"></script>
 <script src="/static/capture_geometry.js?v=2"></script>
-<script src="/static/implementation.js?v=56"></script>
-<script src="/static/completion.js?v=21"></script>
+<script src="/static/implementation.js?v=57"></script>
+<script src="/static/completion.js?v=22"></script>
 <script src="/static/viewport-workbench.js?v=26"></script>
 <script src="/static/capture_playback.js?v=3"></script>
 <script src="/static/capture.js?v=22"></script>

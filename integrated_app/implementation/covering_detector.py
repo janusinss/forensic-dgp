@@ -176,11 +176,14 @@ def load_segmenter_v2_unpinned(path):
          and state.get('arch') == 'resunet-v2' and state.get('size') == 256,
          'Unexpected v2 detector checkpoint format.')
     params = state['segmenter']
+    width = state.get('width')
+    need(type(width) is int and 4 <= width <= 128, 'Unexpected v2 detector width.')
     need(isinstance(params, dict) and len(params) > 0
          and all(isinstance(k, str) and isinstance(v, torch.Tensor) and v.device.type == 'cpu'
+                 and ((v.dtype == torch.float32) if v.is_floating_point() else (v.dtype == torch.int64))
                  and torch.isfinite(v).all().item() for k, v in params.items()),
          'Expected finite CPU tensors in v2 detector checkpoint.')
-    model = build_segmenter_v2(torch, width=int(state['width']))
+    model = build_segmenter_v2(torch, width=width)
     model.load_state_dict(params, strict=True)
     return model.cpu().float().eval().requires_grad_(False)
 

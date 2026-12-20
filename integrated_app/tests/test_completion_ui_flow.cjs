@@ -56,13 +56,30 @@ class MockNode {
   append(...nodes) { this.children.push(...nodes); }
   prepend(...nodes) { this.children.unshift(...nodes); }
   focus() {}
+  setPointerCapture() {}
+  getBoundingClientRect() { return { left: 0, top: 0, width: 256, height: 256 }; }
   getContext() {
-    return {
-      clearRect() {},
-      drawImage() {},
-      getImageData: () => ({ data: new Uint8ClampedArray(256 * 256 * 4), width: 256, height: 256 }),
-      putImageData() {},
-    };
+    if (!this._ctx) {
+      const ctxOps = [];
+      const self = this;
+      this._ctx = {
+        _ops: ctxOps,
+        _lastImageData: null,
+        lineWidth: 1,
+        strokeStyle: '',
+        clearRect() { ctxOps.push('clearRect'); },
+        drawImage() { ctxOps.push('drawImage'); },
+        getImageData: () => ({ data: self._imageDataBytes ? new Uint8ClampedArray(self._imageDataBytes) : new Uint8ClampedArray(256 * 256 * 4), width: 256, height: 256 }),
+        putImageData(imgData) { this._lastImageData = imgData; ctxOps.push('putImageData'); },
+        save() { ctxOps.push('save'); },
+        restore() { ctxOps.push('restore'); },
+        setLineDash(dash) { ctxOps.push(['setLineDash', dash]); },
+        beginPath() { ctxOps.push('beginPath'); },
+        arc(x, y, r, s, e) { ctxOps.push(['arc', x, y, r, s, e]); },
+        stroke() { ctxOps.push('stroke'); },
+      };
+    }
+    return this._ctx;
   }
   toDataURL() { return this._canvasDataUrl || ''; }
   async decode() {}
@@ -106,8 +123,24 @@ function buildCompletionHarness({ fetchImpl, locationObj = undefined }) {
       if (id === 'brush-form') el.contains = () => false;
       if (id === 'completion-loading') el.closest = sel => sel === '.work-screen' ? confirmScreen : null;
       if (id === 'completion-editor-section' || id === 'completion-result-section') el.classList.add('hidden');
+      if (id === 'brush-result-output') {
+        const origSetAttr = el.setAttribute.bind(el);
+        el.setAttribute = (k, v) => {
+          origSetAttr(k, v);
+          if (k === 'src') {
+            for (const cb of observerCallbacks.get(byId('brush-results')) || []) cb();
+          }
+        };
+      }
       if (id === 'completion-size') el.value = '17';
       if (id === 'completion-action') el.value = 'paint';
+      if (id === 'completion-opacity') el.value = '45';
+      if (id === 'completion-toggle-full-bg') {
+        el.classList.add('hidden');
+        el.disabled = true;
+        el.setAttribute('aria-pressed', 'false');
+        el.textContent = 'Show Full Background';
+      }
       elements.set(id, el);
     }
     return elements.get(id);
@@ -189,6 +222,7 @@ function buildCompletionHarness({ fetchImpl, locationObj = undefined }) {
     cancelAnimationFrame() {},
     atob: str => Buffer.from(str, 'base64').toString('binary'),
     fetch: fetchImpl,
+    console,
     Uint8Array, Uint8ClampedArray, Uint32Array, DataView, TextEncoder, Array, Math, Number, JSON, Promise, Error, Object, Set, Map,
   };
 
@@ -200,10 +234,19 @@ function buildCompletionHarness({ fetchImpl, locationObj = undefined }) {
 test('implementation.html exposes Auto-detect, Edit removal area, dynamic mask caption, and bumps cache-busting query versions', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'templates', 'implementation.html'), 'utf8');
   assert.match(html, /<button id="completion-propose" class="tool-btn" type="button">Auto-detect<\/button>/);
+  assert.match(html, /<button id="completion-manual-start" class="tool-btn" type="button" disabled>Paint manually<\/button>/);
+  assert.match(html, /<button id="completion-refine-mask" class="tool-btn" type="button" disabled>Clean edges &amp; fill holes<\/button>/);
+  assert.match(html, /<button id="completion-redo" class="tool-btn" type="button" disabled>Redo<\/button>/);
+  assert.match(html, /<input id="completion-opacity" type="range" min="15" max="85" step="5" value="45">/);
+  assert.match(html, /<output id="completion-opacity-value" for="completion-opacity">45%<\/output>/);
+  assert.match(html, /<button id="completion-toggle-full-bg" class="tool-btn hidden" type="button" aria-pressed="false" disabled>Show Full Background<\/button>/);
+  assert.match(html, /<span id="step2-prep-strength-hint" class="field-hint">Calibrated default \(3\.0\)<\/span>/);
   assert.match(html, /<button id="completion-edit-mask" class="tool-btn" type="button" data-nav="completion-paint" data-wizard-nav>Edit removal area<\/button>/);
   assert.match(html, /<figcaption id="completion-result-mask-heading">Auto-detected mask<\/figcaption>/);
-  assert.match(html, /\/static\/implementation\.js\?v=56/);
-  assert.match(html, /\/static\/completion\.js\?v=21/);
+  assert.match(html, /\/static\/completion\.css\?v=5/);
+  assert.match(html, /\/static\/viewport-workbench\.css\?v=38/);
+  assert.match(html, /\/static\/implementation\.js\?v=57/);
+  assert.match(html, /\/static\/completion\.js\?v=22/);
   assert.match(html, /\/static\/viewport-workbench\.js\?v=26/);
   assert.match(html, /\/static\/restoration_reference\.js\?v=10/);
 });
@@ -585,4 +628,253 @@ test('Step 5 #completion-propose re-runs /propose with Undo, disables wizard nav
   await byId('completion-visible-confirm').dispatchEvent({ type: 'change' });
   await byId('completion-generate').dispatchEvent({ type: 'click' });
   assert.equal(byId('completion-result-mask-heading').textContent, 'Edited removal mask');
+  assert.equal(byId('completion-mask-download').download, 'edited-removal-mask.png');
+});
+
+test('Direct manual paint entry, live coverage badge, undo/redo, opacity alpha, hover ring, refine-mask, clear proposal reset, and Step 5 bg toggle work end-to-end', async () => {
+  const PNG_INPUT = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const PNG_RESTORED = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const PNG_ALT_BG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+  const PNG_ALT_VIS = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const ZIP_EVIDENCE = 'data:application/zip;base64,UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==';
+  const SESSION_ID = '1'.repeat(32);
+  const PROPOSAL_ID = '2'.repeat(32);
+  const REVIEW_ID = '3'.repeat(32);
+
+  const calls = [];
+  let failRefine = false;
+  let proposeHighOverride = false;
+  let genSource = 'assisted_manual';
+  let genAltPayload = { full_background_result: PNG_ALT_BG };
+  const warnings = [];
+  let refineMaskCount = 0;
+
+  const { sandbox, byId, screens } = buildCompletionHarness({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, form: init?.body });
+      if (url === '/face/completion/prepare') {
+        return { ok: true, json: async () => ({ session_id: SESSION_ID, bounds: [0, 0, 256, 256], input_png: PNG_RESTORED }) };
+      }
+      if (url === '/face/completion/propose') {
+        const visPayload = proposeHighOverride
+          ? { face_roi_occlusion_pct: 72.4, tight_closeup_override: true, rejected: false }
+          : { face_roi_occlusion_pct: 57.6, coverage_tier: 'caution', rejected: false };
+        return {
+          ok: true,
+          json: async () => ({
+            proposal_id: PROPOSAL_ID,
+            proposal_png: PNG_RESTORED,
+            visibility: visPayload,
+            message: `Moderate-high occlusion (${visPayload.face_roi_occlusion_pct}% of face covered) — verify or refine the detected mask before generating.`,
+            metadata: { proposed_mask_pixels: 120 },
+          }),
+        };
+      }
+      if (url === '/face/completion/refine-mask') {
+        refineMaskCount++;
+        if (failRefine) {
+          return { ok: false, json: async () => ({ detail: 'Cannot read this PNG.' }) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            refined_mask_png: PNG_RESTORED,
+            refined_mask_sha256: 'a'.repeat(64),
+            visibility: { face_roi_occlusion_pct: 28.4, coverage_tier: 'ok', rejected: false },
+            pixels_before: 100,
+            pixels_after: 120,
+            holes_filled_px: 12,
+            spill_trimmed_px: 4,
+            edge_snapped_px: 8,
+            neural_calls: 0,
+          }),
+        };
+      }
+      if (url === '/face/completion/review') {
+        const blob = init.body.get('mask');
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const maskUrl = 'data:image/png;base64,' + buf.toString('base64');
+        return { ok: true, json: async () => ({ review_id: REVIEW_ID, mask_png: maskUrl, visibility: { face_roi_occlusion_pct: 28.4, coverage_tier: 'ok', rejected: false } }) };
+      }
+      if (url === '/face/completion/generate') {
+        const blob = init.body.get('mask');
+        const buf = Buffer.from(await blob.arrayBuffer());
+        const maskUrl = 'data:image/png;base64,' + buf.toString('base64');
+        return {
+          ok: true,
+          json: async () => ({
+            result_png: PNG_RESTORED,
+            mask_png: maskUrl,
+            bundle: ZIP_EVIDENCE,
+            neural_calls: 0,
+            ...genAltPayload,
+            metadata: { seconds: 0.4, source: genSource, visibility: { face_roi_occlusion_pct: 28.4, coverage_tier: 'ok', rejected: false } },
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  sandbox.console = { warn: (...args) => warnings.push(args.map(String).join(' ')) };
+
+  // Seed dark grey image pixels on editor canvas so opacity blending deltas are measurable.
+  const editorCanvas = byId('completion-editor');
+  const seed = new Uint8ClampedArray(256 * 256 * 4);
+  for (let i = 0; i < seed.length; i += 4) { seed[i] = 20; seed[i + 1] = 20; seed[i + 2] = 20; seed[i + 3] = 255; }
+  editorCanvas._imageDataBytes = seed;
+
+  const detail = {
+    originalFile: new sandbox.File(['orig'], 'face.png', { type: 'image/png' }),
+    result: {
+      original_input: PNG_INPUT,
+      result: PNG_RESTORED,
+      metadata: { selection: 'preconditioned_v34_codeformer', geometry: { observed_bounds_256: [0, 0, 256, 256] } },
+    },
+  };
+  sandbox.window.dispatchEvent(new sandbox.CustomEvent('restoration:completed', { detail }));
+  assert.equal(byId('completion-manual-start').disabled, false);
+
+  // C1: Direct manual paint skips /propose and /generate, enters completion-paint, shows fallback live coverage.
+  await byId('completion-manual-start').dispatchEvent({ type: 'click' });
+  assert.deepEqual(calls.map(c => c.url), ['/face/completion/prepare']);
+  const paintScreen = screens.find(s => s.dataset.screen === 'completion-paint');
+  assert.equal(paintScreen.classList.contains('is-active'), true);
+  assert.match(byId('completion-progress').textContent, /Paint over the covering/i);
+  assert.equal(byId('completion-coverage-badge').classList.contains('hidden'), false);
+  assert.match(byId('completion-coverage-badge').textContent, /0\.0% of face covered \(est\.\)/);
+  assert.equal(byId('completion-coverage-badge').dataset.tier, 'ok');
+  assert.equal(byId('completion-refine-mask').disabled, true);
+  assert.equal(byId('completion-redo').disabled, true);
+
+  // Hover brush ring draws on pointermove and clears cleanly on pointerleave.
+  const ctx = editorCanvas.getContext('2d');
+  ctx._ops.length = 0;
+  await editorCanvas.dispatchEvent({ type: 'pointermove', clientX: 128, clientY: 128 });
+  assert.ok(ctx._ops.some(op => Array.isArray(op) && op[0] === 'arc'), 'pointermove must draw hover brush radius arc');
+  assert.ok(ctx._ops.includes('stroke'), 'pointermove must stroke hover brush ring');
+  assert.ok(ctx._ops.includes('save') && ctx._ops.includes('restore'));
+  ctx._ops.length = 0;
+  await editorCanvas.dispatchEvent({ type: 'pointerleave' });
+  assert.deepEqual(ctx._ops, ['putImageData'], 'pointerleave must repaint clean overlay without drawing ring');
+
+  // Paint at center using stamp button -> updates live coverage > 0%, enables Undo & refine, clears Redo.
+  byId('completion-x').value = '128';
+  byId('completion-y').value = '128';
+  byId('completion-size').value = '41';
+  await byId('completion-stamp').dispatchEvent({ type: 'click' });
+  assert.match(byId('completion-coverage-badge').textContent, /[1-9]\d*\.\d% of face covered \(est\.\)/);
+  assert.equal(byId('completion-undo').disabled, false);
+  assert.equal(byId('completion-refine-mask').disabled, false);
+
+  // Opacity slider updates output label and canvas pixel blend alpha directly (no .style.*).
+  const centerOffset = (128 * 256 + 128) * 4;
+  byId('completion-opacity').value = '85';
+  await byId('completion-opacity').dispatchEvent({ type: 'input' });
+  assert.equal(byId('completion-opacity-value').textContent, '85%');
+  const redAt85 = ctx._lastImageData.data[centerOffset];
+  byId('completion-opacity').value = '15';
+  await byId('completion-opacity').dispatchEvent({ type: 'input' });
+  assert.equal(byId('completion-opacity-value').textContent, '15%');
+  const redAt15 = ctx._lastImageData.data[centerOffset];
+  assert.ok(redAt85 > redAt15 + 100, `Expected 85% alpha red (${redAt85}) >> 15% alpha red (${redAt15})`);
+
+  // Undo + Redo stack, and new edit clears Redo.
+  const pctBeforeUndo = byId('completion-coverage-badge').textContent;
+  await byId('completion-undo').dispatchEvent({ type: 'click' });
+  assert.match(byId('completion-coverage-badge').textContent, /0\.0% of face covered \(est\.\)/);
+  assert.equal(byId('completion-redo').disabled, false);
+  await byId('completion-redo').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-coverage-badge').textContent, pctBeforeUndo);
+  assert.equal(byId('completion-redo').disabled, true);
+  await byId('completion-undo').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-redo').disabled, false);
+  await byId('completion-stamp').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-redo').disabled, true, 'new edit must clear Redo stack');
+
+  // Auto-detect renders server visibility caution state (including truthful >=65% tight_closeup_override
+  // even when coverage_tier is omitted) and sets proposal_id; Clear area resets lastProposalId so /review omits proposal_id.
+  proposeHighOverride = true;
+  await byId('completion-propose').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-coverage-badge').textContent, '72.4% of face covered');
+  assert.equal(byId('completion-coverage-badge').dataset.tier, 'caution');
+  proposeHighOverride = false;
+  await byId('completion-propose').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-coverage-badge').textContent, '57.6% of face covered');
+  assert.equal(byId('completion-coverage-badge').dataset.tier, 'caution');
+  assert.match(byId('completion-progress').textContent, /57\.6% of face covered/);
+  await byId('completion-clear').dispatchEvent({ type: 'click' });
+  assert.match(byId('completion-coverage-badge').textContent, /0\.0% of face covered \(est\.\)/);
+
+  // Re-stamp and test #completion-refine-mask failure (logs warning, shows error) + success (reports counts & server coverage).
+  await byId('completion-stamp').dispatchEvent({ type: 'click' });
+  failRefine = true;
+  await byId('completion-refine-mask').dispatchEvent({ type: 'click' });
+  assert.equal(refineMaskCount, 1);
+  assert.match(byId('completion-error').textContent, /PNG could not be read/i);
+  assert.ok(warnings.some(w => /Mask refinement failed/i.test(w)));
+
+  failRefine = false;
+  await byId('completion-refine-mask').dispatchEvent({ type: 'click' });
+  assert.equal(refineMaskCount, 2);
+  assert.equal(byId('completion-error').textContent, '');
+  assert.match(byId('completion-progress').textContent, /12 hole px filled, 4 spill px trimmed, 8 edge px snapped/);
+  assert.equal(byId('completion-coverage-badge').textContent, '28.4% of face covered');
+
+  // Review omits stale proposal_id after Clear; generate with assisted_manual uses manual-removal-mask.png & toggles full_background_result.
+  byId('completion-mask-confirm').checked = true;
+  await byId('completion-mask-confirm').dispatchEvent({ type: 'change' });
+  const reviewCall = calls.filter(c => c.url === '/face/completion/review').pop();
+  assert.equal(reviewCall.form.get('proposal_id'), undefined, 'Clear area must reset stale proposal_id');
+  byId('completion-visible-confirm').checked = true;
+  await byId('completion-visible-confirm').dispatchEvent({ type: 'change' });
+  await byId('completion-generate').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-mask-download').download, 'manual-removal-mask.png');
+  const toggleBtn = byId('completion-toggle-full-bg');
+  assert.equal(toggleBtn.classList.contains('hidden'), false);
+  assert.equal(toggleBtn.disabled, false);
+  assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(toggleBtn.textContent, 'Show Full Background');
+  await toggleBtn.dispatchEvent({ type: 'click' });
+  assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(toggleBtn.textContent, 'Show Visible Face Only');
+  assert.equal(byId('completion-result').src, PNG_ALT_BG);
+  assert.equal(byId('completion-result-download').download, 'completed-result-full-background.png');
+
+  // visible_face_result mode toggles from Full Background to Visible Face Only and clears cleanly on reset.
+  genAltPayload = { visible_face_result: PNG_ALT_VIS };
+  genSource = 'auto';
+  byId('completion-mask-confirm').checked = true;
+  await byId('completion-mask-confirm').dispatchEvent({ type: 'change' });
+  byId('completion-visible-confirm').checked = true;
+  await byId('completion-visible-confirm').dispatchEvent({ type: 'change' });
+  await byId('completion-generate').dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-mask-download').download, 'auto-detected-covering-mask.png');
+  assert.equal(toggleBtn.textContent, 'Show Visible Face Only');
+  await toggleBtn.dispatchEvent({ type: 'click' });
+  assert.equal(byId('completion-result').src, PNG_ALT_VIS);
+  assert.equal(byId('completion-result-download').download, 'completed-result-visible-face.png');
+  assert.equal(toggleBtn.textContent, 'Show Full Background');
+
+  // Mutating restoration output away triggers reset() and hides toggle.
+  byId('brush-result-output').setAttribute('src', PNG_INPUT);
+  assert.equal(toggleBtn.classList.contains('hidden'), true);
+  assert.equal(toggleBtn.disabled, true);
+});
+
+test('Lane C frontend files pass strict CSP checks (zero innerHTML, outerHTML, insertAdjacentHTML, .style.*, inline style=, inline script, or on* handlers)', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'templates', 'implementation.html'), 'utf8');
+  const compJs = fs.readFileSync(path.join(__dirname, '..', 'static', 'completion.js'), 'utf8');
+  const implJs = fs.readFileSync(path.join(__dirname, '..', 'static', 'implementation.js'), 'utf8');
+
+  assert.equal(/\bstyle\s*=/i.test(html), false);
+  assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), false);
+  assert.equal(/\son[a-z]+\s*=/i.test(html), false);
+  const cspTargets = [['completion.js', compJs], ['implementation.js', implJs]];
+  assert.equal(cspTargets.length, 2);
+  for (const [name, src] of cspTargets) {
+    assert.equal(/\.style\./.test(src), false, `${name} must not write .style.*`);
+    assert.equal(/\binnerHTML\b/.test(src), false, `${name} must not use innerHTML`);
+    assert.equal(/\bouterHTML\b/.test(src), false, `${name} must not use outerHTML`);
+    assert.equal(/\binsertAdjacentHTML\b/.test(src), false, `${name} must not use insertAdjacentHTML`);
+  }
 });

@@ -10,6 +10,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import logging
+import math
 from pathlib import Path
 import sys
 import time
@@ -133,12 +135,17 @@ def compute_face_roi_geometry(rgb: np.ndarray | None, observed: np.ndarray | Non
         if pts106 is not None:
             hull = face_hull_from_106(pts106, dilate_px=0, forehead_lift=0.20)
             pts5 = landmarks_5pt_from_106(pts106)
-            if hull is not None and int(hull.sum()) >= 2500 and pts5 is not None and np.isfinite(pts5).all():
-                return {
-                    "face_roi": hull.astype(bool),
-                    "bands": _dynamic_feature_boxes(pts5),
-                    "source": "2d106det_hull",
-                }
+            if hull is not None and int(hull.sum()) >= 4000 and pts5 is not None and np.isfinite(pts5).all():
+                ys_h, xs_h = np.nonzero(hull)
+                hull_h = int(ys_h.max()) - int(ys_h.min())
+                hull_w = int(xs_h.max()) - int(xs_h.min())
+                if hull_h >= 64 and hull_w >= 56:
+                    return {
+                        "face_roi": hull.astype(bool),
+                        "bands": _dynamic_feature_boxes(pts5),
+                        "source": "2d106det_hull",
+                        "pts5": pts5,
+                    }
     except _onnx_catch_errors():
         pass
 
@@ -147,7 +154,15 @@ def compute_face_roi_geometry(rgb: np.ndarray | None, observed: np.ndarray | Non
         det = _detect_yunet_landmarks_256(rgb)
         if det is not None:
             pts5, score = det
-            if score >= 0.45:
+            if (
+                isinstance(score, (int, float, np.integer, np.floating))
+                and not isinstance(score, (bool, np.bool_))
+                and math.isfinite(float(score))
+                and float(score) >= 0.45
+                and isinstance(pts5, np.ndarray)
+                and pts5.shape == (5, 2)
+                and bool(np.isfinite(pts5).all())
+            ):
                 re, le, nose, rm, lm = pts5
                 d_eye = float(np.hypot(float(le[0] - re[0]), float(le[1] - re[1])))
                 emx, emy = 0.5 * (float(re[0]) + float(le[0])), 0.5 * (float(re[1]) + float(le[1]))
@@ -174,41 +189,122 @@ def visibility_check256(unavailable, observed=None, rgb=None):
     """Anatomical face-ROI occlusion coverage check with calibrated 65% hard-block gate."""
     need(isinstance(unavailable, np.ndarray) and unavailable.shape == (256, 256), "Expected256 visibility support.")
     m = unavailable != 0
-    roi_geo = compute_face_roi_geometry(rgb, observed)
-    face = roi_geo["face_roi"]
-    bands = roi_geo["bands"]
     if observed is not None:
         need(isinstance(observed, np.ndarray) and observed.shape == (256, 256) and observed.dtype == np.bool_,
              "Expected boolean256 observed support.")
-        obs_face = face & observed
-        obs_face_fraction = float(obs_face.sum()) / float(max(1, int(face.sum())))
         mask_only = m & observed
-        covered = float(mask_only[obs_face].mean()) if obs_face.any() else 1.0
-        insufficient_observed_face = obs_face_fraction < 0.45
     else:
-        obs_face_fraction = 1.0
         mask_only = m
-        covered = float(mask_only[face].mean()) if face.any() else 1.0
-        insufficient_observed_face = False
+    canvas_mask_frac = (
+        float(mask_only[observed].mean())
+        if (observed is not None and observed.any())
+        else float(mask_only.mean())
+    )
+    roi_geo = compute_face_roi_geometry(rgb, observed)
 
-    fractions = {}
-    for name, (x1, y1, x2, y2) in bands.items():
+    def _eval_roi(geo_dict: dict) -> tuple[float, float, bool, dict[str, float]]:
+        f_roi = geo_dict["face_roi"]
+        b_map = geo_dict["bands"]
         if observed is not None:
-            band_obs = observed[y1:y2, x1:x2]
-            fractions[name] = float(mask_only[y1:y2, x1:x2][band_obs].mean()) if band_obs.any() else 1.0
+            o_face = f_roi & observed
+            o_frac = float(o_face.sum()) / float(max(1, int(f_roi.sum())))
+            cov = float(mask_only[o_face].mean()) if o_face.any() else 1.0
+            insuff = o_frac < 0.45
         else:
-            fractions[name] = float(mask_only[y1:y2, x1:x2].mean())
+            o_frac = 1.0
+            cov = float(mask_only[f_roi].mean()) if f_roi.any() else 1.0
+            insuff = False
+        fracs: dict[str, float] = {}
+        for name, (x1, y1, x2, y2) in b_map.items():
+            if observed is not None:
+                band_obs = observed[y1:y2, x1:x2]
+                fracs[name] = float(mask_only[y1:y2, x1:x2][band_obs].mean()) if band_obs.any() else 1.0
+            else:
+                fracs[name] = float(mask_only[y1:y2, x1:x2].mean())
+        return o_frac, cov, insuff, fracs
+
+    obs_face_fraction, covered, insufficient_observed_face, fractions = _eval_roi(roi_geo)
+
+    # Tight close-up surgical masks can fool 2d106det into hallucinating a face directly on top of the mask
+    # (covered >= 0.65 while canvas_mask_frac <= 0.55). Cross-check YuNet ONLY on this hard-block boundary.
+    if (
+        covered >= 0.65
+        and canvas_mask_frac <= 0.55
+        and rgb is not None
+        and isinstance(rgb, np.ndarray)
+        and rgb.shape == (256, 256, 3)
+        and roi_geo.get("source") == "2d106det_hull"
+        and roi_geo.get("pts5") is not None
+    ):
+        try:
+            ydet = _detect_yunet_landmarks_256(rgb)
+        except _onnx_catch_errors() as exc:
+            logging.getLogger(__name__).warning("YuNet tight-closeup ROI cross-check failed: %s", exc)
+            ydet = None
+        if ydet is not None:
+            y_pts5, y_score = ydet
+            if (
+                isinstance(y_score, (int, float, np.integer, np.floating))
+                and not isinstance(y_score, (bool, np.bool_))
+                and math.isfinite(float(y_score))
+                and float(y_score) >= 0.70
+                and isinstance(y_pts5, np.ndarray)
+                and y_pts5.shape == (5, 2)
+                and bool(np.isfinite(y_pts5).all())
+            ):
+                pts5_106 = roi_geo["pts5"]
+                eye_mid_106 = 0.5 * (pts5_106[0] + pts5_106[1])
+                eye_mid_yn = 0.5 * (y_pts5[0] + y_pts5[1])
+                if float(np.hypot(float(eye_mid_106[0] - eye_mid_yn[0]), float(eye_mid_106[1] - eye_mid_yn[1]))) > 36.0:
+                    yy, xx = np.mgrid[:256, :256]
+                    re, le, _, rm, lm = y_pts5
+                    d_eye = float(np.hypot(float(le[0] - re[0]), float(le[1] - re[1])))
+                    emx, emy = 0.5 * (float(re[0]) + float(le[0])), 0.5 * (float(re[1]) + float(le[1]))
+                    mmx, mmy = 0.5 * (float(rm[0]) + float(lm[0])), 0.5 * (float(rm[1]) + float(lm[1]))
+                    d_em = float(np.hypot(mmx - emx, mmy - emy))
+                    cx = 0.5 * (emx + mmx)
+                    cy = emy + 0.35 * (mmy - emy)
+                    rx = max(24.0, 1.05 * d_eye)
+                    ry = max(30.0, 1.45 * max(d_em, 0.85 * d_eye))
+                    yunet_face = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0
+                    if int(yunet_face.sum()) >= 2500:
+                        roi_geo = {
+                            "face_roi": yunet_face,
+                            "bands": _dynamic_feature_boxes(y_pts5),
+                            "source": "yunet_ellipse",
+                        }
+                        obs_face_fraction, covered, insufficient_observed_face, fractions = _eval_roi(roi_geo)
 
     obliterated_features = [name for name, frac in fractions.items() if frac >= 0.85]
     core_features_obliterated = len(obliterated_features) >= 3
+    visible_feature_count = sum(1 for frac in fractions.values() if frac < 0.35)
+    both_eyes_unoccluded = (
+        fractions.get("left_eye", 1.0) < 0.35
+        and fractions.get("right_eye", 1.0) < 0.35
+    )
+    tight_closeup_eye_override = bool(
+        covered >= 0.65
+        and not insufficient_observed_face
+        and not core_features_obliterated
+        and m.mean() < 0.85
+        and roi_geo["source"] != "static_ellipse"
+        and both_eyes_unoccluded
+        and visible_feature_count >= 2
+        and canvas_mask_frac <= 0.55
+    )
     face_roi_occlusion_pct = round(100.0 * covered, 1)
+    raw_face_roi_occlusion_pct = face_roi_occlusion_pct
     rejected = bool(
         insufficient_observed_face
-        or covered >= 0.65
+        or (covered >= 0.65 and not tight_closeup_eye_override)
         or core_features_obliterated
         or m.mean() >= 0.85
     )
-    coverage_tier = "blocked" if rejected else ("caution" if covered >= 0.50 else "ok")
+    coverage_tier = (
+        "blocked"
+        if rejected
+        else ("caution" if (covered >= 0.50 or tight_closeup_eye_override) else "ok")
+    )
     if not rejected:
         rejection_reason = None
     elif insufficient_observed_face:
@@ -227,6 +323,9 @@ def visibility_check256(unavailable, observed=None, rgb=None):
         "rejected": rejected,
         "face_covered_fraction": covered,
         "face_roi_occlusion_pct": face_roi_occlusion_pct,
+        "raw_face_roi_occlusion_pct": raw_face_roi_occlusion_pct,
+        "tight_closeup_override": tight_closeup_eye_override,
+        "visible_feature_count": visible_feature_count,
         "face_roi_source": roi_geo["source"],
         "observed_face_fraction": obs_face_fraction,
         "feature_covered_fractions": fractions,
@@ -325,7 +424,8 @@ def _detect_yunet_landmarks_256(rgb: np.ndarray) -> tuple[np.ndarray, float] | N
     try:
         det = cv2.FaceDetectorYN.create("onnx", raw, b"", (256, 256), 0.35, 0.3, 50)
         _, faces = det.detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    except (cv2.error, OSError, RuntimeError, ValueError):
+    except (cv2.error, OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("YuNet 256 landmark detection failed: %s", exc)
         return None
     if faces is None or len(faces) == 0:
         return None
@@ -333,8 +433,12 @@ def _detect_yunet_landmarks_256(rgb: np.ndarray) -> tuple[np.ndarray, float] | N
     best_pts = None
     best_score = -1.0
     for row in faces:
+        if len(row) < 14:
+            continue
         bx, by, bw, bh = (float(row[k]) for k in range(4))
         score = float(row[14]) if len(row) >= 15 else 0.5
+        if not all(math.isfinite(v) for v in (bx, by, bw, bh, score)):
+            continue
         if bw < 28.0 or bh < 28.0 or score < 0.45:
             continue
         pts = np.asarray(row[4:14], dtype=np.float32).reshape(5, 2)
@@ -2760,7 +2864,16 @@ def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=
             best_non_vetoed = max(non_vetoed_so_far) if non_vetoed_so_far else -1
             if max_passes >= 3 and (not non_vetoed_so_far or best_non_vetoed < q_threshold):
                 mask_pct = 100.0 * float(int(work_mask.sum())) / float(max(1, int(observed.sum())))
-                face_roi_pct = float(visibility.get("face_roi_occlusion_pct", mask_pct))
+                _raw_roi_pct = visibility.get("face_roi_occlusion_pct")
+                face_roi_pct = (
+                    float(_raw_roi_pct)
+                    if (
+                        isinstance(_raw_roi_pct, (int, float, np.integer, np.floating))
+                        and not isinstance(_raw_roi_pct, (bool, np.bool_))
+                        and math.isfinite(float(_raw_roi_pct))
+                    )
+                    else mask_pct
+                )
                 lower_masked = int((work_mask[122:, :] != 0).sum())
                 is_large_mask = mask_pct >= 10.0 or (mask_pct >= 8.0 and lower_masked >= 2400)
                 c1_clr = int(((q1_info or {}).get("factors") or {}).get("occluder_clear", 100))

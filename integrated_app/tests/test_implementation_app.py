@@ -2377,5 +2377,562 @@ class PreMergeSecurityAndAdr1Tests(unittest.TestCase):
         self.assertTrue(np.all(out_arr[:24, :24] == 128))
 
 
+class EmpiricalPresetAndAutoDagTests(unittest.TestCase):
+    def setUp(self):
+        from implementation import v34_probe
+        v34_probe.reset_probe_cache()
+        self.addCleanup(v34_probe.reset_probe_cache)
+        yy, xx = np.indices((160, 160), dtype=np.float32)
+        base = 115.0 + 42.0 * np.sin(xx * 0.07) + 34.0 * np.cos(yy * 0.08)
+        detail = 18.0 * np.sin(xx * 0.65) * np.cos(yy * 0.55)
+        self.textured = np.stack([
+            np.clip(base + detail + 10.0, 0, 255),
+            np.clip(base - 4.0 + 0.85 * detail, 0, 255),
+            np.clip(base - 14.0 + 0.75 * detail, 0, 255),
+        ], axis=-1).astype(np.uint8)
+
+    def test_all_14_presets_exact_keys_and_monotonic_strength_across_12_filters(self):
+        expected_keys = {
+            'auto', 'none', 'pixelate_degrid', 'gaussian_blur', 'mosaic_pixelation',
+            'lcd_moire_scanlines', 'macroblock_deblocking', 'noise_denoise',
+            'motion_blur', 'edge_deringing', 'gradient_debanding',
+            'tangent_antialiasing', 'chroma_debleeding', 'low_light_haze_glare',
+        }
+        self.assertEqual(set(controller.OPERATOR_PREP_PRESETS.keys()), expected_keys)
+        self.assertEqual(len(controller.OPERATOR_PREP_PRESETS), 14)
+
+        none_out, _, none_det = controller._apply_operator_prep_preset(self.textured, 'none', 5.0)
+        self.assertTrue(np.array_equal(none_out, self.textured))
+        self.assertFalse(none_det['used_solver'])
+
+        # Direct modulation law checks: baseline 3.0 bit-identical, 1.0 < 3.0 < 5.0 monotonic, clamped gain.
+        solver_out = np.clip(self.textured.astype(np.int16) + 18, 0, 255).astype(np.uint8)
+        m1, mode1 = controller._modulate_solver_strength(self.textured, solver_out, 1.0)
+        m3, mode3 = controller._modulate_solver_strength(self.textured, solver_out, 3.0)
+        m5, mode5 = controller._modulate_solver_strength(self.textured, solver_out, 5.0)
+        self.assertEqual(mode3, 'baseline_1.0')
+        self.assertTrue(mode1.startswith('blend_'))
+        self.assertTrue(mode5.startswith('gain_'))
+        self.assertTrue(np.array_equal(m3, solver_out))
+        d1 = float(np.mean(np.abs(m1.astype(np.float32) - self.textured.astype(np.float32))))
+        d3 = float(np.mean(np.abs(m3.astype(np.float32) - self.textured.astype(np.float32))))
+        d5 = float(np.mean(np.abs(m5.astype(np.float32) - self.textured.astype(np.float32))))
+        self.assertLess(d1, d3)
+        self.assertLess(d3, d5)
+
+        filter_presets = [k for k in controller.OPERATOR_PREP_PRESETS if k not in ('auto', 'none')]
+        self.assertEqual(len(filter_presets), 12)
+        for preset_key in filter_presets:
+            o1, _, _ = controller._apply_operator_prep_preset(self.textured, preset_key, 1.0)
+            o3, _, _ = controller._apply_operator_prep_preset(self.textured, preset_key, 3.0)
+            o5, _, _ = controller._apply_operator_prep_preset(self.textured, preset_key, 5.0)
+            mad1 = float(np.mean(np.abs(o1.astype(np.float32) - self.textured.astype(np.float32))))
+            mad3 = float(np.mean(np.abs(o3.astype(np.float32) - self.textured.astype(np.float32))))
+            mad5 = float(np.mean(np.abs(o5.astype(np.float32) - self.textured.astype(np.float32))))
+            self.assertGreater(mad1, 0.0, f'{preset_key} produced zero diff at strength=1.0')
+            self.assertLess(mad1, mad3, f'{preset_key} not monotonic 1.0 < 3.0 ({mad1:.3f} vs {mad3:.3f})')
+            self.assertLess(mad3, mad5, f'{preset_key} not monotonic 3.0 < 5.0 ({mad3:.3f} vs {mad5:.3f})')
+
+    def test_mosaic_pixelation_calibrated_solver_and_blind_fallback(self):
+        from implementation import automatic_preparation as auto_prep
+        from implementation import v34_probe
+
+        # 1) When mosaic grid is detected, preset routes through calibrated uniform-crop Gaussian & scales by strength/3.
+        fake_report = {'Gaussian_radius_at256': 3.2, 'detected_period_native': 8.0}
+        with (
+            patch.object(auto_prep, 'prepare_mosaics', return_value=(self.textured.copy(), fake_report, {})),
+            patch.object(auto_prep, 'compute_uniform_crop_gaussian_radius', return_value=2.4) as mock_rad,
+            patch.object(v34_probe, 'choose_closed_loop_mosaic_sigma', return_value=(2.1, self.textured.copy(), {'refined': True})) as mock_cal,
+        ):
+            o1, _, d1 = controller._apply_operator_prep_preset(self.textured, 'mosaic_pixelation', 1.5)
+            o3, _, d3 = controller._apply_operator_prep_preset(self.textured, 'mosaic_pixelation', 3.0)
+            o5, _, d5 = controller._apply_operator_prep_preset(self.textured, 'mosaic_pixelation', 5.0)
+        self.assertGreaterEqual(mock_rad.call_count, 3)
+        self.assertGreaterEqual(mock_cal.call_count, 3)
+        self.assertTrue(d3['used_mosaic_solver'])
+        self.assertLess(d1['sigma_at256'], d3['sigma_at256'])
+        self.assertLess(d3['sigma_at256'], d5['sigma_at256'])
+        self.assertGreater(int(np.any(o3 != self.textured, axis=2).sum()), 1000)
+
+        # 2) When no mosaic grid is detected, blind Gaussian fallback still modifies >1000 px monotonically.
+        with patch.object(auto_prep, 'prepare_mosaics', return_value=(None, None, {})):
+            f1, _, fd1 = controller._apply_operator_prep_preset(self.textured, 'mosaic_pixelation', 1.0)
+            f3, _, fd3 = controller._apply_operator_prep_preset(self.textured, 'mosaic_pixelation', 3.0)
+            f5, _, fd5 = controller._apply_operator_prep_preset(self.textured, 'mosaic_pixelation', 5.0)
+        self.assertFalse(fd3['used_mosaic_solver'])
+        self.assertGreater(int(np.any(f3 != self.textured, axis=2).sum()), 1000)
+        self.assertLess(fd1['sigma_at256'], fd3['sigma_at256'])
+        self.assertLess(fd3['sigma_at256'], fd5['sigma_at256'])
+
+    def test_lcd_moire_scanlines_source_rect_and_no_duplicate_vertical_call(self):
+        from implementation import scanline_cleanup
+
+        full_src = np.zeros((240, 240, 3), dtype=np.uint8)
+        full_src[40:200, 30:190] = self.textured
+        cleaned_full = full_src.copy()
+        cleaned_full[40:200, 30:190] = np.clip(self.textured.astype(np.int16) - 16, 0, 255).astype(np.uint8)
+        rect = [30, 40, 160, 160]
+
+        with (
+            patch.object(
+                scanline_cleanup,
+                'prepare_periodic_lines',
+                return_value=(cleaned_full, {'filter_type': 'vertical_moire', 'report': {}}),
+            ) as mock_pl,
+            patch.object(scanline_cleanup, 'prepare_vertical_moire', side_effect=AssertionError('duplicate vertical call')),
+            patch.object(scanline_cleanup, 'prepare_scanlines', return_value=(None, None)) as mock_sl,
+            patch.object(controller, '_detect_diagonal_lcd_grid_moire', return_value=None),
+        ):
+            o1, _, det1 = controller._apply_operator_prep_preset(
+                self.textured, 'lcd_moire_scanlines', 1.0, source_rgb=full_src, selected_rect=rect
+            )
+            o3, _, det3 = controller._apply_operator_prep_preset(
+                self.textured, 'lcd_moire_scanlines', 3.0, source_rgb=full_src, selected_rect=rect
+            )
+            o5, _, det5 = controller._apply_operator_prep_preset(
+                self.textured, 'lcd_moire_scanlines', 5.0, source_rgb=full_src, selected_rect=rect
+            )
+
+        self.assertEqual(mock_pl.call_count, 3)
+        self.assertEqual(mock_sl.call_count, 3)
+        self.assertTrue(det3['used_solver'])
+        self.assertEqual(det3['modulation'], 'baseline_1.0')
+        m1 = float(np.mean(np.abs(o1.astype(np.float32) - self.textured.astype(np.float32))))
+        m3 = float(np.mean(np.abs(o3.astype(np.float32) - self.textured.astype(np.float32))))
+        m5 = float(np.mean(np.abs(o5.astype(np.float32) - self.textured.astype(np.float32))))
+        self.assertLess(m1, m3)
+        self.assertLess(m3, m5)
+
+    def test_macroblock_deblocking_passes_origin_and_fbcnn_cpu_fallback(self):
+        from implementation import macroblock_deblocking
+
+        calls = []
+        cleaned = np.clip(self.textured.astype(np.int16) - 14, 0, 255).astype(np.uint8)
+
+        def _fake_mb(img, origin=(0, 0), mask=None, allow_fbcnn=True, dc=None):
+            calls.append((origin, allow_fbcnn))
+            if allow_fbcnn:
+                raise RuntimeError('fbcnn weights absent on cpu')
+            return cleaned, {'method': 'hevc_deblock'}, {}
+
+        with patch.object(macroblock_deblocking, 'prepare_macroblock_deblocking', side_effect=_fake_mb):
+            o1, _, d1 = controller._apply_operator_prep_preset(
+                self.textured, 'macroblock_deblocking', 1.0, selected_rect=[32, 48, 160, 160]
+            )
+            o3, _, d3 = controller._apply_operator_prep_preset(
+                self.textured, 'macroblock_deblocking', 3.0, selected_rect=[32, 48, 160, 160]
+            )
+            o5, _, d5 = controller._apply_operator_prep_preset(
+                self.textured, 'macroblock_deblocking', 5.0, selected_rect=[32, 48, 160, 160]
+            )
+
+        self.assertIn(((32, 48), True), calls)
+        self.assertIn(((32, 48), False), calls)
+        self.assertTrue(d3['used_solver'])
+        self.assertTrue(np.array_equal(o3, cleaned))
+        m1 = float(np.mean(np.abs(o1.astype(np.float32) - self.textured.astype(np.float32))))
+        m3 = float(np.mean(np.abs(o3.astype(np.float32) - self.textured.astype(np.float32))))
+        m5 = float(np.mean(np.abs(o5.astype(np.float32) - self.textured.astype(np.float32))))
+        self.assertLess(m1, m3)
+        self.assertLess(m3, m5)
+
+        # When prepare_macroblock_deblocking returns None and allow_fbcnn=True, falls back to prepare_fbcnn_deblocking;
+        # when allow_fbcnn=False (prep-preview), FBCNN is skipped (0 neural calls).
+        from implementation import jpeg_deblocking
+
+        with (
+            patch.object(macroblock_deblocking, 'prepare_macroblock_deblocking', return_value=(None, None, {})),
+            patch.object(jpeg_deblocking, 'prepare_fbcnn_deblocking', return_value=(cleaned, {'method': 'fbcnn'})) as mock_fb,
+        ):
+            fb_out, _, fb_det = controller._apply_operator_prep_preset(
+                self.textured, 'macroblock_deblocking', 3.0, selected_rect=[16, 24, 160, 160], allow_fbcnn=True
+            )
+            prev_out, _, prev_det = controller._apply_operator_prep_preset(
+                self.textured, 'macroblock_deblocking', 3.0, selected_rect=[16, 24, 160, 160], allow_fbcnn=False
+            )
+        self.assertEqual(mock_fb.call_count, 1)
+        self.assertTrue(fb_det['used_solver'])
+        self.assertTrue(np.array_equal(fb_out, cleaned))
+        self.assertFalse(prev_det['used_solver'])
+        self.assertFalse(np.array_equal(prev_out, self.textured))
+
+    def test_chroma_debleeding_sparse_solver_slider_boost_preserves_s3_baseline(self):
+        from implementation import color_bleeding
+
+        # Sparse solver output editing only a tiny 10x10 patch (~0.02 MAE) so >3.0 must boost chroma smoothing
+        # while keeping strength=3.0 bit-identical to solver_out.
+        sparse_out = self.textured.copy()
+        sparse_out[20:30, 20:30, 0] = np.clip(sparse_out[20:30, 20:30, 0].astype(np.int16) - 6, 0, 255).astype(np.uint8)
+        with patch.object(color_bleeding, 'prepare_color_bleeding', return_value=(sparse_out, {'ok': True}, {})):
+            o3, _, d3 = controller._apply_operator_prep_preset(self.textured, 'chroma_debleeding', 3.0)
+            o5, _, d5 = controller._apply_operator_prep_preset(self.textured, 'chroma_debleeding', 5.0)
+        self.assertTrue(d3['used_solver'])
+        self.assertTrue(np.array_equal(o3, sparse_out))
+        self.assertEqual(d5['modulation'], 'chroma_bilateral_boost')
+        diff_3_vs_5 = float(np.mean(np.abs(o5.astype(np.float32) - o3.astype(np.float32))))
+        self.assertGreater(diff_3_vs_5, 0.05)
+
+    def test_preset_upright_roll_and_v34_probe_telemetry_preserves_none_identity(self):
+        from implementation import v34_probe
+
+        raw_png = controller.png(self.textured)
+        tilted_rec = [{
+            'box': [20, 20, 120, 120],
+            'score': 0.91,
+            'roll_deg': 22.0,
+            'landmarks': [[55.0, 62.0], [105.0, 78.0], [80.0, 92.0], [60.0, 114.0], [98.0, 124.0]],
+        }]
+        fake_probe = {'p_clean': 0.42, 'blur': 0.35, 'noise': 0.12, 'exposure': 0.10, 'codec_lr': 0.08, 'g_photo': 0.15}
+
+        with (
+            patch.object(capture_api, 'detect_face_details', return_value=tilted_rec),
+            patch.object(v34_probe, 'probe_v34', return_value=fake_probe),
+        ):
+            res_blur = controller._execute_restore_pipeline(
+                started=0.0,
+                contents=raw_png,
+                input_review='picture_upload',
+                restoration='auto',
+                preparation_mode='automatic',
+                protect=None,
+                apply=None,
+                radius=1.0,
+                preview_id='',
+                confirmed=False,
+                include_bundle=False,
+                model=controller.DEFAULT_MODEL,
+                capture_id='',
+                owner=None,
+                picture_crop='',
+                match_blur=False,
+                include_smoothed_frame=False,
+                apply_periodic_filter=True,
+                prefilter_token='',
+                prep_preset='gaussian_blur',
+                prep_strength=3.0,
+                preview_only=True,
+            )
+            res_none = controller._execute_restore_pipeline(
+                started=0.0,
+                contents=raw_png,
+                input_review='picture_upload',
+                restoration='auto',
+                preparation_mode='automatic',
+                protect=None,
+                apply=None,
+                radius=1.0,
+                preview_id='',
+                confirmed=False,
+                include_bundle=False,
+                model=controller.DEFAULT_MODEL,
+                capture_id='',
+                owner=None,
+                picture_crop='',
+                match_blur=False,
+                include_smoothed_frame=False,
+                apply_periodic_filter=True,
+                prefilter_token='',
+                prep_preset='none',
+                prep_strength=3.0,
+                preview_only=True,
+            )
+
+        self.assertTrue(res_blur['auto_decision']['alignment']['applied'])
+        self.assertAlmostEqual(res_blur['auto_decision']['alignment']['roll_deg'], 22.0, places=1)
+        self.assertIn('v34_probe', res_blur['auto_decision']['details'])
+        self.assertEqual(res_blur['auto_decision']['details']['v34_probe']['before'], fake_probe)
+        self.assertEqual(res_blur['auto_decision']['details']['v34_probe']['after'], fake_probe)
+
+        # Preset 'none' MUST remain 100% untouched identity.
+        self.assertEqual(res_none['changed_pixels'], 0)
+        self.assertNotIn('alignment', res_none['auto_decision'])
+        self.assertNotIn('v34_probe', res_none['auto_decision']['details'])
+
+        # V3.4 probe exception MUST log a warning and record v34_probe_error instead of silent pass.
+        with patch.object(controller, '_apply_upright_roll_on_crop', return_value=(self.textured.copy(), None)), \
+             patch.object(v34_probe, 'probe_v34', side_effect=RuntimeError('synthetic probe boom')), \
+             self.assertLogs(controller.__name__, level='WARNING') as probe_logs:
+            res_probe_err = controller._execute_restore_pipeline(
+                started=0.0,
+                contents=raw_png,
+                input_review='picture_upload',
+                restoration='auto',
+                preparation_mode='automatic',
+                protect=None,
+                apply=None,
+                radius=1.0,
+                preview_id='',
+                confirmed=False,
+                include_bundle=False,
+                model=controller.DEFAULT_MODEL,
+                capture_id='',
+                owner=None,
+                picture_crop='',
+                match_blur=False,
+                include_smoothed_frame=False,
+                apply_periodic_filter=True,
+                prefilter_token='',
+                prep_preset='gaussian_blur',
+                prep_strength=3.0,
+                preview_only=True,
+            )
+        self.assertIsNone(res_probe_err['auto_decision']['details'].get('v34_probe'))
+        self.assertEqual(res_probe_err['auto_decision']['details'].get('v34_probe_error'), 'RuntimeError')
+        self.assertTrue(any('V3.4 probe telemetry failed' in msg for msg in probe_logs.output))
+
+        # _apply_upright_roll_on_crop MUST log warnings on detector failure, reject None/bool/NaN scores,
+        # handle malformed boxes/rects, and fall back to crop_center on malformed landmarks.
+        with patch.object(capture_api, 'detect_face_details', side_effect=RuntimeError('synthetic yunet failure')), \
+             self.assertLogs(controller.__name__, level='WARNING') as roll_logs:
+            rot_err, align_err = controller._apply_upright_roll_on_crop(self.textured.copy())
+        self.assertIsNone(align_err)
+        self.assertTrue(np.array_equal(rot_err, self.textured))
+        self.assertTrue(any('upright roll detection failed' in msg.lower() for msg in roll_logs.output))
+
+        for bad_score in (None, True, float('nan'), float('inf'), '0.9'):
+            rot_bad, align_bad = controller._apply_upright_roll_on_crop(
+                self.textured.copy(),
+                face_record={'score': bad_score, 'box': [20, 20, 120, 120], 'roll_deg': 20.0},
+            )
+            self.assertIsNone(align_bad)
+            self.assertTrue(np.array_equal(rot_bad, self.textured))
+
+        rot_lm, align_lm = controller._apply_upright_roll_on_crop(
+            self.textured.copy(),
+            selected_rect=['bad', None, float('nan'), True],
+            face_record={'score': 0.91, 'box': [10, 10, 120, 120], 'roll_deg': 20.0, 'landmarks': [[float('nan')], [True, 40]]},
+        )
+        self.assertIsNotNone(align_lm)
+        self.assertTrue(align_lm['applied'])
+        self.assertEqual(align_lm['pivot'], 'crop_center')
+
+        # assess_operating_condition MUST honor coverage_tier='caution' even when truthful occ_pct >= 65.0.
+        orig256, obs256, _, geom256 = controller.prepare_crop(self.textured)
+        _, op_caution = controller.assess_operating_condition(
+            self.textured,
+            orig256,
+            obs256,
+            signals={'blur_variance': 50.0, 'noise_sigma_255': 3.0},
+            geometry=geom256,
+            face_roi_occlusion_pct=72.4,
+            coverage_tier='caution',
+        )
+        self.assertEqual(op_caution['tier'], 'advisory')
+        self.assertNotEqual(op_caution['tier'], 'hard_blocked')
+
+    def test_auto_mode_diagonal_lcd_4quadrant_gate_and_clothing_stripe_zero_fp(self):
+        from implementation import automatic_preparation as auto_prep
+        from implementation import scanline_cleanup
+        from implementation import v34_probe
+
+        raw_png = controller.png(self.textured)
+        degraded_probe = {'p_clean': 0.12, 'blur': 0.45, 'noise': 0.25, 'exposure': 0.10, 'codec_lr': 0.10, 'g_photo': 0.10}
+        notched_arr = np.clip(self.textured.astype(np.int16) - 6, 0, 255).astype(np.uint8)
+
+        # 1) Confirmed 4-quadrant diagonal LCD grid (peak_snr=82 >= 75, all 4 quadrants >= 18, power >= 1800) triggers!
+        confirmed_diag = {
+            'orientation': 'diagonal_grid',
+            'fx': 0.18,
+            'fy': 0.16,
+            'peak_snr': 82.0,
+            'peak_power': 2200.0,
+            'quadrant_snrs': [22.0, 24.5, 19.0, 21.2],
+        }
+        with (
+            patch.object(auto_prep, 'prepare_source', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_noise', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_motion', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_photometric', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(auto_prep, 'detect_synthetic_censor_bar', return_value=(None, None)),
+            patch.object(scanline_cleanup, 'prepare_vertical_moire', return_value=(None, None)),
+            patch.object(controller, '_detect_diagonal_lcd_grid_moire', return_value=confirmed_diag),
+            patch.object(controller, '_apply_diagonal_lcd_grid_notch', return_value=notched_arr),
+            patch.object(controller, '_apply_screen_moire_subpixel_degrid', return_value=(None, None)),
+            patch.object(v34_probe, 'probe_v34', return_value=degraded_probe),
+            patch.object(capture_api, 'detect_face_details', return_value=[]),
+        ):
+            res_pos = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='', preview_only=True,
+            )
+        self.assertIn('lcd_grid_notch', res_pos['auto_decision'].get('applied_stages') or [])
+
+        # 2) Clothing stripes (only 2 quadrants >= 18, peak_snr=82 < 100) MUST NOT trigger lcd_grid_notch!
+        striped_clothes_diag = {
+            'orientation': 'diagonal_grid',
+            'fx': 0.18,
+            'fy': 0.16,
+            'peak_snr': 82.0,
+            'peak_power': 2200.0,
+            'quadrant_snrs': [48.0, 42.0, 11.0, 10.5],
+        }
+        with (
+            patch.object(auto_prep, 'prepare_source', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_noise', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_motion', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_photometric', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(auto_prep, 'detect_synthetic_censor_bar', return_value=(None, None)),
+            patch.object(scanline_cleanup, 'prepare_vertical_moire', return_value=(None, None)),
+            patch.object(controller, '_detect_diagonal_lcd_grid_moire', return_value=striped_clothes_diag),
+            patch.object(controller, '_apply_diagonal_lcd_grid_notch', side_effect=AssertionError('must not notch clothing stripes')),
+            patch.object(v34_probe, 'probe_v34', return_value=degraded_probe),
+            patch.object(capture_api, 'detect_face_details', return_value=[]),
+        ):
+            res_neg = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='', preview_only=True,
+            )
+        self.assertNotIn('lcd_grid_notch', res_neg['auto_decision'].get('applied_stages') or [])
+
+    def test_auto_mode_motion_and_dark_socket_composition_and_clean_guard(self):
+        from implementation import automatic_preparation as auto_prep
+        from implementation import cast_dehaze
+        from implementation import scanline_cleanup
+        from implementation import v34_probe
+
+        raw_png = controller.png(self.textured)
+        denoised = np.clip(self.textured.astype(np.int16) - 3, 0, 255).astype(np.uint8)
+        deblurred = np.clip(denoised.astype(np.int16) + 5, 0, 255).astype(np.uint8)
+        lifted = np.clip(deblurred.astype(np.int16) + 4, 0, 255).astype(np.uint8)
+        degraded_probe = {'p_clean': 0.08, 'blur': 0.65, 'noise': 0.55, 'exposure': 0.25, 'codec_lr': 0.10, 'g_photo': 0.10}
+        clean_probe = {'p_clean': 0.95, 'blur': 0.05, 'noise': 0.05, 'exposure': 0.05, 'codec_lr': 0.05, 'g_photo': 0.05}
+
+        # 1) Motion deblur composes after noise_denoise when degraded & reflection accepts; dark_socket_lift after low_light.
+        with (
+            patch.object(auto_prep, 'prepare_source', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_noise', return_value=(denoised, {'noise_sigma': 10.0}, {'noise-cleaned.png': controller.png(denoised)})),
+            patch.object(auto_prep, 'prepare_motion', return_value=(deblurred, {'blur_len': 7.0}, {'motion-deblur-cleaned.png': controller.png(deblurred)})),
+            patch.object(auto_prep, 'prepare_photometric', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(auto_prep, 'detect_synthetic_censor_bar', return_value=(None, None)),
+            patch.object(scanline_cleanup, 'prepare_vertical_moire', return_value=(None, None)),
+            patch.object(controller, '_detect_diagonal_lcd_grid_moire', return_value=None),
+            patch.object(v34_probe, 'probe_v34', return_value=degraded_probe),
+            patch.object(capture_api, 'detect_face_details', return_value=[]),
+        ):
+            res_mot = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='', preview_only=True,
+            )
+        stages_mot = res_mot['auto_decision'].get('applied_stages') or []
+        self.assertIn('noise_denoise', stages_mot)
+        self.assertIn('motion_deblur', stages_mot)
+
+        # 2) Clean-control probe MUST block composed motion_deblur after noise_denoise.
+        with (
+            patch.object(auto_prep, 'prepare_source', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_noise', return_value=(denoised, {'noise_sigma': 10.0}, {'noise-cleaned.png': controller.png(denoised)})),
+            patch.object(auto_prep, 'prepare_motion', side_effect=AssertionError('motion_deblur forbidden on clean control')),
+            patch.object(auto_prep, 'prepare_photometric', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(auto_prep, 'detect_synthetic_censor_bar', return_value=(None, None)),
+            patch.object(scanline_cleanup, 'prepare_vertical_moire', return_value=(None, None)),
+            patch.object(controller, '_detect_diagonal_lcd_grid_moire', return_value=None),
+            patch.object(v34_probe, 'probe_v34', return_value=clean_probe),
+            patch.object(capture_api, 'detect_face_details', return_value=[]),
+        ):
+            res_clean = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='', preview_only=True,
+            )
+        self.assertNotIn('motion_deblur', res_clean['auto_decision'].get('applied_stages') or [])
+
+        # 3) Dark socket lift composes cleanly after low_light_recovery when gated detector approves.
+        with (
+            patch.object(auto_prep, 'prepare_source', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(auto_prep, 'prepare_noise', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_motion', return_value=(None, None, {})),
+            patch.object(auto_prep, 'prepare_photometric', return_value=(denoised, 'low_light_recovery', {'gamma': 1.2}, {'low-light-recovery-cleaned.png': controller.png(denoised)})),
+            patch.object(auto_prep, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(auto_prep, 'detect_synthetic_censor_bar', return_value=(None, None)),
+            patch.object(scanline_cleanup, 'prepare_vertical_moire', return_value=(None, None)),
+            patch.object(controller, '_detect_diagonal_lcd_grid_moire', return_value=None),
+            patch.object(cast_dehaze, 'detect_extreme_blur_dark_sockets', return_value={'eye_luma': 28.0}),
+            patch.object(cast_dehaze, 'apply_extreme_blur_dark_socket_lift', return_value=lifted),
+            patch.object(v34_probe, 'probe_v34', return_value=degraded_probe),
+            patch.object(capture_api, 'detect_face_details', return_value=[]),
+        ):
+            res_ds = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='', preview_only=True,
+            )
+        stages_ds = res_ds['auto_decision'].get('applied_stages') or []
+        self.assertIn('low_light_recovery', stages_ds)
+        self.assertIn('dark_socket_lift', stages_ds)
+
+    def test_face_blur_variance_diagnostics_propagation_and_off_guard(self):
+        raw_png = controller.png(self.textured)
+        out256 = np.full((256, 256, 3), 140, dtype=np.uint8)
+        out_png = controller.png(out256)
+
+        with patch.object(
+            controller,
+            'one_forward',
+            return_value=(None, out_png, {'face_isolation': {'applied': True, 'face_blur_variance': 42.75}}),
+        ):
+            res_applied = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='on', preparation_mode='bypass',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+        self.assertEqual(res_applied['metadata']['output_diagnostics']['after']['face_blur_variance'], 42.75)
+
+        with patch.object(
+            controller,
+            'one_forward',
+            return_value=(None, out_png, {'face_isolation': {'applied': False, 'reason': 'occluded_matte_collapse_fallback'}}),
+        ):
+            res_aborted = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='on', preparation_mode='bypass',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+        self.assertNotIn('face_blur_variance', res_aborted['metadata']['output_diagnostics']['after'])
+
+        with patch.object(controller, 'one_forward', side_effect=AssertionError('worker forbidden on off')):
+            res_off = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='off', preparation_mode='bypass',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+        self.assertEqual(set(res_off['metadata']['output_diagnostics']['after'].keys()), {'blur_variance', 'noise_sigma_255'})
+
+
 if __name__ == '__main__':
     unittest.main()
