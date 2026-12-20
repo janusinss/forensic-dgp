@@ -346,10 +346,14 @@ def choose_closed_loop_mosaic_sigma(
 ) -> tuple[float, np.ndarray | None, dict[str, Any]]:
     """Closed-loop batched V3.4 sigma refinement for uniform whole-crop mosaic smoothing.
 
-    Sweeps up to 5 bounded candidate sigmas around ``base_radius_native`` in ONE batched
-    ``probe_batch`` call when the baseline sigma over-smooths (``sharp_prep < 0.85`` or
-    ``v34 exposure > 0.55``) or leaves excessive residual block energy. Always deterministic
-    and bounded; returns ``(selected_radius, selected_rgb, report)``.
+    Sweeps up to 4 tighter bounded candidate sigmas plus baseline (5 total) in ONE batched
+    ``probe_batch`` call only when the baseline sigma triggers over-smoothing bounds:
+    ``base_sharp < 0.50`` or (``base_sharp < 0.70`` and ``base_exp > 0.60`` and
+    ``base_exp > raw_exp + 0.20``). Once triggered, downstream candidate scoring applies
+    stricter penalty ramps (``sh_c < 0.75`` with a steep collapse penalty below ``0.45``,
+    and ``exp_c > max(0.45, raw_exp + 0.12)``) alongside block/codec/under-blur terms to
+    steer selection back toward crisp, low-exposure-drift sigmas. Always deterministic and
+    bounded; returns ``(selected_radius, selected_rgb, report)``.
     """
     radius0 = round(float(max(0.5, base_radius_native)), 4)
     if apply_fn is None:
@@ -379,8 +383,8 @@ def choose_closed_loop_mosaic_sigma(
     base_codec = float(base_probe.get("codec_lr", 0.0))
 
     over_smoothed = (
-        base_sharp < 0.80
-        or (base_sharp < 1.10 and base_exp > 0.55 and base_exp > raw_exp + 0.18)
+        base_sharp < 0.50
+        or (base_sharp < 0.70 and base_exp > 0.60 and base_exp > raw_exp + 0.20)
     )
     if not over_smoothed:
         return radius0, base_out, {

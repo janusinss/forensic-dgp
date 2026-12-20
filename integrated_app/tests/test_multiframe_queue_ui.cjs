@@ -351,6 +351,7 @@ test('implementation.js live queue UI handles staging, live enqueue during resto
       if (id === 'brush-size') el.value = '10';
       if (id === 'brush-plane') el.value = 'protect';
       if (id === 'brush-action') el.value = 'paint';
+      if (id === 'live-queue-bar' || id === 'staged-faces-basket') el.classList.add('hidden');
       elements.set(id, el);
     }
     return elements.get(id);
@@ -736,7 +737,9 @@ test('strict CSP compliance and pinned cache-busting query versions remain intac
   const resultSecIdx = html.indexOf('data-screen="result"');
   const rightPanelIdx = html.indexOf('class="work-visual gallery-visual picture-result-visual"', resultSecIdx);
   assert.ok(resultSecIdx > 0 && rightPanelIdx > resultSecIdx);
-  for (const leftId of ['id="result-queue-toolbar"', 'id="brush-input-advisories"', 'id="missing-features-bar"']) {
+  const leftIds = ['id="result-queue-toolbar"', 'id="brush-input-advisories"', 'id="missing-features-bar"'];
+  assert.equal(leftIds.length, 3);
+  for (const leftId of leftIds) {
     const pos = html.indexOf(leftId, resultSecIdx);
     assert.ok(pos > resultSecIdx && pos < rightPanelIdx, `${leftId} must live in left .work-controls panel`);
   }
@@ -1800,4 +1803,869 @@ test('L-1: queue bundle link and thumbnails reject unsafe URL schemes and non-PN
     .filter(el => el.tagName === 'IMG');
   assert.equal(sbsImgs.length, 4);
   assert.deepEqual(sbsImgs.map(img => img.src), [PNG_1X1, PNG_1X1, '', '']);
+});
+
+function createImplementationHarness({ fetchImpl, onReload, consoleWarn, nowRef } = {}) {
+  class MockClassList {
+    constructor() { this._set = new Set(); }
+    add(...items) { items.forEach(i => this._set.add(i)); }
+    remove(...items) { items.forEach(i => this._set.delete(i)); }
+    toggle(item, force) {
+      const on = force === undefined ? !this._set.has(item) : Boolean(force);
+      if (on) this._set.add(item); else this._set.delete(item);
+      return on;
+    }
+    contains(item) { return this._set.has(item); }
+  }
+  class MockNode {
+    constructor(tag = 'DIV', id = '') {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.classList = new MockClassList();
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.children = [];
+      this.textContent = '';
+      this.title = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.dataset = {};
+      this.files = [];
+      this.src = '';
+      this.href = '';
+      this.width = 256;
+      this.height = 256;
+      this.naturalWidth = 256;
+      this.naturalHeight = 256;
+      this._bodies = [];
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'src') this.src = String(v); if (k === 'href') this.href = String(v); }
+    getAttribute(k) { return k === 'src' ? (this.src || null) : (k === 'href' ? (this.href || null) : (this.attributes.get(k) ?? null)); }
+    hasAttribute(k) { return this.attributes.has(k) || (k === 'href' && Boolean(this.href)); }
+    removeAttribute(k) { this.attributes.delete(k); if (k === 'src') this.src = ''; if (k === 'href') this.href = ''; }
+    addEventListener(type, fn) { (this.listeners.get(type) || this.listeners.set(type, []).get(type)).push(fn); }
+    async dispatchEvent(evt) {
+      const e = { preventDefault() {}, target: this, ...evt };
+      const handlers = this.listeners.get(e.type) || [];
+      for (let i = 0; i < handlers.length; i += 1) await handlers[i](e);
+    }
+    append(...nodes) { this.children.push(...nodes); }
+    add(opt) { this.children.push(opt); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+    set className(val) {
+      this.classList._set = new Set(String(val || '').split(/\s+/).filter(Boolean));
+    }
+    get className() { return [...this.classList._set].join(' '); }
+    closest(sel) { return sel === '.work-screen' ? new MockNode('section') : null; }
+    querySelector(sel) {
+      if (typeof sel === 'string' && sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        for (let i = 0; i < this.children.length; i += 1) {
+          const child = this.children[i];
+          if (child && child.classList && child.classList.contains(cls)) return child;
+          const nested = child && typeof child.querySelector === 'function' ? child.querySelector(sel) : null;
+          if (nested) return nested;
+        }
+      }
+      return null;
+    }
+    querySelectorAll() { return []; }
+    getContext() {
+      return {
+        clearRect() {}, fillRect() {}, drawImage() {}, putImageData() {},
+        createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+      };
+    }
+    toDataURL() { return PNG_1X1; }
+    focus() {}
+  }
+
+  const elements = new Map();
+  const byId = id => {
+    if (!elements.has(id)) {
+      const el = new MockNode(id === 'brush-form' ? 'form' : 'div', id);
+      if (id === 'brush-model') el.value = 'v3';
+      if (id === 'brush-restoration') el.value = 'auto';
+      if (id === 'brush-preparation') el.value = 'bypass';
+      if (id === 'brush-include-bundle') el.checked = true;
+      if (id === 'brush-match-blur') el.checked = true;
+      if (id === 'brush-radius') el.value = '1';
+      if (id === 'brush-size') el.value = '10';
+      if (id === 'brush-plane') el.value = 'protect';
+      if (id === 'brush-action') el.value = 'paint';
+      if (id === 'live-queue-bar' || id === 'staged-faces-basket') el.classList.add('hidden');
+      if (id === 'video-download-smoothed-frame') el.parentElement = new MockNode('div');
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+
+  let nextTimerId = 1;
+  const intervals = new Map();
+  const winListeners = new Map();
+  const winObj = {
+    location: { protocol: 'http:', reload: () => { if (onReload) onReload(); } },
+    captureGeometry: { makeView: (w, h) => ({ x: 0, y: 0, width: w, height: h }), pointerToSource: (x, y) => ({ x, y, scale: 1 }), isValidCropRect: () => true },
+    createRestorationQueue: createQueue,
+    createLiveRestorationQueue: createLiveQueue,
+    restorationQueueLimit: 12,
+    addEventListener(type, fn) { (winListeners.get(type) || winListeners.set(type, []).get(type)).push(fn); },
+    dispatchEvent(evt) {
+      const handlers = winListeners.get(evt.type) || [];
+      for (let i = 0; i < handlers.length; i += 1) handlers[i](evt);
+    },
+  };
+
+  const FakeDate = nowRef
+    ? class extends Date {
+        constructor(...args) { super(...(args.length ? args : [nowRef.value])); }
+        static now() { return nowRef.value; }
+      }
+    : Date;
+
+  const sandbox = {
+    window: winObj,
+    document: {
+      getElementById: byId,
+      createElement: tag => new MockNode(tag),
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    console: {
+      warn: (...args) => { if (consoleWarn) consoleWarn(...args); },
+      error() {},
+      log() {},
+    },
+    Date: FakeDate,
+    fetch: fetchImpl,
+    Image: class { constructor() { this.src = ''; this.naturalWidth = 256; this.naturalHeight = 256; } async decode() {} },
+    Option: class { constructor(text, value) { this.text = text; this.value = value; } },
+    ImageData: class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } },
+    Blob, File, FormData, Uint8Array, Uint8ClampedArray, Uint32Array, DataView, TextEncoder, atob,
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    Event: class { constructor(type) { this.type = type; } },
+    URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+    requestAnimationFrame: fn => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    setInterval: (fn, delay) => {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, delay });
+      return id;
+    },
+    clearInterval: id => { intervals.delete(id); },
+    setTimeout: (fn, ms) => {
+      if (nowRef) {
+        nowRef.value += ms;
+        queueMicrotask(fn);
+        return nextTimerId++;
+      }
+      return setTimeout(fn, ms);
+    },
+    clearTimeout,
+  };
+
+  vm.runInNewContext(
+    fs.readFileSync(path.join(__dirname, '..', 'static', 'implementation.js'), 'utf8'),
+    sandbox,
+    { filename: 'implementation.js' }
+  );
+
+  const getIntervalByDelay = delay => {
+    const matches = [...intervals.values()].filter(entry => entry.delay === delay);
+    return matches.length ? matches[matches.length - 1].fn : null;
+  };
+  const flush = async () => {
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+  };
+
+  return { byId, winObj, intervals, getIntervalByDelay, flush };
+}
+
+test('implementation.js /progress polling enforces in-flight guard, ignores stale responses, applies bounded exponential backoff, surfaces lastPollError, and recovers', async () => {
+  const nowRef = { value: 100000 };
+  const warnings = [];
+  const RUN1 = '11111111111111111111111111111111';
+  const RUN2 = '22222222222222222222222222222222';
+  let activeRun = RUN1;
+  let run1Done = false;
+  let stageSeq = 0;
+  let progressCalls = 0;
+  const staleDeferred = deferred();
+  const progressScript = [
+    () => staleDeferred.promise,
+    () => Promise.reject(new Error('ECONNRESET')),
+    async () => ({ ok: false, status: 500, json: async () => ({ detail: 'boom' }) }),
+    async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } }),
+    async () => ({ ok: true, status: 200, json: async () => ['not-an-object'] }),
+    async () => ({ ok: false, status: 503, json: async () => ({ detail: 'busy' }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ active: true, percent: 62, label: 'Enhancing face' }) }),
+  ];
+
+  const makeRunStatus = (runId, status) => ({
+    run_id: runId,
+    status,
+    active_item_id: status === 'running' ? 'item-1' : null,
+    active_progress: { active: status === 'running', percent: 10, stage: status, label: 'Working' },
+    completed_count: status === 'done' ? 1 : 0,
+    queued_count: 0,
+    running_count: status === 'running' ? 1 : 0,
+    error_count: 0,
+    cancelled_count: 0,
+    total_count: 1,
+    best_item_id: status === 'done' ? 'item-1' : null,
+    bundle_url: null,
+    items: [{ item_id: 'item-1', order_index: 0, face_label: 'F1', status, has_result: false, is_best_frame: false }],
+  });
+
+  const h = createImplementationHarness({
+    nowRef,
+    consoleWarn: (...args) => warnings.push(args.join(' ')),
+    fetchImpl: async url => {
+      if (url === '/face/restoration/status') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0,
+            automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' },
+          }),
+        };
+      }
+      if (url === '/face/restoration/queue/stage') {
+        stageSeq += 1;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            crop_token: `tok-${stageSeq}`, source_type: 'video_frame', frame_index: stageSeq,
+            timestamp_sec: stageSeq, face_label: `F${stageSeq}`, thumbnail: PNG_1X1,
+            precheck_pill: { label: 'Optimal', tone: 'optimal', reasons: [] }, neural_calls: 0,
+          }),
+        };
+      }
+      if (url === '/face/restoration/queue/enqueue') {
+        return { ok: true, status: 200, json: async () => makeRunStatus(activeRun, 'running') };
+      }
+      if (url === `/face/restoration/queue/${RUN1}/status`) {
+        return { ok: true, status: 200, json: async () => makeRunStatus(RUN1, run1Done ? 'done' : 'running') };
+      }
+      if (url === `/face/restoration/queue/${RUN2}/status`) {
+        return { ok: true, status: 200, json: async () => makeRunStatus(RUN2, 'running') };
+      }
+      if (url === '/face/restoration/progress') {
+        const idx = Math.min(progressCalls, progressScript.length - 1);
+        progressCalls += 1;
+        return progressScript[idx]();
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  await h.flush();
+
+  // Start Run 1; first /progress call stays in flight.
+  await h.winObj.restorationInput.stageVideoCrops(
+    [{ file: new Blob(['a'], { type: 'image/png' }), captureId: 'c1', faceNumber: 1, frameIndex: 1, timestampSec: 1 }],
+    { token: 'tok', isCurrent: () => true }
+  );
+  await h.byId('basket-continue').dispatchEvent({ type: 'click' });
+  await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+  await h.flush();
+
+  const run1ProgressCb = h.getIntervalByDelay(250);
+  const run1QueueCb = h.getIntervalByDelay(350);
+  assert.equal(typeof run1ProgressCb, 'function');
+  assert.equal(typeof run1QueueCb, 'function');
+
+  run1ProgressCb();
+  assert.equal(progressCalls, 1);
+  // Overlapping tick while Run 1's /progress request is still pending MUST NOT start a second fetch.
+  nowRef.value += 250;
+  run1ProgressCb();
+  assert.equal(progressCalls, 1);
+
+  // Finish Run 1 cleanly, then start Run 2 while Run 1's /progress promise is STILL unresolved.
+  run1Done = true;
+  await run1QueueCb();
+  await h.flush();
+
+  activeRun = RUN2;
+  await h.winObj.restorationInput.stageVideoCrops(
+    [{ file: new Blob(['b'], { type: 'image/png' }), captureId: 'c2', faceNumber: 1, frameIndex: 2, timestampSec: 2 }],
+    { token: 'tok', isCurrent: () => true }
+  );
+  await h.byId('basket-continue').dispatchEvent({ type: 'click' });
+  await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+  await h.flush();
+
+  const run2ProgressCb = h.getIntervalByDelay(250);
+  assert.equal(typeof run2ProgressCb, 'function');
+
+  // Failure 1: network rejection -> 500ms backoff (no request at +250ms).
+  run2ProgressCb();
+  await h.flush();
+  assert.equal(progressCalls, 2);
+  nowRef.value += 250;
+  run2ProgressCb();
+  assert.equal(progressCalls, 2);
+
+  // Failure 2: HTTP 500 -> 1000ms backoff, surfaces lastPollError in progress detail.
+  nowRef.value += 250;
+  run2ProgressCb();
+  await h.flush();
+  assert.equal(progressCalls, 3);
+  assert.match(h.byId('restoration-progress-detail').textContent, /Retrying progress in 1\.0s.*HTTP 500/);
+
+  // Resolve Run 1's stale /progress response -> MUST NOT reset pollFailures or revert Run 2's label.
+  staleDeferred.resolve({ ok: true, status: 200, json: async () => ({ active: true, percent: 91, label: 'STALE RUN 1 LABEL' }) });
+  await h.flush();
+  assert.doesNotMatch(h.byId('restoration-progress-stage').textContent, /STALE RUN 1 LABEL/);
+  assert.match(h.byId('restoration-progress-detail').textContent, /Retrying progress in 1\.0s.*HTTP 500/);
+
+  // Backoff blocks premature poll at +500ms after Failure 2.
+  nowRef.value += 500;
+  run2ProgressCb();
+  assert.equal(progressCalls, 3);
+
+  // Failure 3: malformed 200 JSON syntax -> 2000ms backoff.
+  nowRef.value += 500;
+  run2ProgressCb();
+  await h.flush();
+  assert.equal(progressCalls, 4);
+  assert.match(h.byId('restoration-progress-detail').textContent, /Retrying progress in 2\.0s.*Invalid JSON/);
+
+  // Failure 4: non-object 200 JSON array -> 4000ms backoff.
+  nowRef.value += 2000;
+  run2ProgressCb();
+  await h.flush();
+  assert.equal(progressCalls, 5);
+  assert.match(h.byId('restoration-progress-detail').textContent, /Retrying progress in 4\.0s.*Expected JSON object/);
+
+  // Failure 5: HTTP 503 -> capped at 4000ms backoff (MUST NOT permanently stop after 5 failures!).
+  nowRef.value += 4000;
+  run2ProgressCb();
+  await h.flush();
+  assert.equal(progressCalls, 6);
+  assert.match(h.byId('restoration-progress-detail').textContent, /Retrying progress in 4\.0s.*HTTP 503/);
+
+  // Recovery: valid 200 JSON after 4000ms clears retry notice, resets backoff, and updates stage & pct.
+  nowRef.value += 3000;
+  run2ProgressCb();
+  assert.equal(progressCalls, 6);
+  nowRef.value += 1000;
+  run2ProgressCb();
+  await h.flush();
+  assert.equal(progressCalls, 7);
+  assert.equal(h.byId('restoration-progress-stage').textContent, 'Enhancing face');
+  assert.doesNotMatch(h.byId('restoration-progress-detail').textContent, /Retrying progress/);
+  assert.ok(h.byId('restoration-progress-bar').value >= 62);
+  assert.ok(warnings.length >= 4);
+
+  // Backoff was reset on recovery, so the very next tick (+250ms) polls immediately.
+  nowRef.value += 250;
+  run2ProgressCb();
+  await h.flush();
+  assert.equal(progressCalls, 8);
+});
+
+test('implementation.js enqueue fails closed on malformed or non-object HTTP 200 JSON without syncing empty queue state', async () => {
+  const modes = ['syntax', 'array'];
+  assert.equal(modes.length, 2);
+  for (let i = 0; i < modes.length; i += 1) {
+    const mode = modes[i];
+    const h = createImplementationHarness({
+      fetchImpl: async url => {
+        if (url === '/face/restoration/status') {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0,
+              automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' },
+            }),
+          };
+        }
+        if (url === '/face/restoration/queue/stage') {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              crop_token: 'tok-malformed', source_type: 'video_frame', frame_index: 1,
+              timestamp_sec: 1.0, face_label: 'F1', thumbnail: PNG_1X1,
+              precheck_pill: { label: 'Optimal', tone: 'optimal', reasons: [] }, neural_calls: 0,
+            }),
+          };
+        }
+        if (url === '/face/restoration/queue/enqueue') {
+          return {
+            ok: true, status: 200,
+            json: async () => {
+              if (mode === 'syntax') throw new SyntaxError('Unexpected end of JSON input');
+              return ['invalid'];
+            },
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    await h.flush();
+    await h.winObj.restorationInput.stageVideoCrops(
+      [{ file: new Blob(['a'], { type: 'image/png' }), captureId: 'c1', faceNumber: 1, frameIndex: 1, timestampSec: 1 }],
+      { token: 'tok', isCurrent: () => true }
+    );
+    await h.byId('basket-continue').dispatchEvent({ type: 'click' });
+    await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+    await h.flush();
+
+    const errPattern = mode === 'syntax' ? /Invalid JSON in \/queue\/enqueue/ : /Expected JSON object in \/queue\/enqueue/;
+    assert.match(h.byId('brush-error').textContent, errPattern);
+    assert.equal(h.byId('staged-faces-strip').children.length, 1);
+    assert.equal(h.byId('staged-basket-count').textContent, '1');
+    assert.equal(h.byId('live-queue-bar').classList.contains('hidden'), true);
+    assert.equal(h.byId('live-queue-summary').textContent, '');
+  }
+});
+
+test('implementation.js /app/update/check and /app/version fail closed on malformed or empty HTTP 200 JSON without false Up to date or reload', async () => {
+  const nowRef = { value: 500000 };
+  const warnings = [];
+  let reloadCount = 0;
+  let versionCalls = 0;
+  let checkResponseMode = 'syntax';
+
+  const h = createImplementationHarness({
+    nowRef,
+    onReload: () => { reloadCount += 1; },
+    consoleWarn: (...args) => warnings.push(args.join(' ')),
+    fetchImpl: async url => {
+      if (url === '/face/restoration/status') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0,
+            automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' },
+          }),
+        };
+      }
+      if (url === '/app/update/check') {
+        if (checkResponseMode === 'syntax') {
+          return { ok: true, status: 200, json: async () => { throw new SyntaxError('Bad JSON'); } };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (url === '/app/update/install') {
+        return { ok: true, status: 200, json: async () => ({ target_version: '0.3.7' }) };
+      }
+      if (url === '/app/version') {
+        versionCalls += 1;
+        if (versionCalls === 1) {
+          return { ok: true, status: 200, json: async () => { throw new SyntaxError('Truncated'); } };
+        }
+        if (versionCalls === 2) {
+          return { ok: true, status: 200, json: async () => ({}) };
+        }
+        return { ok: true, status: 200, json: async () => ({ version: '0.3.7' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  await h.flush();
+
+  // Malformed HTTP 200 JSON on /app/update/check -> error status, NOT "Up to date".
+  await h.byId('app-check-update').dispatchEvent({ type: 'click' });
+  await h.flush();
+  assert.equal(h.byId('app-update-status').classList.contains('is-error'), true);
+  assert.match(h.byId('app-update-status').textContent, /Invalid JSON in \/app\/update\/check/);
+  assert.doesNotMatch(h.byId('app-update-status').textContent, /Up to date/i);
+
+  // Empty HTTP 200 JSON object {} on /app/update/check -> error status, NOT "Up to date".
+  checkResponseMode = 'empty';
+  await h.byId('app-check-update').dispatchEvent({ type: 'click' });
+  await h.flush();
+  assert.equal(h.byId('app-update-status').classList.contains('is-error'), true);
+  assert.doesNotMatch(h.byId('app-update-status').textContent, /Up to date/i);
+
+  // /app/update/install -> /app/version returns malformed JSON (call 1), empty {} (call 2), then valid 0.3.7 (call 3).
+  await h.byId('app-install-update').dispatchEvent({ type: 'click' });
+  await h.flush();
+  assert.equal(versionCalls, 3);
+  assert.equal(reloadCount, 1);
+  assert.equal(h.byId('app-update-status').textContent, 'Up to date (0.3.7)');
+  assert.ok(warnings.some(msg => msg.includes('invalid version response')));
+
+  // When /app/version returns ONLY malformed HTTP 200 JSON until deadline, reload NEVER fires and status is NOT "Up to date".
+  const nowRef2 = { value: 600000 };
+  let reloadCount2 = 0;
+  const h2 = createImplementationHarness({
+    nowRef: nowRef2,
+    onReload: () => { reloadCount2 += 1; },
+    fetchImpl: async url => {
+      if (url === '/face/restoration/status') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0,
+            automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' },
+          }),
+        };
+      }
+      if (url === '/app/update/install') {
+        return { ok: true, status: 200, json: async () => ({ target_version: '' }) };
+      }
+      if (url === '/app/version') {
+        return { ok: true, status: 200, json: async () => { throw new SyntaxError('HTML 200 page'); } };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  await h2.flush();
+  await h2.byId('app-install-update').dispatchEvent({ type: 'click' });
+  await h2.flush();
+  assert.equal(reloadCount2, 0);
+  assert.doesNotMatch(h2.byId('app-update-status').textContent, /Up to date/i);
+  assert.match(h2.byId('app-update-prompt-text').textContent, /Restart pending/i);
+});
+
+test('implementation.js /prefilter-preview logs warning and clears stale prefilterState on malformed or non-object HTTP 200 JSON', async () => {
+  const warnings = [];
+  const restoreForms = [];
+  let prefilterMode = 'valid';
+
+  const makeValidRestoreResult = () => ({
+    original_input: PNG_1X1,
+    prepared_input: PNG_1X1,
+    result: PNG_1X1,
+    metadata: {
+      selection: 'preconditioned_v34_codeformer',
+      neural_forward_attempts: 1,
+      neural_forward_returns: 1,
+      restoration_applied: true,
+      preparation_applied: false,
+      seconds: 0.4,
+      operating_condition: { tier: 'optimal', advisory_codes: [] },
+    },
+  });
+
+  const h = createImplementationHarness({
+    consoleWarn: (...args) => warnings.push(args.join(' ')),
+    fetchImpl: async (url, opts = {}) => {
+      if (url === '/face/restoration/status') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0,
+            automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' },
+          }),
+        };
+      }
+      if (url === '/face/restoration/inspect') {
+        return { ok: true, status: 200, json: async () => ({ width: 256, height: 256, source: PNG_1X1, face_crops: [], neural_calls: 0 }) };
+      }
+      if (url === '/face/restoration/prefilter-preview') {
+        if (prefilterMode === 'valid') {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              detected: true, preview_token: 'tok-stale', filter_type: 'wedge_notch',
+              filtered_preview: PNG_1X1, badge_text: 'Lines removed',
+            }),
+          };
+        }
+        if (prefilterMode === 'syntax') {
+          return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } };
+        }
+        return { ok: true, status: 200, json: async () => ['bad'] };
+      }
+      if (url === '/face/restoration/prep-preview') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            prepared_preview: PNG_1X1, original_preview: PNG_1X1,
+            preset: 'auto', preset_label: 'Auto', strength: 1.0, summary_text: 'Prep ready',
+          }),
+        };
+      }
+      if (url === '/face/restoration/restore') {
+        restoreForms.push(opts.body);
+        return { ok: true, status: 200, json: async () => makeValidRestoreResult() };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  await h.flush();
+  h.byId('brush-include-bundle').checked = false;
+
+  // 1) Prove catch clears a LIVE non-null prefilterState (no resetInput between frame 0 and frame 1).
+  const okVideo = h.winObj.restorationInput.useVideo(
+    [
+      { file: new File(['frame0'], 'frame0.png', { type: 'image/png' }), captureId: 'cap-v0', faceNumber: 1 },
+      { file: new File(['frame1'], 'frame1.png', { type: 'image/png' }), captureId: 'cap-v1', faceNumber: 2 },
+    ],
+    { token: 'vtok', isCurrent: () => true }
+  );
+  assert.equal(okVideo, true);
+  prefilterMode = 'valid';
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), false);
+
+  prefilterMode = 'syntax';
+  await h.byId('video-settings-gallery').children[1].dispatchEvent({ type: 'click' });
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), true);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Step 2 prefilter check failed:.*Invalid JSON in \/prefilter-preview/);
+
+  prefilterMode = 'valid';
+  await h.byId('video-settings-gallery').children[0].dispatchEvent({ type: 'click' });
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), false);
+
+  prefilterMode = 'array';
+  await h.byId('video-settings-gallery').children[1].dispatchEvent({ type: 'click' });
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), true);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[1], /Step 2 prefilter check failed:.*Expected JSON object in \/prefilter-preview/);
+
+  // 2) Picture flow: valid tok-stale -> switch image with malformed & non-object JSON -> /restore omits prefilter_token.
+  prefilterMode = 'valid';
+  h.byId('brush-file').files = [new File(['img1'], 'img1.png', { type: 'image/png' })];
+  await h.byId('brush-file').dispatchEvent({ type: 'change' });
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), false);
+
+  prefilterMode = 'syntax';
+  h.byId('brush-file').files = [new File(['img22'], 'img2.png', { type: 'image/png' })];
+  await h.byId('brush-file').dispatchEvent({ type: 'change' });
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), true);
+  assert.equal(warnings.length, 3);
+  assert.match(warnings[2], /Step 2 prefilter check failed:.*Invalid JSON in \/prefilter-preview/);
+  await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+  await h.flush();
+  assert.equal(restoreForms.length, 1);
+  assert.equal(restoreForms[0].get('prefilter_token'), null);
+
+  prefilterMode = 'array';
+  h.byId('brush-file').files = [new File(['img333'], 'img3.png', { type: 'image/png' })];
+  await h.byId('brush-file').dispatchEvent({ type: 'change' });
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('step2-prefilter-card').classList.contains('hidden'), true);
+  assert.equal(warnings.length, 4);
+  assert.match(warnings[3], /Step 2 prefilter check failed:.*Expected JSON object in \/prefilter-preview/);
+  await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+  await h.flush();
+  assert.equal(restoreForms.length, 2);
+  assert.equal(restoreForms[1].get('prefilter_token'), null);
+});
+
+test('implementation.js /prep-preview logs warning, clears stale preview, and shows unavailable summary on HTTP error or bad JSON', async () => {
+  const warnings = [];
+  let prepMode = 'valid';
+
+  const h = createImplementationHarness({
+    consoleWarn: (...args) => warnings.push(args.join(' ')),
+    fetchImpl: async url => {
+      if (url === '/face/restoration/status') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0,
+            automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' },
+          }),
+        };
+      }
+      if (url === '/face/restoration/inspect') {
+        return { ok: true, status: 200, json: async () => ({ width: 256, height: 256, source: PNG_1X1, face_crops: [], neural_calls: 0 }) };
+      }
+      if (url === '/face/restoration/prefilter-preview') {
+        return { ok: true, status: 200, json: async () => ({ detected: false }) };
+      }
+      if (url === '/face/restoration/prep-preview') {
+        if (prepMode === 'valid') {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              prepared_preview: PNG_1X1, original_preview: PNG_1X1,
+              preset: 'auto', preset_label: 'Auto', strength: 1.0, summary_text: 'Preview ready',
+            }),
+          };
+        }
+        if (prepMode === 'http500') {
+          return { ok: false, status: 500, json: async () => ({ detail: 'boom' }) };
+        }
+        if (prepMode === 'syntax') {
+          return { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected end of JSON'); } };
+        }
+        return { ok: true, status: 200, json: async () => ['bad'] };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  await h.flush();
+
+  h.byId('brush-file').files = [new File(['prep-img'], 'prep.png', { type: 'image/png' })];
+  await h.byId('brush-file').dispatchEvent({ type: 'change' });
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'options' } });
+  await h.flush();
+  assert.equal(h.byId('options-prep-compare').classList.contains('hidden'), false);
+  assert.match(h.byId('step2-prep-summary').textContent, /Preview ready/);
+
+  // Malformed JSON -> clears preview, warns, shows unavailable message (not stuck on Updating…).
+  prepMode = 'syntax';
+  h.byId('step2-prep-preset').value = 'denoise';
+  await h.byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+  await h.flush();
+  assert.equal(h.byId('options-prep-compare').classList.contains('hidden'), true);
+  assert.equal(h.byId('step2-prep-summary').classList.contains('hidden'), false);
+  assert.equal(h.byId('step2-prep-summary').textContent, 'Prepared preview unavailable.');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Step 2 prepared preview failed:.*Invalid JSON in \/prep-preview/);
+
+  // Restore valid preview, then trigger non-object JSON ['bad'].
+  prepMode = 'valid';
+  h.byId('step2-prep-preset').value = 'auto';
+  await h.byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+  await h.flush();
+  assert.equal(h.byId('options-prep-compare').classList.contains('hidden'), false);
+
+  prepMode = 'array';
+  h.byId('step2-prep-preset').value = 'denoise';
+  await h.byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+  await h.flush();
+  assert.equal(h.byId('options-prep-compare').classList.contains('hidden'), true);
+  assert.equal(h.byId('step2-prep-summary').classList.contains('hidden'), false);
+  assert.equal(h.byId('step2-prep-summary').textContent, 'Prepared preview unavailable.');
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[1], /Step 2 prepared preview failed:.*Expected JSON object in \/prep-preview/);
+
+  // Restore valid preview, then trigger non-OK HTTP 500.
+  prepMode = 'valid';
+  h.byId('step2-prep-preset').value = 'auto';
+  await h.byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+  await h.flush();
+  assert.equal(h.byId('options-prep-compare').classList.contains('hidden'), false);
+
+  prepMode = 'http500';
+  h.byId('step2-prep-preset').value = 'denoise';
+  await h.byId('step2-prep-preset').dispatchEvent({ type: 'change' });
+  await h.flush();
+  assert.equal(h.byId('options-prep-compare').classList.contains('hidden'), true);
+  assert.equal(h.byId('step2-prep-summary').classList.contains('hidden'), false);
+  assert.equal(h.byId('step2-prep-summary').textContent, 'Prepared preview unavailable.');
+});
+
+test('implementation.js pollLiveQueueOnce deduplicates warnings on repeated malformed status JSON and resets on recovery', async () => {
+  const warnings = [];
+  const RUN_ID = '33333333333333333333333333333333';
+  const makeStatus = (percent, label) => ({
+    run_id: RUN_ID,
+    status: 'running',
+    active_item_id: 'item-1',
+    active_progress: { active: true, percent, stage: 'inference', label },
+    completed_count: 0,
+    queued_count: 0,
+    running_count: 1,
+    error_count: 0,
+    cancelled_count: 0,
+    total_count: 1,
+    best_item_id: null,
+    bundle_url: null,
+    items: [{ item_id: 'item-1', order_index: 0, face_label: label, status: 'running', has_result: false, is_best_frame: false }],
+  });
+
+  const statusScript = [
+    async () => ({ ok: true, status: 200, json: async () => makeStatus(20, 'Initial frame') }),
+    async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } }),
+    async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } }),
+    async () => ({ ok: true, status: 200, json: async () => ['bad'] }),
+    async () => ({ ok: true, status: 200, json: async () => makeStatus(75, 'Recovered frame') }),
+    async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } }),
+  ];
+  let statusCalls = 0;
+
+  const h = createImplementationHarness({
+    consoleWarn: (...args) => warnings.push(args.join(' ')),
+    fetchImpl: async url => {
+      if (url === '/face/restoration/status') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            available: true, maximum_restore_forwards: 1, maximum_off_forwards: 0,
+            automatic_preparation: false, controller: { selection: 'preconditioned_v34_codeformer' },
+          }),
+        };
+      }
+      if (url === '/face/restoration/queue/stage') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            crop_token: 'tok-poll', source_type: 'video_frame', frame_index: 1,
+            timestamp_sec: 1.0, face_label: 'Initial frame', thumbnail: PNG_1X1,
+            precheck_pill: { label: 'Optimal', tone: 'optimal', reasons: [] }, neural_calls: 0,
+          }),
+        };
+      }
+      if (url === '/face/restoration/queue/enqueue') {
+        return { ok: true, status: 200, json: async () => makeStatus(10, 'Initial frame') };
+      }
+      if (url === `/face/restoration/queue/${RUN_ID}/status`) {
+        const idx = Math.min(statusCalls, statusScript.length - 1);
+        statusCalls += 1;
+        return statusScript[idx]();
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  await h.flush();
+  h.winObj.dispatchEvent({ type: 'workbench:screen', detail: { screen: 'run' } });
+
+  await h.winObj.restorationInput.stageVideoCrops(
+    [{ file: new Blob(['a'], { type: 'image/png' }), captureId: 'c1', faceNumber: 1, frameIndex: 1, timestampSec: 1 }],
+    { token: 'tok', isCurrent: () => true }
+  );
+  await h.byId('basket-continue').dispatchEvent({ type: 'click' });
+  await h.byId('brush-form').dispatchEvent({ type: 'submit' });
+  await h.flush();
+
+  const pollCb = h.getIntervalByDelay(350);
+  assert.equal(typeof pollCb, 'function');
+  assert.equal(statusCalls, 1);
+  assert.match(h.byId('live-queue-summary').textContent, /Restoring 1 of 1/);
+
+  // Two consecutive polls with identical malformed JSON -> console.warn fires ONCE.
+  await pollCb();
+  await h.flush();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Live queue status poll failed:.*Invalid JSON in queue status/);
+  await pollCb();
+  await h.flush();
+  assert.equal(warnings.length, 1);
+  assert.equal(h.byId('live-queue-bar').classList.contains('hidden'), false);
+  assert.match(h.byId('live-queue-summary').textContent, /Restoring 1 of 1/);
+
+  // Distinct non-object JSON error -> console.warn fires for the new error message.
+  await pollCb();
+  await h.flush();
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[1], /Live queue status poll failed:.*Expected JSON object in queue status/);
+
+  // Valid snapshot recovers queue UI cleanly and resets deduplication.
+  await pollCb();
+  await h.flush();
+  assert.equal(h.byId('live-queue-bar').classList.contains('hidden'), false);
+  assert.match(h.byId('restoration-progress-stage').textContent, /Recovered frame/);
+  assert.ok(h.byId('restoration-progress-bar').value >= 75);
+
+  // Repeating the original malformed JSON error now warns again because recovery reset dedup state.
+  await pollCb();
+  await h.flush();
+  assert.equal(warnings.length, 3);
+  assert.match(warnings[2], /Live queue status poll failed:.*Invalid JSON in queue status/);
 });

@@ -7,7 +7,7 @@
     let videoBatch, videoRunMode, videoToken, pictureMode, selectedVideoId;
     let videoRetryBlocked = false;
     const liveQueue = typeof window.createLiveRestorationQueue === 'function' ? window.createLiveRestorationQueue(24) : null;
-    let basketBatchActive = false, livePollTimer = null, livePollInFlight = false;
+    let basketBatchActive = false, livePollTimer = null, livePollInFlight = false, lastLivePollWarnMsg = '';
     let selectedLiveItemId = null, compareSideBySideOpen = false;
     let basketCollapsed = false, liveQueueDrawerOpen = false, liveQueueFilter = 'all';
     let lastMissingFeatures = [];
@@ -443,8 +443,52 @@
     const begin = () => { busy = true; const token = ++operation; update(); return token; };
     const finish = token => { if (token === operation) { busy = false; update(); } };
     const current = (token, version) => token === operation && version === revision;
+    const PROGRESS_POLL_BASE_MS = 250;
+    const PROGRESS_POLL_MAX_BACKOFF_MS = 4000;
+    const readJsonStrict = async (response, label = 'response') => {
+        if (!response || typeof response.json !== 'function') {
+            throw new Error(`Invalid ${label} response.`);
+        }
+        let data;
+        try {
+            data = await response.json();
+        } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`Invalid JSON in ${label} (${detail}).`);
+        }
+        if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+            throw new Error(`Expected JSON object in ${label}.`);
+        }
+        return data;
+    };
+    const readOptionalErrorJson = async (response, label = 'error response') => {
+        if (!response || typeof response.json !== 'function') return {};
+        try {
+            const data = await response.json();
+            return data !== null && typeof data === 'object' && !Array.isArray(data) ? data : {};
+        } catch (err) {
+            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                console.warn(`Invalid JSON in ${label}:`, err instanceof Error ? err.message : String(err));
+            }
+            return {};
+        }
+    };
     let restorationProgressTimer = null;
-    let restorationProgressState = { startedAt: 0, shownPct: 0, serverPct: 0, serverLabel: '', batchIndex: 0, batchTotal: 1 };
+    let restorationProgressState = {
+        startedAt: 0,
+        shownPct: 0,
+        serverPct: 0,
+        serverLabel: '',
+        batchIndex: 0,
+        batchTotal: 1,
+        pollFailures: 0,
+        pollBackoffMs: PROGRESS_POLL_BASE_MS,
+        nextPollAt: 0,
+        pollInFlight: false,
+        stopped: true,
+        lastPollError: null,
+        lastLoggedError: null,
+    };
     const setRestorationProgressUI = (pct, stageText, detailText) => {
         const clamped = Math.max(0, Math.min(100, Math.round(pct)));
         const bar = byId('restoration-progress-bar');
@@ -459,6 +503,53 @@
         if (pctEl) pctEl.textContent = `${clamped}%`;
         if (detail && typeof detailText === 'string') detail.textContent = detailText;
     };
+    const renderRestorationProgressSnapshot = (state, elapsedSec) => {
+        const total = state.batchTotal;
+        const facePrefix = total > 1
+            ? `Face ${Math.min(total, state.batchIndex + 1)} of ${total} · `
+            : '';
+        const retryNotice = state.pollFailures >= 2 && state.lastPollError
+            ? ` · Retrying progress in ${(state.pollBackoffMs / 1000).toFixed(1)}s (${state.lastPollError})`
+            : '';
+        setRestorationProgressUI(
+            state.shownPct,
+            facePrefix + state.serverLabel,
+            `Local offline CPU · ${elapsedSec.toFixed(1)} s${retryNotice}`,
+        );
+    };
+    const recordProgressPollFailure = (activeState, message) => {
+        if (restorationProgressState !== activeState || activeState.stopped) return;
+        const msg = message || 'Progress poll failed';
+        activeState.pollFailures = (activeState.pollFailures || 0) + 1;
+        activeState.pollBackoffMs = Math.min(
+            PROGRESS_POLL_MAX_BACKOFF_MS,
+            PROGRESS_POLL_BASE_MS * (2 ** Math.min(activeState.pollFailures, 4)),
+        );
+        activeState.nextPollAt = Date.now() + activeState.pollBackoffMs;
+        activeState.lastPollError = msg;
+        if (activeState.lastLoggedError !== msg) {
+            activeState.lastLoggedError = msg;
+            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                console.warn('Restoration progress poll failed:', msg);
+            }
+        }
+        const elapsedSec = Math.max(0, (Date.now() - activeState.startedAt) / 1000);
+        renderRestorationProgressSnapshot(activeState, elapsedSec);
+    };
+    const updateRestorationProgressPct = (state, elapsedSec) => {
+        // Smooth forward glide between server milestones so CPU inference visibly progresses.
+        const floorPct = Math.max(6, state.serverPct);
+        const ceilingPct = floorPct >= 86 ? 96 : floorPct >= 52 ? 85 : floorPct >= 18 ? 50 : 28;
+        const targetItemPct = Math.min(
+            ceilingPct,
+            Math.max(floorPct, floorPct + (ceilingPct - floorPct) * (1 - Math.exp(-elapsedSec / 3.8))),
+        );
+        const total = state.batchTotal;
+        const overallPct = total > 1
+            ? ((state.batchIndex + targetItemPct / 100) / total) * 100
+            : targetItemPct;
+        state.shownPct = Math.max(state.shownPct, Math.min(97, overallPct));
+    };
     const updateRestorationBatchProgress = (completedCount, totalCount) => {
         restorationProgressState.batchIndex = Math.max(0, completedCount);
         restorationProgressState.batchTotal = Math.max(1, totalCount);
@@ -469,7 +560,16 @@
             clearInterval(restorationProgressTimer);
             restorationProgressTimer = null;
         }
-        if (completed) setRestorationProgressUI(100, 'Restoration complete', 'Ready to review');
+        restorationProgressState.stopped = true;
+        restorationProgressState.pollInFlight = false;
+        if (completed) {
+            restorationProgressState.pollFailures = 0;
+            restorationProgressState.pollBackoffMs = PROGRESS_POLL_BASE_MS;
+            restorationProgressState.nextPollAt = 0;
+            restorationProgressState.lastPollError = null;
+            restorationProgressState.lastLoggedError = null;
+            setRestorationProgressUI(100, 'Restoration complete', 'Ready to review');
+        }
     };
     const startRestorationProgress = (initialStage, totalCount = 1) => {
         stopRestorationProgress(false);
@@ -481,48 +581,73 @@
             serverLabel: initialStage || 'Preparing restoration…',
             batchIndex: 0,
             batchTotal: Math.max(1, totalCount),
+            pollFailures: 0,
+            pollBackoffMs: PROGRESS_POLL_BASE_MS,
+            nextPollAt: 0,
+            pollInFlight: false,
+            stopped: false,
+            lastPollError: null,
+            lastLoggedError: null,
         };
         const prefix = totalCount > 1 ? `Face 1 of ${totalCount} · ` : '';
         setRestorationProgressUI(6, prefix + restorationProgressState.serverLabel, 'Local offline CPU · 0.0 s');
         if (typeof setInterval !== 'function') return;
         const canPollServer = typeof window !== 'undefined' && /^https?:$/.test(String(window.location?.protocol || ''));
         restorationProgressTimer = setInterval(() => {
-            const elapsedSec = Math.max(0, (Date.now() - restorationProgressState.startedAt) / 1000);
-            if (canPollServer && typeof fetch === 'function') {
-                fetch(api + '/progress')
-                    .then(r => (r && r.ok ? r.json() : null))
-                    .then(info => {
-                        if (!info || !info.active) return;
-                        if (Number.isFinite(info.percent) && info.percent >= restorationProgressState.serverPct) {
-                            restorationProgressState.serverPct = Math.min(96, info.percent);
+            const activeState = restorationProgressState;
+            if (activeState.stopped) return;
+            const nowMs = Date.now();
+            const elapsedSec = Math.max(0, (nowMs - activeState.startedAt) / 1000);
+            if (
+                canPollServer
+                && typeof fetch === 'function'
+                && !activeState.pollInFlight
+                && nowMs >= activeState.nextPollAt
+            ) {
+                activeState.pollInFlight = true;
+                (async () => {
+                    try {
+                        const r = await fetch(api + '/progress');
+                        if (restorationProgressState !== activeState || activeState.stopped) return;
+                        if (!r || !r.ok) {
+                            const statusText = r && Number.isFinite(r.status) ? `HTTP ${r.status}` : 'Unavailable response';
+                            recordProgressPollFailure(activeState, `Progress poll failed (${statusText})`);
+                            return;
                         }
-                        if (typeof info.label === 'string' && info.label.trim()) {
-                            restorationProgressState.serverLabel = info.label.trim();
+                        const info = await readJsonStrict(r, '/progress');
+                        if (restorationProgressState !== activeState || activeState.stopped) return;
+                        const recovered = activeState.pollFailures > 0 || activeState.lastPollError !== null;
+                        activeState.pollFailures = 0;
+                        activeState.pollBackoffMs = PROGRESS_POLL_BASE_MS;
+                        activeState.nextPollAt = 0;
+                        activeState.lastPollError = null;
+                        activeState.lastLoggedError = null;
+                        if (info.active) {
+                            if (Number.isFinite(info.percent) && info.percent >= activeState.serverPct) {
+                                activeState.serverPct = Math.min(96, info.percent);
+                            }
+                            if (typeof info.label === 'string' && info.label.trim()) {
+                                activeState.serverLabel = info.label.trim();
+                            }
                         }
-                    })
-                    .catch(() => {});
+                        if (recovered || info.active) {
+                            const updateElapsed = Math.max(0, (Date.now() - activeState.startedAt) / 1000);
+                            updateRestorationProgressPct(activeState, updateElapsed);
+                            renderRestorationProgressSnapshot(activeState, updateElapsed);
+                        }
+                    } catch (err) {
+                        recordProgressPollFailure(
+                            activeState,
+                            err instanceof Error ? err.message : String(err || 'Progress poll failed'),
+                        );
+                    } finally {
+                        activeState.pollInFlight = false;
+                    }
+                })();
             }
-            // Smooth forward glide between server milestones so CPU inference visibly progresses.
-            const floorPct = Math.max(6, restorationProgressState.serverPct);
-            const ceilingPct = floorPct >= 86 ? 96 : floorPct >= 52 ? 85 : floorPct >= 18 ? 50 : 28;
-            const targetItemPct = Math.min(
-                ceilingPct,
-                Math.max(floorPct, floorPct + (ceilingPct - floorPct) * (1 - Math.exp(-elapsedSec / 3.8))),
-            );
-            const total = restorationProgressState.batchTotal;
-            const overallPct = total > 1
-                ? ((restorationProgressState.batchIndex + targetItemPct / 100) / total) * 100
-                : targetItemPct;
-            restorationProgressState.shownPct = Math.max(restorationProgressState.shownPct, Math.min(97, overallPct));
-            const facePrefix = total > 1
-                ? `Face ${Math.min(total, restorationProgressState.batchIndex + 1)} of ${total} · `
-                : '';
-            setRestorationProgressUI(
-                restorationProgressState.shownPct,
-                facePrefix + restorationProgressState.serverLabel,
-                `Local offline CPU · ${elapsedSec.toFixed(1)} s`,
-            );
-        }, 250);
+            updateRestorationProgressPct(activeState, elapsedSec);
+            renderRestorationProgressSnapshot(activeState, elapsedSec);
+        }, PROGRESS_POLL_BASE_MS);
     };
     const restorationLoading = (active, options = {}) => {
         if (videoBatch) {
@@ -1304,8 +1429,18 @@
             data.append('prep_strength', strength.toFixed(1));
             data.append('apply_periodic_filter', applyPeriodic ? 'true' : 'false');
             const response = await fetch(api + '/prep-preview', { method: 'POST', body: data, headers });
-            if (!response || !response.ok) return;
-            const payload = await response.json().catch(() => null);
+            if (!response || !response.ok) {
+                if (seq === prepPreviewSeq && automatic()) {
+                    prepPreviewState = null;
+                    renderStep2Prefilter();
+                    if (sumEl) {
+                        sumEl.textContent = 'Prepared preview unavailable.';
+                        sumEl.classList.remove('hidden');
+                    }
+                }
+                return;
+            }
+            const payload = await readJsonStrict(response, '/prep-preview');
             if (seq !== prepPreviewSeq || !automatic()) return;
             if (payload && typeof payload.prepared_preview === 'string' && payload.prepared_preview.startsWith('data:image/png;base64,')) {
                 prepPreviewState = {
@@ -1328,8 +1463,18 @@
                 prepPreviewState = null;
             }
             renderStep2Prefilter();
-        } catch {
-            // Graceful fallback: leave existing preview untouched if /prep-preview is unavailable.
+        } catch (err) {
+            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                console.warn('Step 2 prepared preview failed:', err instanceof Error ? err.message : String(err));
+            }
+            if (seq === prepPreviewSeq && automatic()) {
+                prepPreviewState = null;
+                renderStep2Prefilter();
+                if (sumEl) {
+                    sumEl.textContent = 'Prepared preview unavailable.';
+                    sumEl.classList.remove('hidden');
+                }
+            }
         }
     };
     const runStep2PrefilterCheck = async () => {
@@ -1374,7 +1519,7 @@
             }
             const response = await fetch(api + '/prefilter-preview', { method: 'POST', body: data, headers });
             if (response && response.ok) {
-                const payload = await response.json().catch(() => null);
+                const payload = await readJsonStrict(response, '/prefilter-preview');
                 if (seq !== prefilterSeq || !automatic()) return;
                 if (payload && payload.detected === true && typeof payload.filtered_preview === 'string') {
                     prefilterState = {
@@ -1396,9 +1541,15 @@
             }
             renderStep2Prefilter();
             void runStep2PrepPreview();
-        } catch {
-            // Silent graceful degradation: still attempt live prepared preview.
-            if (seq === prefilterSeq && automatic()) void runStep2PrepPreview();
+        } catch (err) {
+            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                console.warn('Step 2 prefilter check failed:', err instanceof Error ? err.message : String(err));
+            }
+            if (seq === prefilterSeq && automatic()) {
+                prefilterState = null;
+                renderStep2Prefilter();
+                void runStep2PrepPreview();
+            }
         }
     };
     const addFilterVariantBtn = byId('step2-add-filter-variant');
@@ -1685,8 +1836,8 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
         });
-        const payload = await response.json().catch(() => ({}));
-        if (!response.ok) {
+        if (!response || !response.ok) {
+            const payload = await readOptionalErrorJson(response, '/queue/enqueue');
             if (typeof payload.detail === 'string' && payload.detail.trim()) {
                 throw new Error(payload.detail);
             }
@@ -1714,7 +1865,7 @@
             }
             throw new Error('Could not enqueue selected faces.');
         }
-        return payload;
+        return await readJsonStrict(response, '/queue/enqueue');
     };
 
     const renderStagedBasket = () => {
@@ -1929,12 +2080,14 @@
                         rm.addEventListener('click', async () => {
                             try {
                                 const resp = await fetch(`${api}/queue/${snap.runId}/items/${item.item_id}`, { method: 'DELETE' });
-                                const updated = await resp.json().catch(() => null);
-                                if (resp.ok && updated) {
-                                    liveQueue.syncFromServer(updated);
-                                    renderLiveQueueBar();
-                                    renderLiveQueueResultUI();
+                                if (!resp || !resp.ok) {
+                                    const errPayload = await readOptionalErrorJson(resp, 'remove queued item');
+                                    throw new Error(typeof errPayload.detail === 'string' && errPayload.detail.trim() ? errPayload.detail : 'Could not remove queued item.');
                                 }
+                                const updated = await readJsonStrict(resp, 'remove queued item');
+                                liveQueue.syncFromServer(updated);
+                                renderLiveQueueBar();
+                                renderLiveQueueResultUI();
                             } catch (err) {
                                 error(err?.message || 'Could not remove queued item.');
                             }
@@ -2132,15 +2285,17 @@
                 rmBtn.addEventListener('click', async () => {
                     try {
                         const resp = await fetch(`${api}/queue/${snap.runId}/items/${item.item_id}`, { method: 'DELETE' });
-                        const updated = await resp.json().catch(() => null);
-                        if (resp.ok && updated) {
-                            liveQueue.syncFromServer(updated);
-                            renderLiveQueueBar();
-                            renderLiveQueueResultUI();
-                            await fetchCompletedLiveItems(liveQueue.snapshot);
-                            renderLiveQueueBar();
-                            renderLiveQueueResultUI();
+                        if (!resp || !resp.ok) {
+                            const errPayload = await readOptionalErrorJson(resp, 'remove queued item');
+                            throw new Error(typeof errPayload.detail === 'string' && errPayload.detail.trim() ? errPayload.detail : 'Could not remove queued item.');
                         }
+                        const updated = await readJsonStrict(resp, 'remove queued item');
+                        liveQueue.syncFromServer(updated);
+                        renderLiveQueueBar();
+                        renderLiveQueueResultUI();
+                        await fetchCompletedLiveItems(liveQueue.snapshot);
+                        renderLiveQueueBar();
+                        renderLiveQueueResultUI();
                     } catch (err) {
                         error(err?.message || 'Could not remove queued item.');
                     }
@@ -2185,8 +2340,8 @@
             try {
                 const resp = await fetch(`${api}/queue/${snap.runId}/items/${item.item_id}`, { cache: 'no-store' });
                 if (!resp.ok) continue;
-                const payload = await resp.json().catch(() => null);
-                if (payload && payload.result) {
+                const payload = await readJsonStrict(resp, `queue item ${item.item_id}`);
+                if (payload.result) {
                     liveQueue.setItemResult(item.item_id, payload.result);
                     const queueOrigFile = dataUrlToPngFile(payload.result.original_input, `${item.item_id}-original.png`);
                     if (!selectedLiveItemId) {
@@ -2201,6 +2356,10 @@
                     renderLiveQueueBar();
                     renderLiveQueueResultUI();
                 }
+            } catch (err) {
+                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                    console.warn(`Invalid queue item response (${item.item_id}):`, err instanceof Error ? err.message : String(err));
+                }
             } finally {
                 fetchingLiveItems.delete(item.item_id);
             }
@@ -2213,9 +2372,9 @@
         try {
             const resp = await fetch(`${api}/queue/${liveQueue.runId}/status`, { cache: 'no-store' });
             if (!resp.ok) return;
-            const serverSnap = await resp.json().catch(() => null);
-            if (!serverSnap) return;
+            const serverSnap = await readJsonStrict(resp, 'queue status');
             liveQueue.syncFromServer(serverSnap);
+            lastLivePollWarnMsg = '';
             const snap = liveQueue.snapshot;
             renderLiveQueueBar();
             renderLiveQueueResultUI();
@@ -2253,8 +2412,14 @@
                     error(errItem?.error || 'Queued restoration failed.');
                 }
             }
-        } catch {
-            // Keep polling gracefully on transient hiccups.
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err || 'Queue status poll failed');
+            if (msg !== lastLivePollWarnMsg) {
+                lastLivePollWarnMsg = msg;
+                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                    console.warn('Live queue status poll failed:', msg);
+                }
+            }
         } finally {
             livePollInFlight = false;
         }
@@ -2262,6 +2427,7 @@
 
     const startLiveQueuePolling = () => {
         stopLiveQueuePolling();
+        lastLivePollWarnMsg = '';
         if (typeof setInterval === 'function') {
             livePollTimer = setInterval(pollLiveQueueOnce, 350);
         }
@@ -2530,16 +2696,18 @@
             if (!liveQueue || !liveQueue.runId) return;
             try {
                 const resp = await fetch(`${api}/queue/${liveQueue.runId}/cancel-pending`, { method: 'POST' });
-                const updated = await resp.json().catch(() => null);
-                if (resp.ok && updated) {
-                    liveQueue.syncFromServer(updated);
-                    renderLiveQueueBar();
-                    renderLiveQueueResultUI();
-                    await fetchCompletedLiveItems(liveQueue.snapshot);
-                    renderLiveQueueBar();
-                    renderLiveQueueResultUI();
-                    progress('Cancelled queued items. Active job and completed results are preserved.');
+                if (!resp || !resp.ok) {
+                    const errPayload = await readOptionalErrorJson(resp, 'cancel queued items');
+                    throw new Error(typeof errPayload.detail === 'string' && errPayload.detail.trim() ? errPayload.detail : 'Could not cancel queued items.');
                 }
+                const updated = await readJsonStrict(resp, 'cancel queued items');
+                liveQueue.syncFromServer(updated);
+                renderLiveQueueBar();
+                renderLiveQueueResultUI();
+                await fetchCompletedLiveItems(liveQueue.snapshot);
+                renderLiveQueueBar();
+                renderLiveQueueResultUI();
+                progress('Cancelled queued items. Active job and completed results are preserved.');
             } catch (err) {
                 error(err?.message || 'Could not cancel queued items.');
             }
@@ -3454,19 +3622,26 @@
             setUpdateStatus('Checking...');
             try {
                 const response = await fetch('/app/update/check', { method: 'POST' });
-                const payload = await response.json().catch(() => ({}));
-                if (!response.ok) {
-                    throw new Error(payload.detail || 'Could not check for updates.');
+                if (!response || !response.ok) {
+                    const errPayload = await readOptionalErrorJson(response, '/app/update/check');
+                    throw new Error(errPayload.detail || 'Could not check for updates.');
                 }
+                const payload = await readJsonStrict(response, '/app/update/check');
                 if (payload.status === 'update_available' || payload.update_available === true) {
                     const latest = payload.latest_version || '';
                     setUpdateStatus(`Update available (${latest})`);
                     if (appUpdatePromptText) appUpdatePromptText.textContent = `Update ${latest} available`;
                     if (appUpdatePrompt) appUpdatePrompt.classList.remove('hidden');
                     if (appInstallUpdate) appInstallUpdate.disabled = false;
-                } else {
+                } else if (
+                    payload.status === 'up_to_date'
+                    || payload.update_available === false
+                    || (typeof payload.message === 'string' && payload.message.trim())
+                ) {
                     setUpdateStatus(payload.message || 'Up to date');
                     if (appUpdatePrompt) appUpdatePrompt.classList.add('hidden');
+                } else {
+                    throw new Error('Unexpected response from update check.');
                 }
             } catch (err) {
                 setUpdateStatus(err?.message || 'Update check failed.', true);
@@ -3486,28 +3661,34 @@
             if (appUpdatePromptText) appUpdatePromptText.textContent = 'Installing update and restarting...';
             try {
                 const response = await fetch('/app/update/install', { method: 'POST' });
-                const payload = await response.json().catch(() => ({}));
-                if (!response.ok) {
-                    throw new Error(payload.detail || 'Update installation failed.');
+                if (!response || !response.ok) {
+                    const errPayload = await readOptionalErrorJson(response, '/app/update/install');
+                    throw new Error(errPayload.detail || 'Update installation failed.');
                 }
-                const targetVersion = payload.target_version || '';
+                const payload = await readJsonStrict(response, '/app/update/install');
+                const targetVersion = typeof payload.target_version === 'string' ? payload.target_version.trim() : '';
                 const deadline = Date.now() + 90000;
                 const pollVersion = async () => {
                     while (Date.now() < deadline) {
                         try {
                             const versionResp = await fetch('/app/version', { cache: 'no-store' });
-                            if (versionResp.ok) {
-                                const versionData = await versionResp.json().catch(() => ({}));
-                                if (!targetVersion || versionData.version === targetVersion) {
+                            if (versionResp && versionResp.ok) {
+                                const versionData = await readJsonStrict(versionResp, '/app/version');
+                                const version = typeof versionData.version === 'string' ? versionData.version.trim() : '';
+                                if (version && (!targetVersion || version === targetVersion)) {
                                     if (appUpdatePrompt) appUpdatePrompt.classList.add('hidden');
-                                    setUpdateStatus(`Up to date (${versionData.version || targetVersion})`);
+                                    setUpdateStatus(`Up to date (${version})`);
                                     if (typeof window.location?.reload === 'function') {
                                         window.location.reload();
                                     }
                                     return;
                                 }
                             }
-                        } catch {
+                        } catch (err) {
+                            const msg = err instanceof Error ? err.message : String(err || '');
+                            if (/Invalid JSON|Expected JSON object/i.test(msg) && typeof console !== 'undefined' && typeof console.warn === 'function') {
+                                console.warn('Update reconnect received invalid version response:', msg);
+                            }
                             // Server may be restarting; keep polling until deadline.
                         }
                         await new Promise(resolve => setTimeout(resolve, 1000));

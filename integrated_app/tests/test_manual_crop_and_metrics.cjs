@@ -1409,6 +1409,7 @@ test('preparationSummary renders explicit copy for degraded_patch_conditioning s
       'Auto smoothed a suspected fine-grain degraded face patch before restoration.',
     ],
   ];
+  assert.equal(cases.length, 3);
   for (const [basis, expected] of cases) {
     const out = preparationSummary({
       automatic_preparation: {
@@ -1429,7 +1430,7 @@ test('preparationSummary renders explicit copy for degraded_patch_conditioning s
     assert.match(outSurr, /surround-matched sharp surroundings/i);
   }
 
-  for (const route of [
+  const uniformRoutes = [
     'picture_region_gaussian',
     'frame_region_gaussian',
     'face_gaussian',
@@ -1440,7 +1441,9 @@ test('preparationSummary renders explicit copy for degraded_patch_conditioning s
     'mosaic_regions_coordinated',
     'scanline_mosaic_coordinated',
     'jpeg_mosaic_coordinated',
-  ]) {
+  ];
+  assert.equal(uniformRoutes.length, 10);
+  for (const route of uniformRoutes) {
     const outUnif = preparationSummary({
       automatic_preparation: {
         route,

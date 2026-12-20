@@ -805,8 +805,19 @@ def _hf_deficit_stats(source, face, *, exclude_mask=None):
         lap_s1 = laplace(gaussian_filter(luma, sigma=1.0))
         eye_s1_lap_var = float(np.var(lap_s1[eye_band]))
         eye_s1_p90 = float(np.percentile(np.abs(lap_s1[eye_band]), 90))
+        # Eye band is only "structurally sharp" relative to surroundings when it is not
+        # severely softer than a high-HF exterior across the whole head (prevents uniformly
+        # blurred oval heads inside sharp/lineart surroundings from tripping sharp_eye_band,
+        # while still protecting crisp eyes above a smooth lower-face KN95/surgical mask).
+        eye_severely_softer_than_ext = (
+            ext_lap_var >= 200.0
+            and eye_lap_var <= 0.40 * ext_lap_var
+            and eye_p90_hf <= 0.62 * max(1.0, ext_p90_hf)
+            and eye_lap_var < 1.65 * max(1.0, core_lap_var)
+        )
         sharp_eye_band = (
-            eye_lap_var >= 25.0
+            not eye_severely_softer_than_ext
+            and eye_lap_var >= 25.0
             and eye_s1_lap_var >= 10.0
             and eye_s1_p90 >= 4.5
         )

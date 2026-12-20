@@ -666,6 +666,130 @@ class Phase1VNextUnitTests(unittest.TestCase):
         self.assertLess(best_r, 8.5)
         self.assertGreaterEqual(v34_probe._sharpness_256(best_img), 0.50)
 
+    def test_v34_closed_loop_mosaic_sigma_exact_trigger_bounds(self):
+        from implementation import v34_probe
+
+        crop = np.full((128, 128, 3), 120, dtype=np.uint8)
+        cases = (
+            # (label, base_sharp, raw_exp, base_exp, expect_triggered)
+            ('sharp_below_050_triggers', 0.49, 0.10, 0.10, True),
+            ('sharp_above_050_low_exp_skips', 0.51, 0.10, 0.10, False),
+            ('exposure_drift_triggers', 0.69, 0.38, 0.61, True),
+            ('sharp_above_070_skips_despite_exp', 0.71, 0.38, 0.61, False),
+            ('base_exp_below_060_skips', 0.69, 0.38, 0.59, False),
+            ('exp_delta_not_over_020_skips', 0.69, 0.42, 0.61, False),
+        )
+        for label, base_sharp, raw_exp, base_exp, expect_triggered in cases:
+            with self.subTest(case=label):
+                calls = []
+
+                def fake_batch(imgs, _raw_exp=raw_exp, _base_exp=base_exp):
+                    calls.append(len(imgs))
+                    if len(imgs) == 2:
+                        return [
+                            {'exposure': _raw_exp, 'blur': 0.80, 'noise': 0.0, 'codec_lr': 0.10},
+                            {'exposure': _base_exp, 'blur': 0.90, 'noise': 0.0, 'codec_lr': 0.10},
+                        ]
+                    return [
+                        {'exposure': 0.20, 'blur': 0.88, 'noise': 0.0, 'codec_lr': 0.10}
+                        for _ in imgs
+                    ]
+
+                with (
+                    patch.object(v34_probe, '_sharpness_256', return_value=base_sharp),
+                    patch.object(v34_probe, '_block_residual_score', return_value=0.0),
+                ):
+                    _, _, rep = v34_probe.choose_closed_loop_mosaic_sigma(
+                        crop,
+                        8.0,
+                        detected_period=12.0,
+                        apply_fn=lambda img, _sig: img,
+                        probe_batch_fn=fake_batch,
+                    )
+                if expect_triggered:
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn(rep['reason'], ('closed_loop_v34_sigma_sweep', 'baseline_optimal'))
+                else:
+                    self.assertEqual(len(calls), 1)
+                    self.assertFalse(rep['refined'])
+                    self.assertEqual(rep['reason'], 'baseline_within_bounds')
+
+    def test_eye_severely_softer_than_ext_vs_crisp_eyes_with_lower_face_mask(self):
+        size = 320
+        yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+        # Sharp non-periodic high-frequency exterior (organic lineart + fine grain) with ext_lap_var >> 200
+        # and no regular pixelation grid.
+        rng = np.random.default_rng(1337)
+        ext = np.clip(200.0 + rng.normal(0.0, 38.0, (size, size, 3)), 0.0, 255.0).astype(np.float32)
+        curve_a = np.abs(np.sin(xx / 11.0 + 0.7 * np.cos(yy / 17.0))) < 0.14
+        curve_b = np.abs(np.sin((xx * 0.8 - yy * 0.6) / 9.5 + np.sin(xx / 23.0))) < 0.14
+        ext[curve_a | curve_b] = 18.0
+
+        face = [100, 90, 120, 140]
+        fx, fy, fw, fh = face
+        cx, cy = fx + fw / 2.0, fy + fh / 2.0
+        oval = ((xx - cx) / (fw * 0.48)) ** 2 + ((yy - cy) / (fh * 0.48)) ** 2 <= 1.0
+        skin = np.stack([
+            195.0 - 20.0 * np.hypot((xx - cx) / fw, (yy - cy) / fh),
+            154.0 - 16.0 * np.hypot((xx - cx) / fw, (yy - cy) / fh),
+            130.0 - 14.0 * np.hypot((xx - cx) / fw, (yy - cy) / fh),
+        ], axis=-1)
+
+        # Build crisp facial features inside the oval (eyes, brows, glasses frames, mouth).
+        base_face = ext.copy()
+        base_face[oval] = skin[oval]
+        base_face[fy + 26:fy + 33, fx + 18:fx + 52] = [25, 22, 24]
+        base_face[fy + 26:fy + 33, fx + 68:fx + 102] = [25, 22, 24]
+        base_face[fy + 38:fy + 58, fx + 20:fx + 50] = [18, 18, 22]
+        base_face[fy + 38:fy + 58, fx + 70:fx + 100] = [18, 18, 22]
+        base_face[fy + 42:fy + 54, fx + 24:fx + 46] = [235, 232, 228]
+        base_face[fy + 42:fy + 54, fx + 74:fx + 96] = [235, 232, 228]
+        base_face[fy + 44:fy + 52, fx + 31:fx + 39] = [18, 18, 22]
+        base_face[fy + 44:fy + 52, fx + 81:fx + 89] = [18, 18, 22]
+        base_face[fy + 96:fy + 108, fx + 34:fx + 86] = [110, 45, 48]
+
+        v34_blur = {'blur': 0.94, 'p_clean': 0.0, 'exposure': 0.22, 'noise': 0.01, 'codec_lr': 0.14}
+
+        # (a) Positive case: uniformly blurred oval head/eyes inside sharp exterior overrides sharp_eye_band.
+        blurred_all = np.asarray(
+            Image.fromarray(np.clip(np.rint(base_face), 0, 255).astype(np.uint8)).filter(
+                ImageFilter.GaussianBlur(1.9)
+            )
+        )
+        soft_head = np.clip(np.rint(base_face), 0, 255).astype(np.uint8)
+        soft_head[oval] = blurred_all[oval]
+
+        hf_soft = automatic._hf_deficit_stats(soft_head, face)
+        self.assertIsNotNone(hf_soft)
+        self.assertGreaterEqual(hf_soft['ext_lap_var'], 200.0)
+        self.assertLessEqual(hf_soft['eye_lap_var'], 0.40 * hf_soft['ext_lap_var'])
+        self.assertLessEqual(hf_soft['eye_p90_hf'], 0.62 * max(1.0, hf_soft['ext_p90_hf']))
+        self.assertLess(hf_soft['eye_lap_var'], 1.65 * max(1.0, hf_soft['core_lap_var']))
+        # Standalone eye sharpness floors stay met, proving eye_severely_softer_than_ext drove the override.
+        self.assertGreaterEqual(hf_soft['eye_lap_var'], 25.0)
+        self.assertGreaterEqual(hf_soft['eye_s1_lap_var'], 10.0)
+        self.assertGreaterEqual(hf_soft['eye_s1_p90'], 4.5)
+        self.assertFalse(hf_soft['sharp_eye_band'])
+
+        dec_soft = automatic.decide(soft_head, face, v34_probe=v34_blur)
+        self.assertEqual(dec_soft['route'], 'protect_auto')
+        self.assertTrue(dec_soft.get('v34_blur_fallback'))
+        self.assertEqual(dec_soft['reason'], 'v34_confirmed_localized_face_blur')
+
+        # (b) Negative/preservation case: crisp eyes above a flat lower-face KN95/surgical mask stay direct.
+        masked = np.clip(np.rint(base_face), 0, 255).astype(np.uint8)
+        mask_region = oval & (yy >= fy + fh * 0.54)
+        masked[mask_region] = [214, 224, 232]
+
+        hf_masked = automatic._hf_deficit_stats(masked, face)
+        self.assertIsNotNone(hf_masked)
+        self.assertGreaterEqual(hf_masked['ext_lap_var'], 200.0)
+        self.assertGreaterEqual(hf_masked['eye_lap_var'], 1.65 * max(1.0, hf_masked['core_lap_var']))
+        self.assertTrue(hf_masked['sharp_eye_band'])
+
+        dec_masked = automatic.decide(masked, face, v34_probe=v34_blur)
+        self.assertEqual(dec_masked['route'], 'direct')
+
     def test_blur_04_v34_privacy_blur_fallback_catches_localized_blur_and_skips_clean_controls(self):
         from pathlib import Path
         from PIL import ImageOps
