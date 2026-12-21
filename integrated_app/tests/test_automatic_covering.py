@@ -1498,5 +1498,464 @@ class V31DarkShadowAndMaskedGateTests(unittest.TestCase):
             mod._parse_xml_safe(b"x" * (mod.MAX_XML_BYTES + 1))
 
 
+class V038MaxClarityCoveringTests(unittest.TestCase):
+    def setUp(self):
+        from implementation import fiqa_scorer
+        fiqa_scorer.reset_fiqa_cache()
+        self.addCleanup(fiqa_scorer.reset_fiqa_cache)
+
+    def test_v038_masked_05_recovery_and_hysteresis_seg14_seg18_gates(self):
+        # 1) Real masked_05 regression gate (>= 1,500 px detected) when fixture ZIP is present.
+        repo_root = Path(__file__).resolve().parents[2]
+        m5_zip = repo_root / "scratch" / "cctv-browser-eval" / "outputs" / "masked_05_restoration.zip"
+        if m5_zip.is_file():
+            from implementation import covering_detector as cd
+            with zipfile.ZipFile(m5_zip) as zf:
+                names = set(zf.namelist())
+                res_name = "full-background-result.png" if "full-background-result.png" in names else "result.png"
+                with Image.open(io.BytesIO(zf.read(res_name))) as im:
+                    rgb_m5 = np.asarray(im.convert("RGB"))
+                with Image.open(io.BytesIO(zf.read("original-native.png"))) as im:
+                    orig_m5 = np.asarray(im.convert("RGB"))
+            _, obs_m5, _, _ = restoration_runtime.prepare_crop(orig_m5)
+            prob_m5 = cd.predict_in_process_v2(rgb_m5)
+            if prob_m5 is not None:
+                _, base_m5, _ = cd.proposal_from_probability(prob_m5, obs_m5)
+                mask_m5, meta_m5 = ac.detect_face_covering(rgb_m5, prob_m5, base_m5, obs_m5, learned_v2=True)
+                self.assertGreaterEqual(int((mask_m5 > 0).sum()), 1500)
+                self.assertEqual(meta_m5["auto_detected_pixels"], int((mask_m5 > 0).sum()))
+                self.assertTrue(set(np.unique(mask_m5).tolist()).issubset({0, 255}))
+                self.assertFalse(mask_m5[~obs_m5].any())
+
+        # 2) Synthetic hysteresis seed growth + relaxed 0.48 CC mean gate in lower occluded face.
+        rgb, seg_base, _, px_base, obs = _synthetic_valid_face_setup()
+        gaiter_core = ac._INNER_FACE & (ac._YY >= 145) & (ac._YY < 185) & (ac._XX >= 92) & (ac._XX < 164)
+        gaiter_skirt = ac._INNER_FACE & (ac._YY >= 185) & (ac._YY < 208) & (ac._XX >= 92) & (ac._XX < 164)
+        rgb_g = rgb.copy()
+        rgb_g[gaiter_core | gaiter_skirt] = (24, 24, 28)
+        seg_g = seg_base.copy()
+        seg_g[np.isin(seg_g, (11, 12, 13))] = 1  # lips occluded (lips_px == 0)
+        seg_g[gaiter_skirt] = 14  # BiSeNet chin-gaiter mislabeled as neck inside _INNER_FACE & y < 205
+        px_g = px_base.copy()
+        px_g[gaiter_core | gaiter_skirt] = np.float32(0.18)
+        bprob_g = _make_bprob_from_seg(seg_g)
+
+        prob_g = np.zeros((256, 256), dtype=np.float32)
+        prob_g[gaiter_core] = np.float32(0.51)   # mean 0.51: below legacy 0.58, passes relaxed 0.48!
+        prob_g[gaiter_skirt] = np.float32(0.36)  # connected prob >= 0.32 hysteresis growth!
+        base_g = np.zeros((256, 256), dtype=np.uint8)
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_g, px_g)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask_g, meta_g = ac.detect_face_covering(rgb_g, prob_g, base_g, obs, learned_v2=True)
+        self.assertIn("learned_v2", meta_g["families_triggered"])
+        self.assertGreaterEqual(float((mask_g[gaiter_core] > 0).mean()), 0.85)
+        # Connected skirt inside y < 205 (seg==14) is rescued by hysteresis + narrowed hard_exterior_v2!
+        skirt_inner = gaiter_skirt & (ac._YY < 205)
+        self.assertGreaterEqual(float((mask_g[skirt_inner] > 0).mean()), 0.50)
+
+        # Negative control: identical prob=0.51 on a clean face with visible lips MUST stay 0 px!
+        prob_clean = np.zeros((256, 256), dtype=np.float32)
+        prob_clean[gaiter_core] = np.float32(0.51)
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_base), px_base)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask_clean, _ = ac.detect_face_covering(rgb, prob_clean, base_g, obs, learned_v2=True)
+        self.assertEqual(int((mask_clean > 0).sum()), 0)
+
+        # 3) Narrowed seg18_shadow_rejected: dark non-skin lower gaiter (y >= 125, prob >= 0.45, px < 0.35)
+        # survives even when attached to an upper warm-skin shadow blob, while upper warm-skin shadow is rejected.
+        rgb_s18 = np.full((256, 256, 3), (45, 50, 58), dtype=np.uint8)
+        seg_s18 = np.full((256, 256), 17, dtype=np.int64)
+        px_s18 = np.full((256, 256), np.float32(0.08), dtype=np.float32)
+        lit_band = (ac._YY >= 92) & (ac._YY < 124) & (ac._XX >= 92) & (ac._XX < 164)
+        rgb_s18[lit_band] = (205, 162, 136)
+        seg_s18[lit_band] = 1
+        px_s18[lit_band] = np.float32(0.80)
+        upper_shadow = ac._INNER_FACE & (ac._YY >= 70) & (ac._YY < 125) & (~lit_band)
+        rgb_s18[upper_shadow] = (128, 92, 74)  # warm shaded skin
+        seg_s18[upper_shadow] = 18
+        dark_gaiter = ac._INNER_FACE & (ac._YY >= 128) & (ac._YY < 206) & (ac._XX >= 80) & (ac._XX < 176)
+        rgb_s18[dark_gaiter] = (20, 20, 24)    # dark non-skin cloth gaiter
+        seg_s18[dark_gaiter] = 18
+        bprob_s18 = _make_bprob_from_seg(seg_s18)
+        prob_s18 = np.zeros((256, 256), dtype=np.float32)
+        prob_s18[upper_shadow | dark_gaiter] = np.float32(0.82)
+        base_s18 = (prob_s18 >= np.float32(0.50)).astype(np.uint8) * 255
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_s18, px_s18)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask_s18, _ = ac.detect_face_covering(rgb_s18, prob_s18, base_s18, obs, learned_v2=True)
+        self.assertGreaterEqual(float((mask_s18[dark_gaiter] > 0).mean()), 0.70)
+        self.assertLess(float((mask_s18[upper_shadow] > 0).mean()), 0.15)
+
+    def test_v038_zero_fp_across_37_clean_faces(self):
+        from implementation import covering_detector as cd
+
+        ti_dir = _test_images_dir()
+        review_zips = sorted((ti_dir / "review files").glob("*.zip"))
+        clean_13 = (
+            sorted(ti_dir.glob("face * - default.jpg"))
+            + [ti_dir / f"synthetic_data_{i}.png" for i in (1, 2, 3, 4, 5, 7, 8, 9) if (ti_dir / f"synthetic_data_{i}.png").is_file()]
+        )
+        ctrl_4 = sorted((ti_dir / "internet_samples" / "covering").glob("control_*.jpg"))
+        if not review_zips or not ctrl_4:
+            self.skipTest("37-face clean control corpus not fully present")
+
+        # Verify detector is loadable in this layout before running full corpus
+        probe_rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        if cd.predict_in_process_v2(probe_rgb) is None:
+            self.skipTest("Frozen covering detector checkpoint unavailable")
+
+        fps: list[str] = []
+        pre_fps: list[str] = []
+        total_checked = 0
+
+        for zp in review_zips:
+            with zipfile.ZipFile(zp) as zf:
+                names = set(zf.namelist())
+                res_name = "full-background-result.png" if "full-background-result.png" in names else "result.png"
+                with Image.open(io.BytesIO(zf.read(res_name))) as im:
+                    rgb = np.asarray(im.convert("RGB"))
+                with Image.open(io.BytesIO(zf.read("original-native.png"))) as im:
+                    nat = np.asarray(im.convert("RGB"))
+            _, obs, _, _ = restoration_runtime.prepare_crop(nat)
+            prob = cd.predict_in_process_v2(rgb)
+            _, base_prop, _ = cd.proposal_from_probability(prob, obs)
+            mask, _ = ac.detect_face_covering(rgb, prob, base_prop, obs, learned_v2=True)
+            total_checked += 1
+            if int((mask > 0).sum()) > 0:
+                fps.append(f"review:{zp.name}:{int((mask > 0).sum())}")
+            ex = ac.prescreen_covering_exclude_mask(rgb, obs)
+            if ex is not None:
+                pre_fps.append(f"review:{zp.name}:{int(ex.sum())}")
+
+        for grp, paths in (("clean13", clean_13), ("ctrl4", ctrl_4)):
+            for p in paths:
+                with Image.open(p) as im:
+                    nat = np.asarray(im.convert("RGB"))
+                rgb, obs, _, _ = restoration_runtime.prepare_crop(nat)
+                prob = cd.predict_in_process_v2(rgb)
+                _, base_prop, _ = cd.proposal_from_probability(prob, obs)
+                mask, _ = ac.detect_face_covering(rgb, prob, base_prop, obs, learned_v2=True)
+                total_checked += 1
+                if int((mask > 0).sum()) > 0:
+                    fps.append(f"{grp}:{p.name}:{int((mask > 0).sum())}")
+                ex = ac.prescreen_covering_exclude_mask(rgb, obs)
+                if ex is not None:
+                    pre_fps.append(f"{grp}:{p.name}:{int(ex.sum())}")
+
+        self.assertGreaterEqual(total_checked, 37)
+        self.assertEqual(fps, [])
+        self.assertEqual(pre_fps, [])
+
+    def test_v038_thin_rim_collar_absorbs_nonskin_strap_and_zero_px_on_clean_skin(self):
+        rgb, seg, bprob, px, obs = _synthetic_valid_face_setup()
+        # Base lower-face mask (y=144..204, x=84..172)
+        base_m = np.zeros((256, 256), dtype=bool)
+        base_m[144:204, 84:172] = True
+
+        # Paint a 3px blue surgical rim / ear-strap strictly inside the 4px outer collar on the RIGHT (x=172..175)
+        strap_zone = (ac._YY >= 150) & (ac._YY < 190) & (ac._XX >= 172) & (ac._XX < 175)
+        rgb_rim = rgb.copy()
+        rgb_rim[base_m] = (30, 125, 220)
+        rgb_rim[strap_zone] = (30, 125, 220)
+
+        # Clean skin collar on the LEFT (x=81..84) stays untouched warm skin!
+        clean_left_collar = (ac._YY >= 150) & (ac._YY < 190) & (ac._XX >= 81) & (ac._XX < 84)
+
+        lab = cv2.cvtColor(rgb_rim, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb = cv2.cvtColor(rgb_rim, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        skin = ac._skin_mask(lab, ycrcb)
+        prob = np.zeros((256, 256), dtype=np.float32)
+        prob[base_m] = np.float32(0.90)
+        prob[strap_zone] = np.float32(0.32)         # >= 0.25 with non-skin dE_ab >= 16 -> ABSORB!
+        prob[clean_left_collar] = np.float32(0.45)  # >= 0.25 BUT clean skin (dE_ab < 16) -> 0 px!
+
+        refined, actions = ac._refine_mask_p3(
+            base_m, obs, bprob, seg, px, skin, pts106=None, hull_clip=None, probability=prob, lab=lab
+        )
+        self.assertTrue(any(a.startswith("thin_rim_collar(+") for a in actions))
+        self.assertGreaterEqual(float(refined[strap_zone].mean()), 0.95)
+        self.assertEqual(int(refined[clean_left_collar].sum()), 0)
+        # Eye pixels stay strictly protected (0 px)
+        self.assertEqual(int((refined & np.isin(seg, (4, 5))).sum()), 0)
+
+    def test_v038_evaluate_completion_quality_non_circular_metrics_and_warnings(self):
+        from implementation import fiqa_scorer
+
+        rgb, seg, bprob, px, obs = _synthetic_valid_face_setup()
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[140:200, 88:168] = 255
+
+        # 1) Clean seamless completion: exact 5 factors keys + non-circular metrics populated.
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None), \
+             patch.object(fiqa_scorer, "score_face_crop_fiqa", return_value=0.8123):
+            q_clean = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertIsNotNone(q_clean)
+        self.assertEqual(set(q_clean["factors"]), {"occluder_clear", "anatomy", "symmetry", "seam", "texture"})
+        self.assertEqual(q_clean["fiqa_score"], 0.8123)
+        self.assertIsNotNone(q_clean["seam_grad_ratio"])
+        self.assertLessEqual(q_clean["seam_grad_ratio"], 1.45)
+        self.assertIsNotNone(q_clean["waxy_ratio"])
+        self.assertGreaterEqual(q_clean["waxy_ratio"], 0.70)
+        self.assertLessEqual(q_clean["waxy_ratio"], 1.35)
+        self.assertEqual(set(q_clean["non_circular_metrics"]), {"fiqa_score", "seam_grad_ratio", "waxy_ratio"})
+        self.assertEqual(q_clean["non_circular_metrics"]["fiqa_score"], 0.8123)
+
+        # 2) FIQA unavailable -> fiqa_score is None gracefully without crashing (with warning logged).
+        with (
+            patch.object(ac, "_run_onnx_models", return_value=(bprob, px)),
+            patch.object(ac, "_run_landmarks_106", return_value=None),
+            patch.object(fiqa_scorer, "score_face_crop_fiqa", side_effect=RuntimeError("onnx unavailable")),
+            self.assertLogs("implementation.automatic_covering", level="WARNING") as cm_fiqa_rt,
+        ):
+            q_nofiqa = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertIsNotNone(q_nofiqa)
+        self.assertIsNone(q_nofiqa["fiqa_score"])
+        self.assertTrue(any("evaluate_completion_quality FIQA fallback" in m for m in cm_fiqa_rt.output))
+        self.assertEqual(set(q_nofiqa["factors"]), {"occluder_clear", "anatomy", "symmetry", "seam", "texture"})
+
+        # 3) Visible pasted seam along mask boundary -> seam_grad_ratio > 2.0 + warning + lowered factors["seam"].
+        rgb_seam = rgb.copy()
+        rgb_seam[140:200, 88:168] = np.clip(rgb_seam[140:200, 88:168].astype(np.int16) - 55, 0, 255).astype(np.uint8)
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None), \
+             patch.object(fiqa_scorer, "score_face_crop_fiqa", return_value=0.65):
+            q_seam = ac.evaluate_completion_quality(rgb, rgb_seam, removal, obs)
+        self.assertGreater(q_seam["seam_grad_ratio"], 2.0)
+        self.assertLess(q_seam["factors"]["seam"], q_clean["factors"]["seam"])
+        self.assertTrue(any("seam_grad_ratio" in w for w in q_seam["warnings"]))
+
+        # 4) Waxy over-smoothed interior inside mask -> waxy_ratio < 0.55 + warning + lowered factors["texture"].
+        rgb_waxy = rgb.copy()
+        blurred_in = cv2.GaussianBlur(rgb, (15, 15), 4.0)
+        # Keep unmasked skin textured while smoothing completed interior skin
+        m_bool = removal > 0
+        rgb_waxy[m_bool & (seg == 1)] = blurred_in[m_bool & (seg == 1)]
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None), \
+             patch.object(fiqa_scorer, "score_face_crop_fiqa", return_value=0.70):
+            q_waxy = ac.evaluate_completion_quality(rgb, rgb_waxy, removal, obs)
+        self.assertLess(q_waxy["waxy_ratio"], 0.55)
+        self.assertLess(q_waxy["factors"]["texture"], q_clean["factors"]["texture"])
+        self.assertTrue(any("waxy_ratio" in w for w in q_waxy["warnings"]))
+
+    def test_v038_prescreen_covering_exclude_mask_clean_vs_masked_and_unavailable(self):
+        from implementation import covering_detector as cd
+
+        rgb, seg, bprob, px, obs = _synthetic_valid_face_setup()
+
+        # 1) Clean face -> returns None
+        clean_prob = np.zeros((256, 256), dtype=np.float32)
+        with patch.object(cd, "predict_in_process_v2", return_value=clean_prob):
+            self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, obs))
+
+        # 2) Small spurious patch (< 250 px) -> returns None
+        tiny_prob = np.zeros((256, 256), dtype=np.float32)
+        tiny_prob[150:162, 120:135] = np.float32(0.90)  # 180 px < 250
+        with patch.object(cd, "predict_in_process_v2", return_value=tiny_prob), \
+             patch.object(ac, "_run_onnx_models", return_value=None):
+            self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, obs))
+
+        # 3) Confident masked face (>= 250 px) -> returns (256, 256) bool exclude_mask strictly inside observed
+        obs_crop = np.zeros((256, 256), dtype=bool)
+        obs_crop[8:248, 8:248] = True
+        masked_prob = np.zeros((256, 256), dtype=np.float32)
+        masked_prob[140:205, 82:174] = np.float32(0.92)
+        with patch.object(cd, "predict_in_process_v2", return_value=masked_prob), \
+             patch.object(ac, "_run_onnx_models", return_value=None):
+            ex = ac.prescreen_covering_exclude_mask(rgb, obs_crop)
+        self.assertIsNotNone(ex)
+        self.assertEqual(ex.shape, (256, 256))
+        self.assertEqual(ex.dtype, np.bool_)
+        self.assertGreaterEqual(int(ex.sum()), 250)
+        self.assertFalse(ex[~obs_crop].any())
+
+        # 4) Detector unavailable or invalid inputs -> returns None safely
+        with patch.object(cd, "predict_in_process_v2", return_value=None):
+            self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, obs))
+        with patch.object(cd, "predict_in_process_v2", side_effect=RuntimeError("detector offline")):
+            self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, obs))
+        self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb[:128], obs))
+        self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, np.zeros((256, 256), dtype=bool)))
+
+    def test_p0_polish_monochrome_clear_glasses_and_pts106_forehead_cap(self):
+        # 1) Monochrome visible face with glare (g_mean_px >= 0.56, inner_vis_frac >= 0.40, med_l >= 80) stays clear.
+        rgb_m = np.full((256, 256, 3), 150, dtype=np.uint8)
+        rgb_m[96:128, 78:178] = 225  # bright glare across lens core
+        lab_m = cv2.cvtColor(rgb_m, cv2.COLOR_RGB2LAB).astype(np.float32)
+        skin_m = np.zeros((256, 256), dtype=bool)
+        g_full = np.zeros((256, 256), dtype=bool)
+        g_full[92:132, 74:182] = True
+        bprob = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob[6, g_full] = 0.90
+        px_clear = np.full((256, 256), np.float32(0.76), dtype=np.float32)
+        is_clr, _ = ac._classify_clear_glasses_lenses(
+            g_full, bprob, px_clear, skin_m, lab_m, l_ref=120.0, a_ref=128.0, b_ref=128.0, is_monochrome=True
+        )
+        self.assertTrue(is_clr)
+
+        # 2) Monochrome dark sunglasses (low px, dark lens) still classify opaque (False).
+        rgb_dark = np.full((256, 256, 3), 30, dtype=np.uint8)
+        lab_dark = cv2.cvtColor(rgb_dark, cv2.COLOR_RGB2LAB).astype(np.float32)
+        px_dark = np.full((256, 256), np.float32(0.20), dtype=np.float32)
+        is_dark_clr, _ = ac._classify_clear_glasses_lenses(
+            g_full, bprob, px_dark, skin_m, lab_dark, l_ref=120.0, a_ref=128.0, b_ref=128.0, is_monochrome=True
+        )
+        self.assertFalse(is_dark_clr)
+
+        # 3) Empty BiSeNet brow_mask falls back to pts106 brow_y for forehead_cap_y.
+        seg = np.ones((256, 256), dtype=np.int64)
+        seg[70:132, 74:182] = 6
+        bprob_s = _make_bprob_from_seg(seg)
+        bface = np.isin(seg, (1, 6))
+        obs = np.ones((256, 256), dtype=bool)
+        pts106 = np.full((106, 2), [128.0, 140.0], dtype=np.float32)
+        pts106[43:52, 1] = 96.0
+        pts106[97:106, 1] = 96.0
+        cr_m, oe_m, cz_m, _ = ac._detect_onnx_eyewear(
+            bprob_s, seg, px_dark, bface, obs, skin_m, lab=lab_dark, l_ref=120.0, pts106=pts106
+        )
+        self.assertEqual(int((cr_m | oe_m | cz_m)[:92, :].sum()), 0)
+
+    def test_p0_polish_both_eyes_occluded_with_nose_lips_disables_half_face_asym(self):
+        obs = np.ones((256, 256), dtype=bool)
+        seg = np.zeros((256, 256), dtype=np.int64)
+        seg[70:215, 65:155] = 1
+        seg[120:155, 112:142] = 10  # visible nose (>= 250 px)
+        seg[168:186, 108:148] = 12  # visible lips (>= 200 px)
+        px = np.zeros((256, 256), dtype=np.float32)
+        px[70:215, 65:155] = np.float32(0.75)
+        px[120:155, 112:142] = np.float32(0.75)
+        px[168:186, 108:148] = np.float32(0.75)
+        # Right half darkened (mimicking dark background wall behind slightly shifted face).
+        px[:, 156:] = np.float32(0.02)
+        pts106 = np.full((106, 2), [128.0, 140.0], dtype=np.float32)
+        pts106[86] = [152.0, 140.0]
+        pts106[0:16, 0] = np.linspace(68.0, 145.0, 16)
+        pts106[0:16, 1] = np.linspace(110.0, 212.0, 16)
+        pts106[16:33, 0] = np.linspace(145.0, 192.0, 17)
+        pts106[16:33, 1] = np.linspace(212.0, 110.0, 17)
+        pts106[43:52, 0] = np.linspace(86.0, 122.0, 9)
+        pts106[43:52, 1] = 88.0
+        pts106[97:106, 0] = np.linspace(142.0, 178.0, 9)
+        pts106[97:106, 1] = 88.0
+        bface = np.isin(seg, (1, 10, 12))
+        hfa, _, _, _, _ = ac._build_symmetric_face_hull(
+            pts106, bface, seg, px, seg == 4, seg == 5, False, False, seg == 10, obs
+        )
+        self.assertFalse(hfa)
+
+    def test_p0_polish_thin_rim_collar_guards_lower_face_mono_and_block_cap(self):
+        rgb, seg, bprob, px, obs = _synthetic_valid_face_setup()
+        # 1) Forehead band (y < 95) never absorbed even with high prob & chroma dE.
+        base_top = np.zeros((256, 256), dtype=bool)
+        base_top[72:88, 96:160] = True
+        rgb_top = rgb.copy()
+        rgb_top[68:92, 92:164] = (30, 120, 220)
+        lab_top = cv2.cvtColor(rgb_top, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ycrcb_top = cv2.cvtColor(rgb_top, cv2.COLOR_RGB2YCrCb).astype(np.int16)
+        skin_top = ac._skin_mask(lab_top, ycrcb_top)
+        prob_top = np.full((256, 256), np.float32(0.45), dtype=np.float32)
+        ref_top, _ = ac._refine_mask_p3(
+            base_top, obs, bprob, seg, px, skin_top, pts106=None, hull_clip=None, probability=prob_top, lab=lab_top, rgb=rgb_top
+        )
+        self.assertEqual(int((ref_top & (~base_top) & (ac._YY < 95)).sum()), 0)
+
+        # 2) Monochrome input requires prob >= 0.38 (0.30 rejected, 0.45 absorbed).
+        rgb_mono = np.full((256, 256, 3), 150, dtype=np.uint8)
+        base_lo = np.zeros((256, 256), dtype=bool)
+        base_lo[150:195, 92:164] = True
+        strap = (ac._YY >= 155) & (ac._YY < 185) & (ac._XX >= 164) & (ac._XX < 167)
+        rgb_mono[strap] = 25
+        lab_mono = cv2.cvtColor(rgb_mono, cv2.COLOR_RGB2LAB).astype(np.float32)
+        skin_mono = np.zeros((256, 256), dtype=bool)
+        prob_lo = np.zeros((256, 256), dtype=np.float32)
+        prob_lo[base_lo] = 0.90
+        prob_lo[strap] = 0.30
+        ref_rej, _ = ac._refine_mask_p3(
+            base_lo, obs, bprob, seg, px, skin_mono, pts106=None, hull_clip=None, probability=prob_lo, lab=lab_mono, rgb=rgb_mono
+        )
+        self.assertEqual(int(ref_rej[strap].sum()), 0)
+        prob_lo[strap] = 0.45
+        ref_ok, _ = ac._refine_mask_p3(
+            base_lo, obs, bprob, seg, px, skin_mono, pts106=None, hull_clip=None, probability=prob_lo, lab=lab_mono, rgb=rgb_mono
+        )
+        self.assertGreaterEqual(float(ref_ok[strap].mean()), 0.95)
+
+        # 3) Truthful occlusion gating: thin_rim_collar respects hull_clip & excludes background/neck/cloth/hat
+        # (0,14,16,18) and NEVER drops genuine ROI pixels to evade the 65.0% hard block threshold.
+        roi_inner = ac._INNER_FACE & obs
+        ys_r, xs_r = np.nonzero(roi_inner)
+        target_pre = int(0.642 * int(roi_inner.sum()))
+        # Fill left-to-right so the unmasked boundary runs vertically through lower cheeks (y >= 135, below eyes)
+        order = np.argsort(xs_r)
+        base_cap = np.zeros((256, 256), dtype=bool)
+        base_cap[ys_r[order[:target_pre]], xs_r[order[:target_pre]]] = True
+        rgb_cap = rgb.copy()
+        # Paint only the adjacent 4px lower-cheek boundary blue so unmasked upper skin keeps warm reference Lab.
+        blue_rim = (cv2.dilate(base_cap.astype(np.uint8), ac._ELLIPSE_9PX) > 0) & (~base_cap) & roi_inner & (ac._YY >= 135)
+        rgb_cap[blue_rim] = (30, 120, 220)
+        lab_cap = cv2.cvtColor(rgb_cap, cv2.COLOR_RGB2LAB).astype(np.float32)
+        prob_cap = np.full((256, 256), np.float32(0.45), dtype=np.float32)
+        seg_cap = seg.copy()
+        bg_band = blue_rim & (ac._YY >= 185)
+        seg_cap[bg_band] = 0  # background class inside collar must never be absorbed
+        ref_cap, _ = ac._refine_mask_p3(
+            base_cap, obs, bprob, seg_cap, px, skin_top, pts106=None, hull_clip=roi_inner, probability=prob_cap, lab=lab_cap, rgb=rgb_cap
+        )
+        post_pct = 100.0 * float(int((ref_cap & roi_inner).sum())) / float(int(roi_inner.sum()))
+        self.assertGreaterEqual(post_pct, 65.0)
+        self.assertEqual(int((ref_cap & (~base_cap) & (seg_cap == 0)).sum()), 0)
+
+    def test_v038_prescreen_neural_gate_and_tiny_speck_suppression(self):
+        from implementation import covering_detector as cd, fiqa_scorer
+        from onnxruntime.capi import onnxruntime_pybind11_state as ort_state
+
+        rgb, seg_base, _, px_base, obs = _synthetic_valid_face_setup()
+        # 1) Blurry low-confidence neural map (mean < 0.78) must exit prescreen cleanly as None.
+        weak_prob = np.zeros((256, 256), dtype=np.float32)
+        weak_prob[140:175, 95:160] = np.float32(0.65)
+        with patch.object(cd, "predict_in_process_v2", return_value=weak_prob):
+            self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, obs))
+
+        # 2) Real onnxruntime pybind11 Fail & cv2.error fallbacks + non-finite prob warning in prescreen and evaluate_completion_quality.
+        bprob = _make_bprob_from_seg(seg_base)
+        for exc_obj in (ort_state.Fail("synthetic ort fail"), cv2.error("synthetic cv2 err"), RuntimeError("boom")):
+            with (
+                patch.object(cd, "predict_in_process_v2", side_effect=exc_obj),
+                self.assertLogs("implementation.automatic_covering", level="WARNING") as cm_ps,
+            ):
+                self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, obs))
+            self.assertTrue(any("prescreen_covering_exclude_mask fallback" in m for m in cm_ps.output))
+        nan_prob = np.full((256, 256), np.nan, dtype=np.float32)
+        with (
+            patch.object(cd, "predict_in_process_v2", return_value=nan_prob),
+            self.assertLogs("implementation.automatic_covering", level="WARNING") as cm_nan,
+        ):
+            self.assertIsNone(ac.prescreen_covering_exclude_mask(rgb, obs))
+        self.assertTrue(any("prescreen_covering_exclude_mask fallback (invalid_prob)" in m for m in cm_nan.output))
+        mask_q = np.zeros((256, 256), dtype=np.uint8)
+        mask_q[150:200, 90:166] = 255
+        with (
+            patch.object(ac, "_run_onnx_models", return_value=(bprob, px_base)),
+            patch.object(fiqa_scorer, "score_face_crop_fiqa", side_effect=ort_state.Fail("synthetic ort fail")),
+            self.assertLogs("implementation.automatic_covering", level="WARNING") as cm_fiqa,
+        ):
+            q_res = ac.evaluate_completion_quality(rgb, rgb, mask_q, obs)
+        self.assertIsInstance(q_res, dict)
+        self.assertIsNone(q_res["fiqa_score"])
+        self.assertTrue(any("evaluate_completion_quality FIQA fallback" in m for m in cm_fiqa.output))
+
+        # 3) Tiny <220 px low-confidence (<0.72) speck in learned_v2 must be suppressed to 0 px.
+        speck_prob = np.zeros((256, 256), dtype=np.float32)
+        speck_prob[118:130, 120:132] = np.float32(0.64)  # 144 px < 220, mean 0.64 < 0.72
+        speck_base = (speck_prob >= np.float32(0.50)).astype(np.uint8) * 255
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px_base)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            m_speck, _ = ac.detect_face_covering(rgb, speck_prob, speck_base, obs, learned_v2=True)
+        self.assertEqual(int((m_speck > 0).sum()), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

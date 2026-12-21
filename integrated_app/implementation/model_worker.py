@@ -1215,6 +1215,8 @@ def _build_guided_alpha_matte(raw_full_bg, face_keep, p_soft, aligned_obs, *, se
         outer_cap &= ~exclude_mask
     alpha = np.where(outer_cap, alpha, np.float32(0.0))
     inner_solid = (cv2.erode(face_keep.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & (p_soft >= np.float32(0.85))
+    if exclude_mask is not None:
+        inner_solid &= ~exclude_mask
     alpha = np.where(inner_solid, np.maximum(alpha, np.float32(0.995)), alpha)
     return np.clip(alpha, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
 
@@ -1245,11 +1247,65 @@ def _write_status(output, phase, counters, error=None):
     os.replace(temporary, target)
 
 
+_REQUIRED_REQUEST_KEYS = frozenset({"input_path", "model", "output_dir"})
+_OPTIONAL_REQUEST_KEYS = frozenset({"exclude_mask_path", "deliver_512", "full_context_feather"})
+_ALLOWED_REQUEST_KEYS = _REQUIRED_REQUEST_KEYS | _OPTIONAL_REQUEST_KEYS
+
+
+def _load_exclude_mask(path_str: str):
+    """Validate and load a regular non-symlink (256, 256) uint8 binary {0,1}/{0,255} exclude mask."""
+    import numpy as np
+    from PIL import Image
+
+    excl_path = Path(path_str).absolute()
+    excl_info = excl_path.lstat()
+    need(
+        stat.S_ISREG(excl_info.st_mode)
+        and not stat.S_ISLNK(excl_info.st_mode)
+        and not getattr(excl_info, "st_file_attributes", 0) & 1024
+        and 0 < excl_info.st_size <= MAX_IMAGE_BYTES,
+        "Bounded ordinary exclude_mask file required.",
+    )
+    if excl_path.suffix.lower() == ".npy":
+        arr = np.load(excl_path, allow_pickle=False)
+    else:
+        with Image.open(excl_path) as im:
+            need(
+                im.format == "PNG" and im.mode == "L" and im.size == (256, 256),
+                "256x256 mode-L PNG exclude_mask required.",
+            )
+            arr = np.asarray(im)
+    need(
+        isinstance(arr, np.ndarray) and arr.shape == (256, 256) and arr.dtype == np.uint8,
+        "exclude_mask must be a (256, 256) uint8 array.",
+    )
+    is_bin_01 = bool(np.isin(arr, (0, 1)).all())
+    is_bin_255 = bool(np.isin(arr, (0, 255)).all())
+    need(is_bin_01 or is_bin_255, "exclude_mask must contain exclusive {0,1} or {0,255} binary values.")
+    return arr > 0
+
+
 def run_request(request):
-    """Execute {input_path, model, output_dir}; return RAW/PNG paths and metadata."""
-    need(type(request) is dict and set(request) == {"input_path", "model", "output_dir"},
-         "Expected input_path, model and output_dir only.")
-    need(all(isinstance(request[key], str) and request[key] for key in request), "Request values must be strings.")
+    """Execute {input_path, model, output_dir, ...}; return RAW/PNG paths and metadata."""
+    need(type(request) is dict, "Expected request dict.")
+    req_keys = set(request)
+    need(
+        _REQUIRED_REQUEST_KEYS.issubset(req_keys) and req_keys.issubset(_ALLOWED_REQUEST_KEYS),
+        "Expected input_path, model, output_dir and optional allowlisted keys only.",
+    )
+    need(
+        all(isinstance(request[key], str) and request[key] for key in _REQUIRED_REQUEST_KEYS),
+        "Required request values must be non-empty strings.",
+    )
+    if "exclude_mask_path" in request and request["exclude_mask_path"] is not None:
+        need(
+            isinstance(request["exclude_mask_path"], str) and bool(request["exclude_mask_path"]),
+            "exclude_mask_path must be a non-empty string when provided.",
+        )
+    if "deliver_512" in request:
+        need(type(request["deliver_512"]) is bool, "deliver_512 must be a bool.")
+    if "full_context_feather" in request:
+        need(type(request["full_context_feather"]) is bool, "full_context_feather must be a bool.")
     contract = model_contract(request["model"])
     output = Path(request["output_dir"]).absolute()
     output.mkdir(parents=True, exist_ok=True)
@@ -1271,6 +1327,12 @@ def _execute_request(request, contract, output, counters):
     need(stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
          and not getattr(info, "st_file_attributes", 0) & 1024 and 0 < info.st_size <= MAX_IMAGE_BYTES,
          "Bounded ordinary input image required.")
+    exclude_mask = None
+    if request.get("exclude_mask_path") is not None:
+        exclude_mask = _load_exclude_mask(request["exclude_mask_path"])
+    deliver_512 = bool(request.get("deliver_512", False))
+    full_context_feather = bool(request.get("full_context_feather", True))
+
     contents = source.read_bytes()
     rgb = decode_crop(contents)
     canvas, observed, _, geometry = prepare_crop(rgb)
@@ -1297,10 +1359,18 @@ def _execute_request(request, contract, output, counters):
     with torch.no_grad():
         counters["forward_attempts"] = 1
         _write_status(output, "forward_entered", counters)
-        raw_aligned = net.restore_canvas(pre_v34_canvas, observed=aligned_obs)
+        # Single-shot isolated worker: load_frozen_cpu_restorer() just completed full 859-tensor
+        # canonical SHA-256 validate_invariants() above; explicitly opt out of redundant re-hashing
+        # while still enforcing _validate_fast_invariants() pre- and post-forward.
+        if hasattr(net, "_validate_fast_invariants"):
+            raw_aligned = net.restore_canvas(pre_v34_canvas, observed=aligned_obs, verify_weights=False)
+        else:
+            raw_aligned = net.restore_canvas(pre_v34_canvas, observed=aligned_obs)
         counters["forward_returns"] = 1
         _write_status(output, "forward_returned", counters)
 
+    canvas_f = canvas.astype(np.float32) / np.float32(255.0)
+    in_aligned = None
     if align_mat is not None:
         raw_unwarped = cv2.warpAffine(
             raw_aligned,
@@ -1326,7 +1396,6 @@ def _execute_request(request, contract, output, counters):
             borderValue=0.0,
         )
         in_aligned = np.clip(in_aligned, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
-        canvas_f = canvas.astype(np.float32) / np.float32(255.0)
         in_aligned_3 = in_aligned[..., None]
         raw_full_bg = np.clip(
             in_aligned_3 * raw_unwarped + (np.float32(1.0) - in_aligned_3) * canvas_f,
@@ -1352,12 +1421,39 @@ def _execute_request(request, contract, output, counters):
     )
 
     full_bg_path = None
+    face_alpha_path = None
     visibility_info = {"applied": False, "reason": "no_face_isolation"}
     if face_keep is not None and p_soft is not None:
-        alpha = _build_guided_alpha_matte(raw_full_bg, face_keep, p_soft, observed, seg=seg_native)
+        # Never let exclude_mask create a hard step discontinuity inside restoration_full_bg.png
+        # or collapse isolated visible face below 2,500 px.
+        alpha_full_bg = _build_guided_alpha_matte(
+            raw_full_bg,
+            face_keep,
+            p_soft,
+            observed,
+            seg=seg_native,
+            exclude_mask=None,
+        )
+        effective_iso_exclude = (
+            exclude_mask
+            if (exclude_mask is not None and int((face_keep & ~exclude_mask & observed).sum()) >= 2500)
+            else None
+        )
+        alpha = (
+            _build_guided_alpha_matte(
+                raw_full_bg,
+                face_keep,
+                p_soft,
+                observed,
+                seg=seg_native,
+                exclude_mask=effective_iso_exclude,
+            )
+            if effective_iso_exclude is not None
+            else alpha_full_bg
+        )
         raw_full_bg_enh, visibility_info = _enhance_visible_face_post_v34(
             raw_full_bg,
-            alpha,
+            alpha_full_bg,
             seg_native,
             v34_probe_info,
             getattr(net, "last_telemetry", None),
@@ -1370,7 +1466,20 @@ def _execute_request(request, contract, output, counters):
             np.float32(1.0),
         ).astype(np.float32, copy=False)
 
-        _, pixels_full_bg = delivered_views(raw_full_bg_enh, canvas, observed)
+        if full_context_feather:
+            dist_out = cv2.distanceTransform((~face_keep).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+            t_ctx = np.clip((np.float32(20.0) - dist_out) / np.float32(16.0), np.float32(0.0), np.float32(1.0))
+            w_ctx = (np.float32(0.5) - np.float32(0.5) * np.cos(np.float32(math.pi) * t_ctx)).astype(np.float32)
+            w_ctx_3 = w_ctx[..., None]
+            raw_full_bg_clean = np.clip(
+                w_ctx_3 * raw_full_bg_enh + (np.float32(1.0) - w_ctx_3) * canvas_f,
+                np.float32(0.0),
+                np.float32(1.0),
+            ).astype(np.float32, copy=False)
+        else:
+            raw_full_bg_clean = raw_full_bg_enh
+
+        _, pixels_full_bg = delivered_views(raw_full_bg_clean, canvas, observed, rounding="rint")
         face_inner = (cv2.erode(face_keep.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & observed
         face_eval_support = face_inner if int(face_inner.sum()) >= 400 else (face_keep & observed)
         if bool(face_eval_support.any()):
@@ -1382,10 +1491,50 @@ def _execute_request(request, contract, output, counters):
         with full_bg_path.open("xb") as stream:
             Image.fromarray(pixels_full_bg).save(stream, format="PNG")
         isolation_info["full_bg_file_sha256"] = hashlib.sha256(full_bg_path.read_bytes()).hexdigest()
+        isolation_info["full_context_feather"] = full_context_feather
+        if exclude_mask is not None:
+            isolation_info["exclude_mask_pixels"] = int(exclude_mask.sum())
+
+        alpha_u8 = np.clip(np.rint(alpha * np.float32(255.0)), 0, 255).astype(np.uint8)
+        face_alpha_path = output / "face_alpha_mask.png"
+        with face_alpha_path.open("xb") as stream:
+            Image.fromarray(alpha_u8, mode="L").save(stream, format="PNG")
+        isolation_info["face_alpha_file_sha256"] = hashlib.sha256(face_alpha_path.read_bytes()).hexdigest()
         isolation_info["guided_matte"] = {"r": 4, "eps": 1e-3, "smoothstep": [0.22, 0.85]}
         raw, pixels = delivered_views(raw_isolated, canvas, observed)
     else:
         raw, pixels = delivered_views(raw_full_bg, canvas, observed)
+
+    png_512_path = None
+    if deliver_512:
+        y_512 = getattr(net, "last_y_512", None)
+        if isinstance(y_512, np.ndarray) and y_512.shape == (512, 512, 3) and bool(np.isfinite(y_512).all()):
+            y_512_f = np.clip(y_512.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
+            canvas_512 = cv2.resize(canvas, (512, 512), interpolation=cv2.INTER_CUBIC)
+            canvas_512_f = canvas_512.astype(np.float32) / np.float32(255.0)
+            obs_512 = cv2.resize(observed.astype(np.uint8), (512, 512), interpolation=cv2.INTER_NEAREST) > 0
+            if align_mat is not None:
+                mat_512 = align_mat.astype(np.float32).copy()
+                mat_512[:, 2] *= np.float32(2.0)
+                y_512_unwarped = cv2.warpAffine(
+                    y_512_f,
+                    mat_512,
+                    (512, 512),
+                    flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                    borderMode=cv2.BORDER_REFLECT_101,
+                )
+                y_512_unwarped = np.clip(y_512_unwarped, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+                in_512 = cv2.resize(in_aligned, (512, 512), interpolation=cv2.INTER_LINEAR)[..., None]
+                y_512_f = np.clip(
+                    in_512 * y_512_unwarped + (np.float32(1.0) - in_512) * canvas_512_f,
+                    np.float32(0.0),
+                    np.float32(1.0),
+                ).astype(np.float32, copy=False)
+            pixels_512 = np.clip(np.rint(y_512_f * np.float32(255.0)), 0, 255).astype(np.uint8)
+            pixels_512[~obs_512] = canvas_512[~obs_512]
+            png_512_path = output / "restoration_512.png"
+            with png_512_path.open("xb") as stream:
+                Image.fromarray(pixels_512).save(stream, format="PNG")
 
     raw_path, png_path = output / "raw.npy", output / "restoration.png"
     with raw_path.open("xb") as stream:
@@ -1408,10 +1557,16 @@ def _execute_request(request, contract, output, counters):
         "RAW_float_definition": "Pre-Conditioned Frozen CodeFormer V3.4 RGB clipped to [0,1] at 256x256; before RGB8 floor quantization.",
         "seconds": time.monotonic() - started,
     }
+    if png_512_path is not None:
+        metadata["PNG_512_file_sha256"] = hashlib.sha256(png_512_path.read_bytes()).hexdigest()
     _write_status(output, "complete", counters)
     out_payload = {"raw_path": str(raw_path), "png_path": str(png_path), "metadata": metadata}
     if full_bg_path is not None:
         out_payload["full_bg_png_path"] = str(full_bg_path)
+    if face_alpha_path is not None:
+        out_payload["face_alpha_png_path"] = str(face_alpha_path)
+    if png_512_path is not None:
+        out_payload["png_512_path"] = str(png_512_path)
     return out_payload
 
 

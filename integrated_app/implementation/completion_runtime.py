@@ -480,13 +480,29 @@ def _onnx_catch_errors() -> tuple[type[BaseException], ...]:
     return tuple(dict.fromkeys(errs))
 
 
+def _ensure_bisenet_ofiq_loaded():
+    """Lazily load cached BiSeNet + OFIQ ONNX sessions on non-empty mask execution paths.
+
+    Never called on module import or empty-mask bypass, preserving the zero-import
+    invariant (`complete(rgb, zero_mask)` imports neither `torch` nor `onnxruntime`).
+    """
+    try:
+        from .automatic_covering import _load_onnx_sessions
+
+        return _load_onnx_sessions()
+    except _onnx_catch_errors() as exc:
+        logging.getLogger(__name__).warning("BiSeNet/OFIQ ONNX session load fallback (%s): %s", type(exc).__name__, exc)
+        return None
+
+
 def _try_bisenet_seg_256(rgb: np.ndarray) -> np.ndarray | None:
     """Lazily run cached BiSeNet 19-class parsing with bounded ONNX fallback (returns None if unavailable)."""
     try:
         from .automatic_covering import _run_onnx_models
 
         onnx_out = _run_onnx_models(rgb)
-    except _onnx_catch_errors():
+    except _onnx_catch_errors() as exc:
+        logging.getLogger(__name__).warning("BiSeNet seg256 fallback (%s): %s", type(exc).__name__, exc)
         return None
     if onnx_out is None or not isinstance(onnx_out, tuple) or len(onnx_out) < 1:
         return None
@@ -1258,35 +1274,88 @@ def _blend_inside_mask(rgb, generated, removal, observed, *, seg=None, unilatera
         non_skin_exclude = non_skin_exclude | np.isin(seg, (0, 17, 18))
     uni = unilateral_info if isinstance(unilateral_info, dict) else _detect_unilateral_mask(mask_u8, observed, seg=seg)
 
-    # Optional ONNX skin/visibility guard (only if onnxruntime is already loaded so pure unit tests stay lazy).
+    # Cold-worker deterministic ONNX skin/visibility guard (only runs on non-empty masks;
+    # empty-mask calls return early above before touching ONNX).
+    bprob_clean: np.ndarray | None = None
+    px_clean: np.ndarray | None = None
+    seg_eff = seg if has_seg else None
     non_skin_ext = np.isin(seg, (0, 7, 8, 9, 14, 15, 16, 17, 18)) if has_seg else np.zeros((256, 256), dtype=bool)
     low_vis_fringe = np.zeros((256, 256), dtype=bool)
-    if "onnxruntime" in sys.modules:
+    if _ensure_bisenet_ofiq_loaded() is not None:
         try:
-            from .automatic_covering import _load_onnx_sessions, _run_onnx_models
+            from .automatic_covering import _run_onnx_models
 
-            if _load_onnx_sessions() is not None:
-                res_onnx = _run_onnx_models(rgb)
-                if isinstance(res_onnx, tuple) and len(res_onnx) == 2:
-                    bprob, px_b = res_onnx
-                    if (
-                        isinstance(bprob, np.ndarray)
-                        and bprob.shape == (19, 256, 256)
-                        and isinstance(px_b, np.ndarray)
-                        and px_b.shape == (256, 256)
-                    ):
-                        bprob_clean = np.nan_to_num(
-                            bprob.astype(np.float32, copy=False), nan=0.0, posinf=1.0, neginf=0.0
-                        )
-                        px_clean = np.nan_to_num(
-                            px_b.astype(np.float32, copy=False), nan=0.0, posinf=1.0, neginf=0.0
-                        )
-                        if not has_seg:
-                            seg_b = np.argmax(bprob_clean, axis=0)
-                            non_skin_ext = np.isin(seg_b, (0, 7, 8, 9, 14, 15, 16, 17, 18))
-                        low_vis_fringe = px_clean < 0.55
-        except _onnx_catch_errors():
-            pass
+            res_onnx = _run_onnx_models(rgb)
+            if isinstance(res_onnx, tuple) and len(res_onnx) == 2:
+                bprob, px_b = res_onnx
+                if (
+                    isinstance(bprob, np.ndarray)
+                    and bprob.shape == (19, 256, 256)
+                    and isinstance(px_b, np.ndarray)
+                    and px_b.shape == (256, 256)
+                ):
+                    bprob_clean = np.nan_to_num(
+                        bprob.astype(np.float32, copy=False), nan=0.0, posinf=1.0, neginf=0.0
+                    )
+                    px_clean = np.nan_to_num(
+                        px_b.astype(np.float32, copy=False), nan=0.0, posinf=1.0, neginf=0.0
+                    )
+                    seg_b = np.argmax(bprob_clean, axis=0).astype(np.uint8)
+                    if not has_seg:
+                        seg_eff = seg_b
+                        non_skin_ext = np.isin(seg_b, (0, 7, 8, 9, 14, 15, 16, 17, 18))
+                    low_vis_fringe = px_clean < np.float32(0.55)
+        except _onnx_catch_errors() as exc:
+            logging.getLogger(__name__).warning(
+                "Completion blend ONNX skin-anchor fallback (%s): %s", type(exc).__name__, exc
+            )
+
+    # Skin-verified observed reference & upper-face forehead Lab anchor.
+    has_onnx_skin = False
+    if bprob_clean is not None and px_clean is not None and seg_eff is not None:
+        vis_skin_ref_onnx = (
+            vis_all
+            & (seg_eff == 1)
+            & (bprob_clean[1] >= np.float32(0.45))
+            & (px_clean >= np.float32(0.55))
+        )
+        if int(vis_skin_ref_onnx.sum()) >= 32:
+            vis_skin_ref = vis_skin_ref_onnx
+            has_onnx_skin = True
+
+    eye_y_mid = 112.0
+    if seg_eff is not None and seg_eff.shape == (256, 256):
+        eye_px_ref = np.isin(seg_eff, (4, 5)) & vis_all
+        if int(eye_px_ref.sum()) >= 20:
+            eye_y_mid = float(np.median(np.nonzero(eye_px_ref)[0]))
+        else:
+            brow_px_ref = np.isin(seg_eff, (2, 3)) & vis_all
+            if int(brow_px_ref.sum()) >= 20:
+                eye_y_mid = float(np.median(np.nonzero(brow_px_ref)[0])) + 12.0
+    upper_vis_skin = vis_skin_ref & (yy < (eye_y_mid + 30.0))
+    if int(upper_vis_skin.sum()) >= 120:
+        forehead_skin_lab_med = np.array(
+            [np.median(orig_lab[..., c][upper_vis_skin]) for c in range(3)], dtype=np.float32
+        )
+    elif int(vis_skin_ref.sum()) >= 32:
+        forehead_skin_lab_med = np.array(
+            [np.median(orig_lab[..., c][vis_skin_ref]) for c in range(3)], dtype=np.float32
+        )
+    elif vis_all.any():
+        forehead_skin_lab_med = np.array(
+            [np.median(orig_lab[..., c][vis_all]) for c in range(3)], dtype=np.float32
+        )
+    else:
+        forehead_skin_lab_med = np.array([128.0, 128.0, 128.0], dtype=np.float32)
+
+    # Chroma-only skin distance (a*, b*) avoids wrongly rejecting naturally shaded real cheeks
+    # as "poisoned surgical rims" while still rejecting green/blue surgical rims & colored scarves.
+    de_ab_full = np.hypot(
+        orig_lab[..., 1] - forehead_skin_lab_med[1],
+        orig_lab[..., 2] - forehead_skin_lab_med[2],
+    ).astype(np.float32)
+    extreme_dark_rim = orig_lab[..., 0] < (forehead_skin_lab_med[0] - np.float32(65.0))
+    poisoned_outer_all = np.zeros((256, 256), dtype=bool)
 
     # 1. Illumination-Residual Dirichlet Poisson Solver strictly inside mask_bool.
     # Separates gen_lab into smooth illumination base + crisp high-frequency anatomical detail
@@ -1366,23 +1435,68 @@ def _blend_inside_mask(rgb, generated, removal, observed, *, seg=None, unilatera
 
         orig_lab_roi = orig_lab[y0:y1, x0:x1]
         gen_lab_roi = gen_lab[y0:y1, x0:x1]
+        de_ab_roi = de_ab_full[y0:y1, x0:x1]
 
-        # Filter extreme hair/shadow & non-skin chroma outliers without clipping natural side-lighting gradients.
-        l_out = orig_lab_roi[..., 0][outer_roi]
-        p05 = float(np.percentile(l_out, 5.0))
-        min_l = max(25.0 if p05 < 45.0 else 0.0, dark_non_skin_thresh if int(skin_outer.sum()) >= 16 else 0.0)
-        ab_med = np.array([np.median(orig_lab_roi[..., 1][outer_roi]), np.median(orig_lab_roi[..., 2][outer_roi])], dtype=np.float32)
-        ab_dist = np.hypot(orig_lab_roi[..., 1] - ab_med[0], orig_lab_roi[..., 2] - ab_med[1])
-        ab_mad = float(np.median(ab_dist[outer_roi]))
-        clean_outer = outer_roi & (orig_lab_roi[..., 0] >= min_l) & (ab_dist <= max(16.0, 2.8 * ab_mad + 6.0))
-        # Prefer facial-skin exterior pixels (excluding hair/collar/background & occluder fringes).
-        ext_excl = non_skin_ext[y0:y1, x0:x1] | low_vis_fringe[y0:y1, x0:x1]
-        skin_outer = clean_outer & (~ext_excl)
-        if int(skin_outer.sum()) >= 24:
-            clean_outer = skin_outer
-        if int(clean_outer.sum()) < 16:
-            clean_outer = outer_roi
-        med_lab = np.array([np.median(orig_lab_roi[..., c][clean_outer]) for c in range(3)], dtype=np.float32)
+        if has_onnx_skin and bprob_clean is not None:
+            # Strict skin-verified Poisson boundary ring: reject surgical rims, extreme dark rims, and scarves
+            # using chroma distance so shaded real cheeks stay intact (preventing bright-chin / seam jumps).
+            bprob_skin_roi = bprob_clean[1][y0:y1, x0:x1]
+            dark_rim_roi = extreme_dark_rim[y0:y1, x0:x1]
+            verified_ring = raw_outer & (bprob_skin_roi >= np.float32(0.45)) & (de_ab_roi <= np.float32(11.0)) & (~dark_rim_roi)
+            verified_ring_vis = verified_ring & (~low_vis_fringe[y0:y1, x0:x1])
+            if int(verified_ring_vis.sum()) >= 16:
+                verified_ring = verified_ring_vis
+            poisoned_roi = raw_outer & ((de_ab_roi > np.float32(11.0)) | (bprob_skin_roi < np.float32(0.35)) | dark_rim_roi)
+            poisoned_outer_all[y0:y1, x0:x1] |= poisoned_roi
+            if int(verified_ring.sum()) >= 16:
+                clean_outer = verified_ring
+                med_lab = np.array([np.median(orig_lab_roi[..., c][clean_outer]) for c in range(3)], dtype=np.float32)
+            else:
+                # Fewer than 16 ring pixels survived: fall back to nearest clean vis_skin_ref (DeltaE_ab_chroma <= 14).
+                roi_vis_fb = vis_skin_ref[y0:y1, x0:x1] & (de_ab_roi <= np.float32(14.0))
+                if int(roi_vis_fb.sum()) >= 16:
+                    d_roi = cv2.distanceTransform((~comp_roi).astype(np.uint8), cv2.DIST_L2, 5)
+                    fb_ys, fb_xs = np.nonzero(roi_vis_fb)
+                    fb_dists = d_roi[fb_ys, fb_xs]
+                    keep_n = min(int(fb_ys.size), 256)
+                    if fb_ys.size > keep_n:
+                        near_idx = np.argpartition(fb_dists, keep_n - 1)[:keep_n]
+                        clean_outer = np.zeros_like(raw_outer, dtype=bool)
+                        clean_outer[fb_ys[near_idx], fb_xs[near_idx]] = True
+                    else:
+                        clean_outer = roi_vis_fb
+                    med_lab = np.array([np.median(orig_lab_roi[..., c][clean_outer]) for c in range(3)], dtype=np.float32)
+                else:
+                    global_fb = vis_skin_ref & (de_ab_full <= np.float32(14.0))
+                    clean_outer = np.zeros_like(raw_outer, dtype=bool)
+                    if int(global_fb.sum()) >= 16:
+                        d_glob = cv2.distanceTransform((~comp_full).astype(np.uint8), cv2.DIST_L2, 5)
+                        gy, gx = np.nonzero(global_fb)
+                        gd = d_glob[gy, gx]
+                        keep_g = min(int(gy.size), 256)
+                        if gy.size > keep_g:
+                            near_g = np.argpartition(gd, keep_g - 1)[:keep_g]
+                            gy, gx = gy[near_g], gx[near_g]
+                        med_lab = np.array([np.median(orig_lab[gy, gx, c]) for c in range(3)], dtype=np.float32)
+                    else:
+                        med_lab = forehead_skin_lab_med.copy()
+        else:
+            # Filter extreme hair/shadow & non-skin chroma outliers without clipping natural side-lighting gradients.
+            l_out = orig_lab_roi[..., 0][outer_roi]
+            p05 = float(np.percentile(l_out, 5.0))
+            min_l = max(25.0 if p05 < 45.0 else 0.0, dark_non_skin_thresh if int(skin_outer.sum()) >= 16 else 0.0)
+            ab_med = np.array([np.median(orig_lab_roi[..., 1][outer_roi]), np.median(orig_lab_roi[..., 2][outer_roi])], dtype=np.float32)
+            ab_dist = np.hypot(orig_lab_roi[..., 1] - ab_med[0], orig_lab_roi[..., 2] - ab_med[1])
+            ab_mad = float(np.median(ab_dist[outer_roi]))
+            clean_outer = outer_roi & (orig_lab_roi[..., 0] >= min_l) & (ab_dist <= max(16.0, 2.8 * ab_mad + 6.0))
+            # Prefer facial-skin exterior pixels (excluding hair/collar/background & occluder fringes).
+            ext_excl = non_skin_ext[y0:y1, x0:x1] | low_vis_fringe[y0:y1, x0:x1]
+            skin_outer_clean = clean_outer & (~ext_excl)
+            if int(skin_outer_clean.sum()) >= 24:
+                clean_outer = skin_outer_clean
+            if int(clean_outer.sum()) < 16:
+                clean_outer = outer_roi
+            med_lab = np.array([np.median(orig_lab_roi[..., c][clean_outer]) for c in range(3)], dtype=np.float32)
 
         all_clean_outer[y0:y1, x0:x1] |= clean_outer
         out_med_map[y0:y1, x0:x1][comp_roi] = med_lab
@@ -1527,34 +1641,31 @@ def _blend_inside_mask(rgb, generated, removal, observed, *, seg=None, unilatera
     # - On large & unilateral masks: use tight 2-band perimeter feather (ZERO Telea G3 low-freq mud!)
     #   so Dirichlet Poisson + mirrored 3D cheek shading controls 100% of interior luminance/detail.
     # - On small masks: retain 4-level Laplacian pyramid for silky sub-pixel edge joins.
-    valid_telea_skin = vis_all & (~non_skin_exclude)
-    bad_border = (cv2.dilate(mask_u8, ring_kernel) > 0) & vis_all & non_skin_exclude
+    valid_telea_skin = vis_all & (~non_skin_exclude) & (~poisoned_outer_all)
+    bad_border = (cv2.dilate(mask_u8, ring_kernel) > 0) & vis_all & (non_skin_exclude | poisoned_outer_all)
     if bad_border.any() and int(valid_telea_skin.sum()) >= 15:
         telea_src = _fill_excluded_from_nearest_valid(rgb, valid_telea_skin)
     else:
         telea_src = rgb
     telea_mask = mask_u8.copy()
-    if low_vis_fringe.any():
+    if low_vis_fringe.any() or poisoned_outer_all.any():
         fringe_rim = (
             (cv2.dilate(mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0)
             & (~mask_bool)
-            & low_vis_fringe
+            & (low_vis_fringe | poisoned_outer_all)
         )
         telea_mask = np.where(fringe_rim, 1, telea_mask).astype(np.uint8)
     orig_safe = cv2.inpaint(telea_src, telea_mask, 5, cv2.INPAINT_TELEA).astype(np.float32) / np.float32(255.0)
     orig_safe[~mask_bool] = orig_f[~mask_bool]
 
-    alpha_high = np.clip((dist - np.float32(0.5)) / np.float32(1.5), 0.0, 1.0)
-    alpha_mid = np.clip((dist - np.float32(0.5)) / np.where(large_or_uni_mask, np.float32(2.5), np.float32(5.0)), 0.0, 1.0)
-    alpha_low = np.clip((dist - np.float32(0.5)) / alpha_low_span, 0.0, 1.0)
-    alpha_high = np.where(bleed_guard, np.float32(1.0), alpha_high)
-    alpha_mid = np.where(bleed_guard & (dist <= 6.0), np.float32(1.0), alpha_mid)
-    alpha_low = np.where(bleed_guard & (dist <= 6.0), np.float32(1.0), alpha_low)
-
-    if large_or_uni_mask.all() or (is_uni and int(large_or_uni_mask.sum()) >= int(0.80 * int(mask_bool.sum()))):
-        # Pure Poisson-harmonized interior with smooth 2.5px perimeter join (zero G3 Telea smear).
-        # Along unilateral midline cuts, Poisson + Step 6 already match orig_lab directly without Telea step artifacts.
-        a_edge = np.clip((dist - np.float32(0.5)) / np.float32(2.5), 0.0, 1.0)
+    use_large_uni = bool(
+        large_or_uni_mask.all() or (is_uni and int(large_or_uni_mask.sum()) >= int(0.80 * int(mask_bool.sum())))
+    )
+    if use_large_uni:
+        # Smooth 3.5px cubic-Hermite join of Dirichlet Poisson-harmonized interior (zero double-Lab
+        # shift and zero sigma=12 Telea mud inside mask_bool; zero spill outside mask == 0).
+        t_edge = np.clip((dist - np.float32(0.5)) / np.float32(3.5), 0.0, 1.0)
+        a_edge = t_edge * t_edge * (np.float32(3.0) - np.float32(2.0) * t_edge)
         a_edge = np.where(bleed_guard, np.float32(1.0), a_edge)
         if is_uni:
             x_mid_e = float(uni.get("x_mid", 127.5))
@@ -1562,8 +1673,70 @@ def _blend_inside_mask(rgb, generated, removal, observed, *, seg=None, unilatera
             a_edge = np.where(mid_cut_e, np.float32(1.0), a_edge)
         a_edge3 = np.clip(a_edge, 0.0, 1.0)[..., None]
         blended = orig_safe * (np.float32(1.0) - a_edge3) + gen_adj_f * a_edge3
+        blended[~mask_bool] = orig_f[~mask_bool]
         blended = np.clip(blended, 0.0, 1.0).astype(np.float32)
     else:
+        # Frequency-separated Lab harmonization strictly inside mask_bool (zero spill outside mask == 0).
+        harm_ref_mask = all_clean_outer if int(all_clean_outer.sum()) >= 32 else vis_skin_ref
+        gen_adj_u8 = np.rint(np.clip(gen_adj_f, 0.0, 1.0) * np.float32(255.0)).clip(0, 255).astype(np.uint8)
+        gen_lab_h = cv2.cvtColor(gen_adj_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+        gen_low_12 = cv2.GaussianBlur(gen_lab_h, (0, 0), sigmaX=12.0, sigmaY=12.0)
+        gen_hi_12 = gen_lab_h - gen_low_12
+        gen_low_matched = gen_low_12.copy()
+
+        in_harm_sample = mask_bool & (dist >= 3.0) & (gen_lab_h[..., 0] >= 40.0) & (gen_lab_h[..., 0] <= 238.0)
+        if int(in_harm_sample.sum()) < 32:
+            in_harm_sample = mask_bool & (dist >= 1.5)
+        if int(in_harm_sample.sum()) < 16:
+            in_harm_sample = mask_bool
+
+        if int(harm_ref_mask.sum()) >= 32 and int(in_harm_sample.sum()) >= 16:
+            ref_l_vals = orig_lab[..., 0][harm_ref_mask]
+            in_l_vals = gen_low_12[..., 0][in_harm_sample]
+            ref_l_med = float(np.median(ref_l_vals))
+            in_l_med = float(np.median(in_l_vals))
+            ref_l_std = float(np.std(ref_l_vals))
+            in_l_std = float(np.std(in_l_vals))
+            if in_l_std >= 2.0 and ref_l_std >= 2.5:
+                gain_l = float(np.clip(ref_l_std / in_l_std, 0.78, 1.28))
+            else:
+                gain_l = 1.0
+            bias_l = float(ref_l_med - in_l_med)
+            bias_l_eff = float(10.0 * math.tanh(bias_l / 10.0)) * (0.45 if is_uni else 0.65)
+            gen_low_matched[..., 0] = np.clip(
+                np.float32(in_l_med)
+                + np.float32(gain_l) * (gen_low_12[..., 0] - np.float32(in_l_med))
+                + np.float32(bias_l_eff),
+                0.0,
+                255.0,
+            )
+
+            ref_a_med = float(np.median(orig_lab[..., 1][harm_ref_mask]))
+            ref_b_med = float(np.median(orig_lab[..., 2][harm_ref_mask]))
+            in_a_med = float(np.median(gen_low_12[..., 1][in_harm_sample]))
+            in_b_med = float(np.median(gen_low_12[..., 2][in_harm_sample]))
+            da_shift = ref_a_med - in_a_med
+            db_shift = ref_b_med - in_b_med
+            ab_norm = math.hypot(da_shift, db_shift)
+            if ab_norm > 12.0:
+                ab_scale = 12.0 / ab_norm
+                da_shift *= ab_scale
+                db_shift *= ab_scale
+            ab_weight = 0.45 if is_uni else 0.70
+            gen_low_matched[..., 1] = np.clip(gen_low_12[..., 1] + np.float32(da_shift * ab_weight), 0.0, 255.0)
+            gen_low_matched[..., 2] = np.clip(gen_low_12[..., 2] + np.float32(db_shift * ab_weight), 0.0, 255.0)
+
+        gen_harm_lab = np.clip(gen_low_matched + gen_hi_12, 0.0, 255.0)
+        gen_harm_u8 = np.rint(gen_harm_lab).clip(0, 255).astype(np.uint8)
+        gen_harm_f = cv2.cvtColor(gen_harm_u8, cv2.COLOR_LAB2RGB).astype(np.float32) / np.float32(255.0)
+
+        alpha_high = np.clip((dist - np.float32(0.5)) / np.float32(1.5), 0.0, 1.0)
+        alpha_mid = np.clip((dist - np.float32(0.5)) / np.where(large_or_uni_mask, np.float32(2.5), np.float32(5.0)), 0.0, 1.0)
+        alpha_low = np.clip((dist - np.float32(0.5)) / alpha_low_span, 0.0, 1.0)
+        alpha_high = np.where(bleed_guard, np.float32(1.0), alpha_high)
+        alpha_mid = np.where(bleed_guard & (dist <= 6.0), np.float32(1.0), alpha_mid)
+        alpha_low = np.where(bleed_guard & (dist <= 6.0), np.float32(1.0), alpha_low)
+
         def _build_laplacian_pyr(img_f: np.ndarray, levels: int = 4) -> list[np.ndarray]:
             gp = [img_f]
             for _ in range(levels - 1):
@@ -1576,7 +1749,7 @@ def _blend_inside_mask(rgb, generated, removal, observed, *, seg=None, unilatera
             return lp
 
         lp_orig = _build_laplacian_pyr(orig_safe, levels=4)
-        lp_gen = _build_laplacian_pyr(gen_adj_f, levels=4)
+        lp_gen = _build_laplacian_pyr(gen_harm_f, levels=4)
         a0 = alpha_high
         a1 = cv2.pyrDown(alpha_mid)
         a2 = cv2.pyrDown(cv2.pyrDown(alpha_low))
@@ -1599,17 +1772,18 @@ def _blend_inside_mask(rgb, generated, removal, observed, *, seg=None, unilatera
             blended = cv2.pyrUp(blended, dstsize=(blended_pyr[lv].shape[1], blended_pyr[lv].shape[0])) + blended_pyr[lv]
         blended = np.clip(blended, 0.0, 1.0).astype(np.float32)
 
-    # 4. Local skin PSF softness & zero-mean luminance-modulated sensor grain matching inside mask.
+    # 4. Local skin PSF softness, waxy-face high-pass/pore rescue (eyes locked), and sensor grain match.
     interior_tex = mask_bool & (dist >= 2.0)
-    if int(all_clean_outer.sum()) >= 64 and int(interior_tex.sum()) >= 64:
+    tex_ref_mask = all_clean_outer if int(all_clean_outer.sum()) >= 64 else vis_skin_ref
+    if int(tex_ref_mask.sum()) >= 64 and int(interior_tex.sum()) >= 64:
         orig_gray = cv2.cvtColor(orig_f, cv2.COLOR_RGB2GRAY)
         blend_gray = cv2.cvtColor(blended, cv2.COLOR_RGB2GRAY)
-        lap_out = cv2.Laplacian(orig_gray, cv2.CV_32F)[all_clean_outer]
+        lap_out = cv2.Laplacian(orig_gray, cv2.CV_32F)[tex_ref_mask]
         lap_in = cv2.Laplacian(blend_gray, cv2.CV_32F)[interior_tex]
         sigma_out = float(np.median(np.abs(lap_out - np.median(lap_out))) * 1.4826 / np.sqrt(20.0))
         sigma_in = float(np.median(np.abs(lap_in - np.median(lap_in))) * 1.4826 / np.sqrt(20.0))
 
-        sob_out = np.hypot(cv2.Sobel(orig_gray, cv2.CV_32F, 1, 0), cv2.Sobel(orig_gray, cv2.CV_32F, 0, 1))[all_clean_outer]
+        sob_out = np.hypot(cv2.Sobel(orig_gray, cv2.CV_32F, 1, 0), cv2.Sobel(orig_gray, cv2.CV_32F, 0, 1))[tex_ref_mask]
         sob_in = np.hypot(cv2.Sobel(blend_gray, cv2.CV_32F, 1, 0), cv2.Sobel(blend_gray, cv2.CV_32F, 0, 1))[interior_tex]
         s_out = float(np.percentile(sob_out, 85.0))
         s_in = float(np.percentile(sob_in, 85.0))
@@ -1622,6 +1796,31 @@ def _blend_inside_mask(rgb, generated, removal, observed, *, seg=None, unilatera
                 soft = cv2.GaussianBlur(blended, (0, 0), sigmaX=sigma_psf, sigmaY=sigma_psf)
                 t3 = taper[..., None]
                 blended = blended * (np.float32(1.0) - t3) + soft * t3
+        elif s_out > 0.006 and s_in < 0.80 * s_out:
+            # Waxy-face rescue: clamped high-pass pore boost strictly inside mask_bool & ~eye_protect_guard.
+            eye_protect_guard = np.zeros((256, 256), dtype=bool)
+            if seg_eff is not None and seg_eff.shape == (256, 256):
+                eye_brow_raw = np.isin(seg_eff, (2, 3, 4, 5))
+                if eye_brow_raw.any():
+                    k7_eye = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                    eye_protect_guard = cv2.dilate(eye_brow_raw.astype(np.uint8), k7_eye) > 0
+            pore_domain = mask_bool & (~eye_protect_guard)
+            if pore_domain.any():
+                blend_u8_p = np.rint(np.clip(blended, 0.0, 1.0) * np.float32(255.0)).clip(0, 255).astype(np.uint8)
+                blend_lab_p = cv2.cvtColor(blend_u8_p, cv2.COLOR_RGB2LAB).astype(np.float32)
+                l_ch = blend_lab_p[..., 0]
+                l_low_p = cv2.GaussianBlur(l_ch, (0, 0), sigmaX=2.2, sigmaY=2.2)
+                l_hi = l_ch - l_low_p
+                gain_hi = float(np.clip(math.sqrt(s_out / max(s_in, 1e-3)), 1.0, 1.35))
+                l_hi_boost = np.clip(np.float32(gain_hi) * l_hi, np.float32(-14.0), np.float32(14.0))
+                l_target = np.clip(l_low_p + l_hi_boost, 0.0, 255.0)
+                pore_w = taper * pore_domain.astype(np.float32)
+                blend_lab_p[..., 0] = np.clip(l_ch + pore_w * (l_target - l_ch), 0.0, 255.0)
+                boosted_u8 = np.rint(blend_lab_p).clip(0, 255).astype(np.uint8)
+                boosted_f = cv2.cvtColor(boosted_u8, cv2.COLOR_LAB2RGB).astype(np.float32) / np.float32(255.0)
+                blended = blended.copy()
+                blended[pore_domain] = boosted_f[pore_domain]
+                blend_gray = cv2.cvtColor(blended, cv2.COLOR_RGB2GRAY)
 
         if sigma_out >= (1.5 / 255.0) and sigma_out > 1.25 * sigma_in:
             sigma_add = min(0.035, float(np.sqrt(max(0.0, sigma_out ** 2 - sigma_in ** 2))))
@@ -1824,6 +2023,7 @@ class HookConfig:
     mirror_seed_midline: bool = False
     codebook_prior_path: str | Path | None = None
     codebook_prior_enabled: bool = True
+    hole_fill_mode: str = "white"
 
 
 _CENTRAL_FACE_CELLS_256 = np.array(
@@ -2249,7 +2449,61 @@ class CompletionAdapter:
             x = F.interpolate(image[active] * visible, size=(512, 512), mode="bilinear", align_corners=False)
             x = x / support.clamp_min(1e-8)
             m = F.interpolate(mask[active], size=(512, 512), mode="nearest")
-            x = (x * (1 - m) + m) * 2 - 1
+            fill_mode = getattr(hook_cfg, "hole_fill_mode", "white") if hook_cfg is not None else "white"
+            need(fill_mode in ("white", "harmonic_skin"), "Unsupported hole_fill_mode.")
+            if fill_mode == "harmonic_skin":
+                import cv2
+
+                act_imgs = image[active].detach().cpu().numpy()  # (B, 3, 256, 256) float32 [0,1]
+                act_masks = mask[active].detach().cpu().numpy()  # (B, 1, 256, 256) float32 {0,1}
+                act_skins = (
+                    skin_mask[active].detach().cpu().numpy()
+                    if skin_mask is not None
+                    else None
+                )
+                filled_list = []
+                for bi in range(act_imgs.shape[0]):
+                    img_hwc = np.transpose(act_imgs[bi], (1, 2, 0))
+                    hole_bool = act_masks[bi, 0] > 0.5
+                    hole_u8 = hole_bool.astype(np.uint8)
+                    vis_bool = ~hole_bool
+                    img_u8 = np.rint(np.clip(img_hwc, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)
+                    # Zero masked pixels before inpaint so occluded RGB can never influence pre-fill.
+                    img_u8_clean = np.where(vis_bool[..., None], img_u8, np.uint8(0))
+                    telea_u8 = cv2.inpaint(img_u8_clean, hole_u8, 5, cv2.INPAINT_TELEA)
+                    orig_lab_b = cv2.cvtColor(img_u8_clean, cv2.COLOR_RGB2LAB).astype(np.float32)
+                    ref_skin = (
+                        vis_bool & (act_skins[bi, 0] > 0.5)
+                        if act_skins is not None
+                        else vis_bool
+                    )
+                    if int(ref_skin.sum()) < 32:
+                        ref_skin = vis_bool
+                    upper_ref = ref_skin.copy()
+                    upper_ref[142:, :] = False
+                    anchor_mask = upper_ref if int(upper_ref.sum()) >= 120 else ref_skin
+                    if anchor_mask.any():
+                        skin_med = np.array(
+                            [np.median(orig_lab_b[..., c][anchor_mask]) for c in range(3)],
+                            dtype=np.float32,
+                        )
+                    else:
+                        skin_med = np.array([150.0, 138.0, 140.0], dtype=np.float32)
+                    tel_lab = cv2.cvtColor(telea_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+                    for c in range(3):
+                        tel_lab[..., c] = np.where(
+                            hole_bool,
+                            tel_lab[..., c] * np.float32(0.65) + np.float32(0.35) * skin_med[c],
+                            tel_lab[..., c],
+                        )
+                    harm_u8 = cv2.cvtColor(np.rint(np.clip(tel_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2RGB)
+                    harm_chw = np.transpose(harm_u8.astype(np.float32) / np.float32(255.0), (2, 0, 1))
+                    filled_list.append(harm_chw)
+                fill_t = torch.from_numpy(np.stack(filled_list, axis=0)).to(dtype=image.dtype, device=image.device)
+                fill_512 = F.interpolate(fill_t, size=(512, 512), mode="bilinear", align_corners=False)
+                x = (x * (1 - m) + fill_512 * m) * 2 - 1
+            else:
+                x = (x * (1 - m) + m) * 2 - 1
             self.input512 = x.detach().cpu().numpy().copy()
             if forward_event:
                 forward_event("entered")
@@ -2355,15 +2609,18 @@ def _run_completion_candidate(
         dil = (cv2.dilate(infer_mask.astype(np.uint8), k) > 0) & observed
         if dilation_guard is not None:
             dil = (dil & (~dilation_guard)) | (infer_mask != 0)
-        elif "onnxruntime" in sys.modules:
+        else:
             try:
+                _ensure_bisenet_ofiq_loaded()
                 from .automatic_covering import _eye_exclusion_mask_from_106, _run_landmarks_106
 
                 eye_poly = _eye_exclusion_mask_from_106(_run_landmarks_106(rgb), dilate_px=3)
                 if eye_poly.any() and not (orig_removal.astype(bool) & eye_poly).any():
                     dil = (dil & (~eye_poly)) | (infer_mask != 0)
-            except _onnx_catch_errors():
-                pass
+            except _onnx_catch_errors() as exc:
+                logging.getLogger(__name__).warning(
+                    "Completion eye-guard 106-landmark fallback (%s): %s", type(exc).__name__, exc
+                )
         if float(dil.mean()) < 0.80:
             eff_mask = dil.astype(np.uint8)
 
@@ -2380,6 +2637,7 @@ def _run_completion_candidate(
             or hook_cfg.w_in_64 < 0.999
             or hook_cfg.w_in_128 < 0.999
             or hook_cfg.mirror_seed_midline
+            or hook_cfg.hole_fill_mode != "white"
             or has_prior
         )
         else None
@@ -2689,10 +2947,15 @@ def _composite_full_context_output(
     return output, completed
 
 
-def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=1, q_threshold=78, context_rgb=None):
+_AUTO_MAX_PASSES = object()
+
+
+def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=_AUTO_MAX_PASSES, q_threshold=78, context_rgb=None):
     """Return one plausible completion; no restoration, detection or extra mask margin."""
     started = time.monotonic()
-    need(type(max_passes) is int and 1 <= max_passes <= 3, "max_passes must be an integer between 1 and 3.")
+    auto_max_passes = max_passes is _AUTO_MAX_PASSES
+    if not auto_max_passes:
+        need(type(max_passes) is int and 1 <= max_passes <= 3, "max_passes must be an integer between 1 and 3.")
     need(type(q_threshold) is int and 0 <= q_threshold <= 100, "q_threshold must be an integer between 0 and 100.")
     if context_rgb is not None:
         need(
@@ -2700,6 +2963,18 @@ def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=
             "Expected an exact RGB256 uint8 context canvas.",
         )
     removal, bounds, visibility = validate_arrays(rgb, mask, prepared_bounds)
+    if auto_max_passes:
+        _raw_vis_pct = visibility.get("face_roi_occlusion_pct")
+        _vis_roi_pct = (
+            float(_raw_vis_pct)
+            if (
+                isinstance(_raw_vis_pct, (int, float, np.integer, np.floating))
+                and not isinstance(_raw_vis_pct, (bool, np.bool_))
+                and math.isfinite(float(_raw_vis_pct))
+            )
+            else 0.0
+        )
+        max_passes = 3 if (visibility.get("coverage_tier") == "caution" or _vis_roi_pct >= 45.0) else 1
     contract = model_contract()
     if not removal.any():
         return {"output_rgb": rgb.copy(), "completed_rgb": rgb.astype(np.float32) / np.float32(255),
@@ -2919,6 +3194,7 @@ def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=
                             w_in_128=0.15,
                             adain_alpha=0.55,
                             dilate_infer_px=0,
+                            hole_fill_mode="harmonic_skin",
                         ),
                     )
                 elif (is_large_mask or face_roi_pct >= 20.0) and min(c1_clr, c2_clr) < 65 and not (c1_veto or c2_veto):
@@ -2943,9 +3219,10 @@ def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=
                                 w_in_128=0.15,
                                 adain_alpha=0.55,
                                 dilate_infer_px=0,
+                                hole_fill_mode="harmonic_skin",
                             ),
                         )
-                elif is_large_mask:
+                elif is_large_mask or face_roi_pct >= 45.0:
                     c3 = _run_cand(
                         work_f,
                         work_mask,
@@ -2956,6 +3233,7 @@ def complete(rgb, mask, prepared_bounds=None, *, forward_event=None, max_passes=
                             w_in_128=0.15,
                             adain_alpha=0.55,
                             dilate_infer_px=0,
+                            hole_fill_mode="harmonic_skin",
                         ),
                     )
                 else:

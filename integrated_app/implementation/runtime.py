@@ -351,8 +351,10 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
             self.last_forward_sites = ()
             self.last_base_calls = 0
             self.last_telemetry = {}
+            self.last_y_512 = None
             self.eval()
             self.requires_grad_(False)
+            self._all_frozen_tensors = tuple(self.parameters())
             setattr(self.base, _OWNER_ATTRIBUTE, weakref.ref(self))
 
         @property
@@ -384,8 +386,26 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
             need(isinstance(owner, weakref.ReferenceType) and owner() is self, "Exclusive owned base required.")
             return {"pass": True, "frozen_tensors": contract["frozen_tensors"], "model": "v3"}
 
-        def restore_canvas(self, canvas, observed=None):
-            """Run one frozen Pre-Conditioned CodeFormer V3.4 restoration on a 256x256 RGB8 canvas."""
+        def _validate_fast_invariants(self):
+            need(not torch.is_grad_enabled() and not torch.is_inference_mode_enabled(),
+                 "Use torch.no_grad; gradient/inference_mode runtime refused.")
+            need(not self.training and all(not module.training for module in self.modules()),
+                 "Frozen runtime must remain in eval mode.")
+            owner = getattr(self.base, _OWNER_ATTRIBUTE, None)
+            need(isinstance(owner, weakref.ReferenceType) and owner() is self, "Exclusive owned base required.")
+            params = tuple(self.parameters())
+            need(len(self._all_frozen_tensors) == len(params) == contract["frozen_tensors"]
+                 and all(not p.requires_grad and p.grad is None and p.device.type == "cpu" and p.dtype == torch.float32
+                         for p in params),
+                 "Exact 859 frozen CPU FP32 parameters with requires_grad=False required.")
+
+        def restore_canvas(self, canvas, observed=None, *, verify_weights: bool = True):
+            """Run one frozen Pre-Conditioned CodeFormer V3.4 restoration on a 256x256 RGB8 canvas.
+
+            Defaults to ``verify_weights=True`` (full canonical SHA-256 pre/post-forward). Verified
+            single-shot callers that just executed ``load_frozen_cpu_restorer()`` may explicitly
+            opt out via ``verify_weights=False`` to run fast structural invariants only.
+            """
             need(not torch.is_grad_enabled() and not torch.is_inference_mode_enabled(),
                  "Use torch.no_grad; gradient/inference_mode runtime refused.")
             need(isinstance(canvas, np.ndarray) and canvas.shape == (256, 256, 3) and canvas.dtype == np.uint8,
@@ -397,14 +417,22 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                      "256x256 bool observed mask required.")
                 obs_np = observed
             need(self._forward_lock.acquire(blocking=False), "Nested/concurrent forward refused.")
-            self.last_forward_sites, self.last_base_calls, self.last_telemetry = (), 0, {}
+            self.last_forward_sites, self.last_base_calls, self.last_telemetry, self.last_y_512 = (), 0, {}, None
             try:
-                self.validate_invariants()
+                if verify_weights:
+                    self.validate_invariants()
+                else:
+                    self._validate_fast_invariants()
                 with torch.autocast(device_type="cpu", enabled=False):
                     inp_t = torch.from_numpy(canvas.transpose(2, 0, 1).copy()).to(dtype=torch.float32)[None] / 255.0
                     obs_t = torch.from_numpy(obs_np.astype(np.float32))[None, None]
                     out = self.v34(inp_t, obs_t)
                     v34_raw = out["y_256"][0].detach().cpu().numpy().transpose(1, 2, 0).astype(np.float32, copy=True)
+                    y_512_t = out.get("y_512")
+                    if y_512_t is not None:
+                        self.last_y_512 = (
+                            y_512_t[0].detach().cpu().numpy().transpose(1, 2, 0).astype(np.float32, copy=True)
+                        )
                     telemetry = {
                         "arch_variant": "v34",
                         "w_pred": float(out["w_pred"].detach().cpu().item()),
@@ -417,7 +445,10 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                      and np.isfinite(v34_raw).all() and 0.0 <= float(v34_raw.min()) <= float(v34_raw.max()) <= 1.0,
                      "Invalid V3.4 output schema.")
                 self.last_forward_sites, self.last_base_calls, self.last_telemetry = SITES, 1, telemetry
-                self.validate_invariants()
+                if verify_weights:
+                    self.validate_invariants()
+                else:
+                    self._validate_fast_invariants()
                 return v34_raw
             finally:
                 self._forward_lock.release()
@@ -482,7 +513,11 @@ def prepare_crop(rgb):
     canvas.paste(Image.fromarray(rgb), (left, top))
     support = Image.new("L", (side, side), 0)
     support.paste(255, (left, top, left + width, top + height))
-    target = np.asarray(canvas.resize((256, 256), Image.Resampling.BILINEAR)).copy()
+    if side > 256:
+        import cv2
+        target = cv2.resize(np.asarray(canvas), (256, 256), interpolation=cv2.INTER_AREA).copy()
+    else:
+        target = np.asarray(canvas.resize((256, 256), Image.Resampling.BILINEAR)).copy()
     observed = np.asarray(support.resize((256, 256), Image.Resampling.NEAREST)).copy() > 0
     mask = np.zeros((256, 256), dtype=bool)
     yy, xx = np.nonzero(observed)
@@ -499,9 +534,40 @@ def prepare_crop(rgb):
     return target, observed, mask, geometry
 
 
-def delivered_views(raw, canvas, observed):
+def unpad_mask_to_native(mask_256, native_shape, geometry=None):
+    """Project a prepare_crop() letterbox-padded (256,256) mask back to exact (H,W) native space."""
+    import cv2
+    import numpy as np
+
+    nh, nw = int(native_shape[0]), int(native_shape[1])
+    if nh <= 0 or nw <= 0:
+        return np.zeros((max(0, nh), max(0, nw)), dtype=bool)
+    arr = np.asarray(mask_256)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    if arr.shape[:2] == (nh, nw) and nh != nw:
+        return arr > 0
+    side = max(nh, nw)
+    if isinstance(geometry, dict) and geometry.get("native_size") == [nw, nh]:
+        offset = geometry.get("native_center_offset")
+        if isinstance(offset, (list, tuple)) and len(offset) == 2:
+            left, top = int(offset[0]), int(offset[1])
+        else:
+            left, top = (side - nw) // 2, (side - nh) // 2
+    else:
+        left, top = (side - nw) // 2, (side - nh) // 2
+    sq = cv2.resize(
+        (arr > 0).astype(np.uint8),
+        (side, side),
+        interpolation=cv2.INTER_NEAREST,
+    )
+    return sq[top : top + nh, left : left + nw] > 0
+
+
+def delivered_views(raw, canvas, observed, *, rounding="floor"):
     """Compose exact prepared pixels outside support for both RAW and PNG."""
     import numpy as np
+    need(rounding in ("floor", "rint"), "rounding must be 'floor' or 'rint'.")
     need(isinstance(raw, np.ndarray) and raw.shape == (256, 256, 3) and raw.dtype == np.float32
          and np.isfinite(raw).all() and raw.min() >= 0 and raw.max() <= 1
          and isinstance(canvas, np.ndarray) and canvas.shape == raw.shape and canvas.dtype == np.uint8
@@ -509,6 +575,9 @@ def delivered_views(raw, canvas, observed):
          "Invalid restoration pixels or support.")
     raw = raw.copy()
     raw[~observed] = canvas[~observed].astype(np.float32) / np.float32(255)
-    pixels = np.floor(raw * np.float32(255)).astype(np.uint8)
+    if rounding == "rint":
+        pixels = np.clip(np.rint(raw * np.float32(255)), 0, 255).astype(np.uint8)
+    else:
+        pixels = np.floor(raw * np.float32(255)).astype(np.uint8)
     pixels[~observed] = canvas[~observed]
     return raw, pixels

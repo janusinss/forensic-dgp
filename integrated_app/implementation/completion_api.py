@@ -46,6 +46,177 @@ STATE = {'uncertain': False, 'active_worker': False, 'detector_calls': 0, 'compl
 HEX = re.compile(r'^[0-9a-f]{32}$')
 
 
+def _locate_small_face_box(rgb: np.ndarray) -> list[int] | None:
+    """Locate primary face box [x, y, w, h] via SCRFD/YuNet with bounded exception fallback."""
+    if not (isinstance(rgb, np.ndarray) and rgb.dtype == np.uint8 and rgb.shape == (256, 256, 3)):
+        return None
+    from .completion_runtime import _onnx_catch_errors
+
+    try:
+        import cv2
+        from .capture_worker import scan_face_records
+
+        records = scan_face_records(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    except _onnx_catch_errors() as exc:
+        logging.getLogger(__name__).warning('_locate_small_face_box fallback (%s): %s', type(exc).__name__, exc)
+        return None
+    if not records:
+        return None
+    best_box = None
+    best_rank = -1.0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        box = rec.get('box')
+        if not (isinstance(box, (list, tuple)) and len(box) == 4):
+            continue
+        try:
+            bx, by, bw, bh = (int(round(float(v))) for v in box)
+            score = float(rec.get('score', 0.5))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score) or bw < 12 or bh < 12 or score < 0.45:
+            continue
+        bx = max(0, min(255, bx))
+        by = max(0, min(255, by))
+        bw = max(1, min(256 - bx, bw))
+        bh = max(1, min(256 - by, bh))
+        rank = score * math.sqrt(float(bw * bh))
+        if rank > best_rank:
+            best_rank = rank
+            best_box = [bx, by, bw, bh]
+    return best_box
+
+
+def _compute_framing_parity(
+    detect_rgb: np.ndarray,
+    observed: np.ndarray,
+    face_roi_bool: np.ndarray,
+    face_roi_source: str,
+    bounds: list[int],
+) -> dict:
+    """Compute Step 1 framing parity metrics and optional crop-shim face box for uncropped scenes."""
+    obs_pixels = max(1, int(observed.sum()))
+    obs_h = max(1, int(bounds[3]) - int(bounds[1]))
+    roi_pixels = int(face_roi_bool.sum())
+    face_roi_fraction = float(roi_pixels) / float(obs_pixels)
+    roi_box = None
+    if roi_pixels > 0:
+        ys_r, xs_r = np.nonzero(face_roi_bool)
+        rx0, ry0 = int(xs_r.min()), int(ys_r.min())
+        rx1, ry1 = int(xs_r.max()) + 1, int(ys_r.max()) + 1
+        roi_box = [rx0, ry0, max(1, rx1 - rx0), max(1, ry1 - ry0)]
+        face_box_height_ratio = float(ry1 - ry0) / float(obs_h)
+    else:
+        face_box_height_ratio = 0.0
+
+    shim_box = None
+    if face_roi_source == 'static_ellipse' or face_roi_fraction < 0.08:
+        det_box = _locate_small_face_box(detect_rgb)
+        if det_box is not None:
+            det_area_frac = float(det_box[2] * det_box[3]) / float(obs_pixels)
+            det_h_ratio = float(det_box[3]) / float(obs_h)
+            if face_roi_source == 'static_ellipse' and det_area_frac < 0.08:
+                face_roi_fraction = det_area_frac
+                face_box_height_ratio = det_h_ratio
+                shim_box = det_box
+            elif face_roi_fraction < 0.08:
+                face_box_height_ratio = det_h_ratio
+                shim_box = det_box
+        elif face_roi_fraction < 0.08 and face_roi_source != 'static_ellipse' and roi_box is not None:
+            if roi_box[2] >= 12 and roi_box[3] >= 12:
+                shim_box = roi_box
+
+    uncropped = face_roi_fraction < 0.08
+    return {
+        'status': 'uncropped_warning' if uncropped else 'ok',
+        'face_roi_fraction': round(float(face_roi_fraction), 4),
+        'face_box_height_ratio': round(float(face_box_height_ratio), 4),
+        'recommended_action': (
+            'Crop tighter around the face in Step 1 for higher segmentation and completion clarity.'
+            if uncropped
+            else None
+        ),
+        'crop_shim_box': shim_box if uncropped else None,
+    }
+
+
+def _crop_shim_rect_from_box(face_box: list[int] | None) -> tuple[int, int, int, int] | None:
+    """Build a padded square crop rect [x0, y0, x1, y1] around a small face box for propose() shim."""
+    if not (isinstance(face_box, (list, tuple)) and len(face_box) == 4):
+        return None
+    bx, by, bw, bh = (int(v) for v in face_box)
+    if bw < 12 or bh < 12:
+        return None
+    cx = float(bx) + 0.5 * float(bw)
+    cy = float(by) + 0.45 * float(bh)
+    side = max(int(round(max(bw, bh) * 2.2)), 48)
+    side = min(side, 256)
+    if side >= 224:
+        return None
+    x0 = max(0, min(256 - side, int(round(cx - 0.5 * float(side)))))
+    y0 = max(0, min(256 - side, int(round(cy - 0.5 * float(side)))))
+    return (x0, y0, x0 + side, y0 + side)
+
+
+def _connected_exterior_matte_mask(
+    iso_rgb: np.ndarray,
+    final_rgb: np.ndarray,
+    mask_u8: np.ndarray,
+    observed_bool: np.ndarray,
+    *,
+    drift_tol: int = 8,
+) -> np.ndarray:
+    """Detect #808080 matte halo drift (|pixel - 128| <= drift_tol) strictly on connected exterior border."""
+    import cv2
+
+    iso_is_128 = (
+        (iso_rgb[..., 0] == 128)
+        & (iso_rgb[..., 1] == 128)
+        & (iso_rgb[..., 2] == 128)
+    )
+    iso_near_128 = np.abs(iso_rgb.astype(np.int16) - np.int16(128)).max(axis=2) <= int(drift_tol)
+    final_near_128 = np.abs(final_rgb.astype(np.int16) - np.int16(128)).max(axis=2) <= int(drift_tol)
+
+    obs_u8 = observed_bool.astype(np.uint8)
+    k3 = np.ones((3, 3), np.uint8)
+    obs_eroded = cv2.erode(obs_u8, k3, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    ext_seed = observed_bool & (~obs_eroded)
+    if not ext_seed.any():
+        ext_seed = np.zeros((256, 256), dtype=bool)
+        ext_seed[0, :] = True
+        ext_seed[-1, :] = True
+        ext_seed[:, 0] = True
+        ext_seed[:, -1] = True
+
+    # Connected exterior #808080 (+/- drift_tol) matte component of the isolated input.
+    _, lbl_iso = cv2.connectedComponents(iso_near_128.astype(np.uint8), connectivity=4)
+    seed_iso_labels = set(np.unique(lbl_iso[ext_seed & iso_near_128]).tolist()) - {0}
+    ext_iso_matte = (
+        np.isin(lbl_iso, list(seed_iso_labels))
+        if seed_iso_labels
+        else np.zeros((256, 256), dtype=bool)
+    )
+
+    # Allow 1-px exterior collar inside mask where final drifted within |pixel - 128| <= drift_tol,
+    # still strictly requiring 4-connected path back to the exterior observed border (never interior skin!).
+    ext_iso_dil = cv2.dilate(ext_iso_matte.astype(np.uint8), k3) > 0
+    ext_cand = (
+        (ext_iso_matte & (mask_u8 == 0))
+        | (ext_iso_matte & (mask_u8 != 0) & final_near_128)
+        | (ext_iso_dil & (mask_u8 != 0) & final_near_128)
+    )
+    _, lbl_cand = cv2.connectedComponents(ext_cand.astype(np.uint8), connectivity=4)
+    seed_cand_labels = set(np.unique(lbl_cand[ext_seed & ext_cand]).tolist()) - {0}
+    ext_clean = (
+        np.isin(lbl_cand, list(seed_cand_labels))
+        if seed_cand_labels
+        else np.zeros((256, 256), dtype=bool)
+    )
+    # Preserve exact neutral_bg on any exact (128,128,128) exterior pixels outside mask.
+    return ext_clean | (iso_is_128 & ext_iso_matte & (mask_u8 == 0))
+
+
 def _finite_pct(value, default: float = 0.0) -> float:
     if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_)):
         fval = float(value)
@@ -461,6 +632,7 @@ def prepare(original, image, metadata_raw):
         else:
             face_roi_bounds = list(bounds)
         face_roi_source = str(roi_geo['source'])
+        framing_parity = _compute_framing_parity(detect_rgb, observed, face_roi_bool, face_roi_source, bounds)
         save(path / 'face-roi.png', face_roi_raw)
         input_source_name = 'restoration-full-bg.png' if is_full_bg else 'restoration-result.png'
         save(path/'session.json', canonical({'session_id': ident, 'input_sha256': sha(image), 'bounds': bounds,
@@ -472,6 +644,7 @@ def prepare(original, image, metadata_raw):
                               'context_pin': context_pin,
                               'input_source_name': input_source_name,
                               'face_roi_mask': face_roi_bool.copy(),
+                              'framing_parity': framing_parity,
                               'bounds': bounds, 'restoration': metadata, 'proposals': {}, 'review': None}
             registered = True
     finally:
@@ -482,7 +655,8 @@ def prepare(original, image, metadata_raw):
             'face_roi_png': restoration.url(face_roi_raw),
             'face_roi_bounds': face_roi_bounds,
             'face_roi_pixels': face_roi_pixels,
-            'face_roi_source': face_roi_source}
+            'face_roi_source': face_roi_source,
+            'framing_parity': framing_parity}
 
 
 def run_worker(record, kind, mask=None):
@@ -639,29 +813,81 @@ def propose(ident):
         context_rgb = read_png(ctx_raw, 'RGB')
     detect_rgb = context_rgb if context_rgb is not None else rgb
 
+    framing_parity = dict(record.get('framing_parity') or {})
+    shim_rect = None
+    if framing_parity.get('status') == 'uncropped_warning':
+        shim_box = framing_parity.get('crop_shim_box') or _locate_small_face_box(detect_rgb)
+        shim_rect = _crop_shim_rect_from_box(shim_box)
+    crop_shim_applied = False
+    crop_shim_clipped_px = 0
+
     if _load_onnx_sessions() is not None:
         # Fast in-process path: run lightweight ResUNetV2 segmenter (~80ms CPU) + ONNX surgical fusion.
         started = time.monotonic()
         output = record['path'] / ('detector-' + uuid.uuid4().hex) / 'output'
         output.mkdir(parents=True)
-        v2_prob = predict_in_process_v2(detect_rgb)
-        learned_v2_active = v2_prob is not None
-        probability = v2_prob if learned_v2_active else np.zeros((256, 256), dtype=np.float32)
-        raw, base_proposed, det_meta = proposal_from_probability(probability, observed)
-        det_meta = {
-            **det_meta,
-            'detector_backend': 'onnx_plus_resunet_v2_in_process' if learned_v2_active else 'onnx_in_process_fast_path',
-            'subprocess_skipped': True,
-            'learned_v2_active': learned_v2_active,
-        }
-        with (output / 'detector-probability.npy').open('xb') as stream:
-            np.save(stream, probability, allow_pickle=False)
-        save(output / 'detector-raw-mask.png', png(raw))
-        save(output / 'detector-proposed-mask.png', png(base_proposed))
-        save(output / 'receipt.json', canonical(det_meta))
-        proposed, auto_meta = detect_face_covering(detect_rgb, probability, base_proposed, observed, learned_v2=learned_v2_active)
-        proposed_raw = png(proposed)
-        save(output / 'auto-proposed-mask.png', proposed_raw)
+        if shim_rect is not None:
+            import cv2
+
+            sx0, sy0, sx1, sy1 = shim_rect
+            crop_rgb_256 = cv2.resize(detect_rgb[sy0:sy1, sx0:sx1], (256, 256), interpolation=cv2.INTER_CUBIC)
+            crop_obs_256 = cv2.resize(
+                observed[sy0:sy1, sx0:sx1].astype(np.uint8), (256, 256), interpolation=cv2.INTER_NEAREST
+            ) > 0
+            v2_prob_crop = predict_in_process_v2(crop_rgb_256)
+            learned_v2_active = v2_prob_crop is not None
+            crop_prob = v2_prob_crop if learned_v2_active else np.zeros((256, 256), dtype=np.float32)
+            _, crop_base, _ = proposal_from_probability(crop_prob, crop_obs_256)
+            crop_proposed, auto_meta = detect_face_covering(
+                crop_rgb_256, crop_prob, crop_base, crop_obs_256, learned_v2=learned_v2_active
+            )
+            probability = np.zeros((256, 256), dtype=np.float32)
+            prob_back = cv2.resize(crop_prob.astype(np.float32), (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_LINEAR)
+            probability[sy0:sy1, sx0:sx1] = np.clip(prob_back, 0.0, 1.0).astype(np.float32)
+            probability[~observed] = 0.0
+            raw, base_proposed, det_meta = proposal_from_probability(probability, observed)
+            proposed = np.zeros((256, 256), dtype=np.uint8)
+            mask_back = cv2.resize(crop_proposed, (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_NEAREST)
+            proposed[sy0:sy1, sx0:sx1] = np.where(mask_back >= 128, 255, 0).astype(np.uint8)
+            pre_clip_px = int((proposed > 0).sum())
+            proposed[~observed] = 0
+            crop_shim_clipped_px = pre_clip_px - int((proposed > 0).sum())
+            crop_shim_applied = True
+            det_meta = {
+                **det_meta,
+                'detector_backend': 'onnx_plus_resunet_v2_in_process' if learned_v2_active else 'onnx_in_process_fast_path',
+                'subprocess_skipped': True,
+                'learned_v2_active': learned_v2_active,
+                'crop_shim_applied': True,
+                'crop_shim_rect': [sx0, sy0, sx1, sy1],
+                'crop_shim_clipped_px': int(crop_shim_clipped_px),
+            }
+            with (output / 'detector-probability.npy').open('xb') as stream:
+                np.save(stream, probability, allow_pickle=False)
+            save(output / 'detector-raw-mask.png', png(raw))
+            save(output / 'detector-proposed-mask.png', png(base_proposed))
+            save(output / 'receipt.json', canonical(det_meta))
+            proposed_raw = png(proposed)
+            save(output / 'auto-proposed-mask.png', proposed_raw)
+        else:
+            v2_prob = predict_in_process_v2(detect_rgb)
+            learned_v2_active = v2_prob is not None
+            probability = v2_prob if learned_v2_active else np.zeros((256, 256), dtype=np.float32)
+            raw, base_proposed, det_meta = proposal_from_probability(probability, observed)
+            det_meta = {
+                **det_meta,
+                'detector_backend': 'onnx_plus_resunet_v2_in_process' if learned_v2_active else 'onnx_in_process_fast_path',
+                'subprocess_skipped': True,
+                'learned_v2_active': learned_v2_active,
+            }
+            with (output / 'detector-probability.npy').open('xb') as stream:
+                np.save(stream, probability, allow_pickle=False)
+            save(output / 'detector-raw-mask.png', png(raw))
+            save(output / 'detector-proposed-mask.png', png(base_proposed))
+            save(output / 'receipt.json', canonical(det_meta))
+            proposed, auto_meta = detect_face_covering(detect_rgb, probability, base_proposed, observed, learned_v2=learned_v2_active)
+            proposed_raw = png(proposed)
+            save(output / 'auto-proposed-mask.png', proposed_raw)
         result_meta = det_meta
         supervisor = {
             'seconds': time.monotonic() - started,
@@ -682,17 +908,73 @@ def propose(ident):
         base_proposed = read_png(proposed_raw, 'L')
         expected = proposal_from_probability(probability, observed)
         need(np.array_equal(raw, expected[0]) and np.array_equal(base_proposed, expected[1]), 'Detector proposal replay differs.')
-        proposed, auto_meta = detect_face_covering(detect_rgb, probability, base_proposed, observed)
+        if shim_rect is not None:
+            import cv2
+
+            sx0, sy0, sx1, sy1 = shim_rect
+            crop_rgb_256 = cv2.resize(detect_rgb[sy0:sy1, sx0:sx1], (256, 256), interpolation=cv2.INTER_CUBIC)
+            crop_prob_256 = np.clip(
+                cv2.resize(probability[sy0:sy1, sx0:sx1].astype(np.float32), (256, 256), interpolation=cv2.INTER_LINEAR),
+                0.0,
+                1.0,
+            ).astype(np.float32)
+            crop_base_256 = np.where(
+                cv2.resize(base_proposed[sy0:sy1, sx0:sx1], (256, 256), interpolation=cv2.INTER_NEAREST) >= 128,
+                255,
+                0,
+            ).astype(np.uint8)
+            crop_obs_256 = cv2.resize(
+                observed[sy0:sy1, sx0:sx1].astype(np.uint8), (256, 256), interpolation=cv2.INTER_NEAREST
+            ) > 0
+            crop_proposed, auto_meta = detect_face_covering(crop_rgb_256, crop_prob_256, crop_base_256, crop_obs_256)
+            proposed = np.zeros((256, 256), dtype=np.uint8)
+            mask_back = cv2.resize(crop_proposed, (sx1 - sx0, sy1 - sy0), interpolation=cv2.INTER_NEAREST)
+            proposed[sy0:sy1, sx0:sx1] = np.where(mask_back >= 128, 255, 0).astype(np.uint8)
+            pre_clip_px = int((proposed > 0).sum())
+            proposed[~observed] = 0
+            crop_shim_clipped_px = pre_clip_px - int((proposed > 0).sum())
+            crop_shim_applied = True
+        else:
+            proposed, auto_meta = detect_face_covering(detect_rgb, probability, base_proposed, observed)
         proposed_raw = png(proposed)
         auto_mask_path = output / 'auto-proposed-mask.png'
         if not auto_mask_path.exists():
             save(auto_mask_path, proposed_raw)
         result_meta = result['metadata']
 
+    framing_meta = {
+        **framing_parity,
+        'crop_shim_applied': bool(crop_shim_applied),
+        'crop_shim_rect': list(shim_rect) if (crop_shim_applied and shim_rect is not None) else None,
+        'crop_shim_clipped_px': int(crop_shim_clipped_px),
+    }
+
     if proposed.any():
-        proposal_visibility = auto_meta.get('visibility') if isinstance(auto_meta.get('visibility'), dict) else visibility_check256(
-            np.where(observed, proposed, 255).astype(np.uint8), observed=observed, rgb=detect_rgb
-        )
+        if crop_shim_applied:
+            pre_shim_vis = auto_meta.get('visibility') if isinstance(auto_meta.get('visibility'), dict) else None
+            proposal_visibility = visibility_check256(
+                np.where(observed, proposed, 255).astype(np.uint8), observed=observed, rgb=detect_rgb
+            )
+            if crop_shim_clipped_px > 0:
+                proposal_visibility = {
+                    **proposal_visibility,
+                    'crop_shim_clipped_px': int(crop_shim_clipped_px),
+                    'crop_shim_clipped_warning': (
+                        f'{crop_shim_clipped_px} shimmed proposal pixel(s) fell outside observed bounds and were clipped.'
+                    ),
+                }
+            if isinstance(auto_meta, dict):
+                auto_meta = {
+                    **auto_meta,
+                    'pre_shim_visibility': pre_shim_vis,
+                    'visibility': proposal_visibility,
+                    'delivered_pixels': int((proposed > 0).sum()),
+                    'crop_shim_clipped_px': int(crop_shim_clipped_px),
+                }
+        else:
+            proposal_visibility = auto_meta.get('visibility') if isinstance(auto_meta.get('visibility'), dict) else visibility_check256(
+                np.where(observed, proposed, 255).astype(np.uint8), observed=observed, rgb=detect_rgb
+            )
     else:
         proposal_visibility = {
             'rejected': False,
@@ -702,6 +984,19 @@ def propose(ident):
             'rejection_reason': None,
             'obliterated_features': [],
         }
+        if crop_shim_applied and crop_shim_clipped_px > 0:
+            proposal_visibility['crop_shim_clipped_px'] = int(crop_shim_clipped_px)
+            proposal_visibility['crop_shim_clipped_warning'] = (
+                f'All {crop_shim_clipped_px} shimmed proposal pixel(s) fell outside observed bounds and were clipped.'
+            )
+            if isinstance(auto_meta, dict):
+                auto_meta = {
+                    **auto_meta,
+                    'pre_shim_visibility': auto_meta.get('visibility') if isinstance(auto_meta.get('visibility'), dict) else None,
+                    'visibility': proposal_visibility,
+                    'delivered_pixels': 0,
+                    'crop_shim_clipped_px': int(crop_shim_clipped_px),
+                }
 
     operating_condition = _merge_completion_operating_condition(record.get('restoration'), proposal_visibility)
     prop_occ_pct = _finite_pct(proposal_visibility.get('face_roi_occlusion_pct'), 0.0)
@@ -712,6 +1007,7 @@ def propose(ident):
         'face_roi_occlusion_pct': prop_occ_pct,
         'coverage_tier': str(proposal_visibility.get('coverage_tier', 'ok')),
         'operating_condition': operating_condition,
+        'framing_parity': framing_meta,
         'proposed_mask_pixels': int((proposed > 0).sum()),
         'proposal_empty': not bool(proposed.any()),
     }
@@ -948,12 +1244,10 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
         )
         neutral_bg = iso_is_128 & (mask == 0)
         if input_source_name == 'restoration-result.png':
-            matte_in_mask = (
-                iso_is_128
-                & (mask != 0)
-                & (np.abs(final.astype(np.int16) - np.int16(128)).max(axis=2) <= 2)
+            exterior_matte = _connected_exterior_matte_mask(
+                iso_rgb, final, mask, observed_bool, drift_tol=8
             )
-            alt_rgb[neutral_bg | matte_in_mask] = full_bg_rgb[neutral_bg | matte_in_mask]
+            alt_rgb[exterior_matte] = full_bg_rgb[exterior_matte]
             response['full_background_result'] = restoration.url(png(alt_rgb))
         elif input_source_name == 'restoration-full-bg.png':
             alt_rgb[neutral_bg] = np.uint8(128)

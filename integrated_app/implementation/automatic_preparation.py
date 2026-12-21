@@ -1,6 +1,7 @@
 """Conservative optional Protect + Auto-match routing before restoration."""
 
 import io
+import math
 
 import cv2
 import numpy as np
@@ -59,6 +60,38 @@ COMPOSABLE_STAGE_ORDER = (
     'tangent_antialiasing',
     'chroma_debleeding',
 )
+
+
+def compute_lcd_moire_effective_strength(strength: float) -> float:
+    """Monotonic asymptotic effective strength curve preventing luminance collapse above s=3.0."""
+    s = float(strength)
+    if not math.isfinite(s) or s <= 0.0:
+        return 0.0
+    if s <= 3.0:
+        return s
+    return 3.0 + 0.6 * math.tanh((s - 3.0) / 2.0)
+
+
+def evaluate_step2_stage_rollback(
+    before_rgb,
+    after_rgb,
+    stage_name: str,
+    *,
+    before_probe=None,
+    after_probe=None,
+    periodic_snr_drop: float | None = None,
+    exclude_mask=None,
+) -> tuple[bool, str]:
+    """Closed-loop Step 2 stage acceptance gate combining V3.4 probe, eDifFIQA-T, and edge_ringing_index."""
+    return stage_reflection_accept(
+        before_probe,
+        after_probe,
+        stage_name,
+        before_rgb=before_rgb,
+        after_rgb=after_rgb,
+        periodic_snr_drop=periodic_snr_drop,
+        exclude_mask=exclude_mask,
+    )
 
 
 def _max_phase_mean(profile, period):
@@ -1907,11 +1940,23 @@ def structural_mosaic_prescreen(source_rgb, native_rgb=None, selected_rectangle=
     }
 
 
-def prepare_source(source, *, v34_probe=None, native=None, selected_rectangle=None, prescreen=None):
+def prepare_source(
+    source,
+    *,
+    v34_probe=None,
+    native=None,
+    selected_rectangle=None,
+    prescreen=None,
+    face_box=None,
+):
     """Choose full-source preparation before falling back to face analysis."""
     cleaned, report = prepare_scanlines(source)
     if cleaned is None:
-        cleaned_v, report_v = prepare_vertical_streaks(source)
+        cleaned_v, report_v = (
+            prepare_vertical_streaks(source, face_box=face_box)
+            if face_box is not None
+            else prepare_vertical_streaks(source)
+        )
         if cleaned_v is not None and report_v is not None:
             contents = png(cleaned_v)
             report_v['full_image_sha256'] = sha(contents)
@@ -2391,24 +2436,38 @@ def prepare_noise(source):
     return cleaned, report, evidence
 
 
-def prepare_photometric(source, *, v34_probe=None):
+def prepare_photometric(source, *, v34_probe=None, exclude_mask=None):
     """Run tightened photometric color-cast balancing, haze dehazing, and low-light/glare conditioning."""
     min_side = min(source.shape[:2])
     if min_side < 24:
         return None, None, None, {}
     damp = photometric_damping_factor(v34_probe)
     is_clean_ctrl = is_clean_control_probe(v34_probe)
+    active_mask = None
+    if exclude_mask is not None and isinstance(exclude_mask, np.ndarray):
+        excl = exclude_mask[..., 0] if exclude_mask.ndim == 3 else exclude_mask
+        if excl.ndim == 2:
+            if excl.shape[:2] != source.shape[:2]:
+                excl = cv2.resize(
+                    excl.astype(np.uint8),
+                    (source.shape[1], source.shape[0]),
+                    interpolation=cv2.INTER_NEAREST,
+                )
+            cand_active = ~(excl > 0)
+            if int(cand_active.sum()) >= 256:
+                active_mask = cand_active
     if min_side >= 48:
+        extra_kw = {'mask': active_mask} if active_mask is not None else {}
         if is_clean_ctrl:
             cleaned, mask, route, report = (
-                prepare_cast_dehaze(source, damping=damp, allow_dark_cast=False)
+                prepare_cast_dehaze(source, damping=damp, allow_dark_cast=False, **extra_kw)
                 if damp < 1.0
-                else prepare_cast_dehaze(source, allow_dark_cast=False)
+                else prepare_cast_dehaze(source, allow_dark_cast=False, **extra_kw)
             )
         elif damp < 1.0:
-            cleaned, mask, route, report = prepare_cast_dehaze(source, damping=damp)
+            cleaned, mask, route, report = prepare_cast_dehaze(source, damping=damp, **extra_kw)
         else:
-            cleaned, mask, route, report = prepare_cast_dehaze(source)
+            cleaned, mask, route, report = prepare_cast_dehaze(source, **extra_kw)
     else:
         cleaned = mask = route = report = None
     if cleaned is not None and route is not None:
@@ -2419,7 +2478,7 @@ def prepare_photometric(source, *, v34_probe=None):
         if cleaned is not None and route is not None:
             if route == 'color_cast_balance':
                 ll_out, ll_mask, ll_route, ll_report = prepare_low_light_glare(
-                    cleaned, v34_probe=v34_probe, damping=max(damp, 0.75)
+                    cleaned, mask=active_mask, v34_probe=v34_probe, damping=max(damp, 0.75)
                 )
                 if ll_out is not None and ll_route == 'low_light_recovery':
                     cleaned = ll_out
@@ -2435,7 +2494,7 @@ def prepare_photometric(source, *, v34_probe=None):
 
     # Fallback to skin-tone-safe low-light Retinex lift or specular/veiling glare recovery.
     ll_out, ll_mask, ll_route, ll_report = prepare_low_light_glare(
-        source, v34_probe=v34_probe, damping=damp
+        source, mask=active_mask, v34_probe=v34_probe, damping=damp
     )
     if ll_out is None or ll_route is None:
         return None, None, None, {}
@@ -2504,14 +2563,44 @@ def prepare_composables(
             output[bar_excl] = current[bar_excl]
             if not np.any(output != current):
                 continue
-        if v34_probe_fn is not None and cur_probe is not None and stage_name == 'chroma_debleeding':
+        periodic_snr_drop = None
+        if stage_name == 'spatial_comb' and isinstance(report, dict):
+            m_b = float(report.get('m_comb_before', 0.0))
+            m_a = float(report.get('m_comb_after', m_b))
+            if m_b > 1e-6:
+                periodic_snr_drop = (m_b - m_a) / m_b
+
+        next_probe = None
+        if v34_probe_fn is not None and cur_probe is not None:
             next_probe = v34_probe_fn(output)
-            ok, _ = stage_reflection_accept(cur_probe, next_probe, stage_name)
+
+        if v34_probe_fn is not None and cur_probe is not None and stage_name == 'chroma_debleeding':
+            ok, _ = stage_reflection_accept(
+                cur_probe,
+                next_probe,
+                stage_name,
+                before_rgb=current,
+                after_rgb=output,
+                periodic_snr_drop=periodic_snr_drop,
+                exclude_mask=bar_excl,
+            )
             if not ok:
                 continue
             cur_probe = next_probe
-        elif v34_probe_fn is not None and cur_probe is not None:
-            cur_probe = v34_probe_fn(output) or cur_probe
+        else:
+            ok, _ = stage_reflection_accept(
+                None,
+                None,
+                stage_name,
+                before_rgb=current,
+                after_rgb=output,
+                periodic_snr_drop=periodic_snr_drop,
+                exclude_mask=bar_excl,
+            )
+            if not ok:
+                continue
+            if next_probe is not None:
+                cur_probe = next_probe
         current = output
         stages.append(stage_name)
         stage_reports[stage_name] = report

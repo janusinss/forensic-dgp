@@ -2934,5 +2934,557 @@ class EmpiricalPresetAndAutoDagTests(unittest.TestCase):
         self.assertEqual(set(res_off['metadata']['output_diagnostics']['after'].keys()), {'blur_variance', 'noise_sigma_255'})
 
 
+class V038AppWiringTests(unittest.TestCase):
+    def test_lcd_moire_scanlines_monotonic_and_retains_60pct_sharpness_at_s5(self):
+        import cv2
+        from implementation import scanline_cleanup
+
+        base = np.full((256, 256, 3), 130, dtype=np.uint8)
+        # Realistic smooth face background + crisp structural edges (eyes, jaw, mouth) so edge sharpness is measured.
+        cv2.circle(base, (96, 104), 14, (25, 25, 25), 2)
+        cv2.circle(base, (160, 104), 14, (25, 25, 25), 2)
+        cv2.rectangle(base, (72, 64), (184, 196), (240, 240, 240), 2)
+        cv2.line(base, (104, 168), (152, 168), (30, 30, 30), 3)
+        # Add mild fine chroma moire wave + subtle texture
+        yy, xx = np.mgrid[:256, :256]
+        wave = (6.0 * np.sin(xx * 0.65)).astype(np.int16)
+        base[..., 0] = np.clip(base[..., 0].astype(np.int16) + wave, 0, 255).astype(np.uint8)
+        base[..., 2] = np.clip(base[..., 2].astype(np.int16) - wave, 0, 255).astype(np.uint8)
+
+        lap_nat = float(cv2.Laplacian(cv2.cvtColor(base, cv2.COLOR_RGB2GRAY).astype(np.float32), cv2.CV_32F).var())
+        with (
+            patch.object(scanline_cleanup, 'prepare_periodic_lines', return_value=(None, None)),
+            patch.object(controller, '_detect_diagonal_lcd_grid_moire', return_value=None),
+        ):
+            o1, _, d1 = controller._apply_operator_prep_preset(base, 'lcd_moire_scanlines', 1.0)
+            o3, _, d3 = controller._apply_operator_prep_preset(base, 'lcd_moire_scanlines', 3.0)
+            o5, _, d5 = controller._apply_operator_prep_preset(base, 'lcd_moire_scanlines', 5.0)
+
+        m1 = float(np.mean(np.abs(o1.astype(np.float32) - base.astype(np.float32))))
+        m3 = float(np.mean(np.abs(o3.astype(np.float32) - base.astype(np.float32))))
+        m5 = float(np.mean(np.abs(o5.astype(np.float32) - base.astype(np.float32))))
+        self.assertGreater(m1, 0.0)
+        self.assertLess(m1, m3)
+        self.assertLess(m3, m5)
+        self.assertLess(d5['effective_strength'], 5.0)
+        lap_s5 = float(cv2.Laplacian(cv2.cvtColor(o5, cv2.COLOR_RGB2GRAY).astype(np.float32), cv2.CV_32F).var())
+        self.assertGreaterEqual(lap_s5 / max(1e-6, lap_nat), 0.60)
+
+    def test_explicit_face_alpha_preserves_neutral_128_skin_or_beard_pixels(self):
+        from implementation import skin_tone_policy
+
+        # Input image with neutral (128, 128, 128) pixels inside face (simulating gray beard/skin)
+        # and varied border so empty/flat input guard passes.
+        raw_arr = np.full((256, 256, 3), 128, dtype=np.uint8)
+        raw_arr[:20, :] = (60, 70, 80)
+        raw_arr[70:190, 70:190] = (128, 128, 128)
+        raw_png = controller.png(raw_arr)
+        fb_arr = np.full((256, 256, 3), 90, dtype=np.uint8)
+        fb_arr[70:190, 70:190] = (145, 130, 120)
+        fb_png = controller.png(fb_arr)
+        raw_f32 = raw_arr.astype(np.float32) / np.float32(255.0)
+        raw_buf = io.BytesIO()
+        np.save(raw_buf, raw_f32, allow_pickle=False)
+        raw_bytes = raw_buf.getvalue()
+
+        # Explicit alpha=255 strictly inside face center [90:170, 90:170], 0 outside
+        alpha_arr = np.zeros((256, 256), dtype=np.uint8)
+        alpha_arr[90:170, 90:170] = 255
+        alpha_buf = io.BytesIO()
+        Image.fromarray(alpha_arr, mode='L').save(alpha_buf, format='PNG')
+        alpha_bytes = alpha_buf.getvalue()
+
+        def _fake_anchor(fb_f32, _ref, _obs, *, exclude_mask=None):
+            shifted = np.clip(fb_f32 + np.float32(30.0 / 255.0), 0.0, 1.0).astype(np.float32)
+            return shifted, {'applied': True, 'anchor_source': 'bisenet_skin', 'skin_anchor_pixels': 5000}
+
+        with (
+            patch.object(
+                controller,
+                'one_forward',
+                return_value=(
+                    raw_bytes,
+                    raw_png,
+                    {
+                        'face_isolation': {'applied': True},
+                        '_full_background_png_bytes': fb_png,
+                        '_face_alpha_png_bytes': alpha_bytes,
+                    },
+                ),
+            ),
+            patch.object(skin_tone_policy, 'preserve_r1_color_and_skin', side_effect=_fake_anchor),
+        ):
+            res = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='on', preparation_mode='bypass',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+
+        res_b64 = res['result'].split(',', 1)[1]
+        import base64
+        out_u8 = np.asarray(Image.open(io.BytesIO(base64.b64decode(res_b64))).convert('RGB'))
+        # Neutral (128,128,128) interior face pixels MUST receive the +30 anchor shift (legacy heuristic dropped them to 128!)
+        self.assertGreater(int(out_u8[128, 128, 0]), 150)
+        # Exterior pixels (alpha=0) remain untouched at 128
+        self.assertEqual(int(out_u8[20, 20, 0]), 128)
+        self.assertEqual(res['metadata']['skin_tone_policy']['anchor_source'], 'bisenet_skin')
+
+    def test_mask_first_prescreen_metadata_clean_vs_masked_and_forwarded(self):
+        from implementation import automatic_covering as ac
+
+        rng = np.random.default_rng(42)
+        img = rng.integers(60, 200, size=(256, 256, 3), dtype=np.uint8)
+        raw_png = controller.png(img)
+        fake_excl = np.zeros((256, 256), dtype=bool)
+        fake_excl[140:200, 88:168] = True
+        seen_excl = []
+
+        def _fake_one_forward(_contents, _model, *, exclude_mask=None):
+            seen_excl.append(exclude_mask)
+            return None, raw_png, {'face_isolation': {'applied': False}}
+
+        # 1) Clean face (prescreen returns None)
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', return_value=None),
+            patch.object(controller, 'one_forward', side_effect=_fake_one_forward),
+        ):
+            res_clean = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='on', preparation_mode='bypass',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+        self.assertEqual(res_clean['metadata']['mask_first_prescreen'], {'applied': False, 'excluded_px': 0})
+        self.assertIsNone(seen_excl[-1])
+
+        # 2) Masked face (prescreen returns 4800 px bool exclude_mask)
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', return_value=fake_excl),
+            patch.object(controller, 'one_forward', side_effect=_fake_one_forward),
+        ):
+            res_masked = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='on', preparation_mode='bypass',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+        self.assertEqual(res_masked['metadata']['mask_first_prescreen'], {'applied': True, 'excluded_px': 4800})
+        self.assertTrue(np.array_equal(seen_excl[-1], fake_excl))
+
+    def test_protect_auto_rollback_on_fiqa_drop_reverts_to_direct(self):
+        from implementation import automatic_preparation as ap, automatic_covering as ac, capture_api
+
+        rng = np.random.default_rng(7)
+        native = rng.integers(50, 210, size=(256, 256, 3), dtype=np.uint8)
+        raw_png = controller.png(native)
+        altered = np.clip(native.astype(np.int16) + 25, 0, 255).astype(np.uint8)
+        altered_png = controller.png(altered)
+        fake_det = [{
+            'box': [64, 48, 128, 160],
+            'crop': [0, 0, 256, 256],
+            'score': 0.91,
+            'landmarks': [[98.0, 108.0], [158.0, 108.0], [128.0, 138.0], [104.0, 168.0], [152.0, 168.0]],
+            'roll_deg': 0.5,
+        }]
+        fake_auto_dec = {'policy': 'face-versus-surroundings-v1', 'route': 'protect_auto', 'reason': 'face_blur_exceeds_surroundings'}
+        seen_inputs = []
+
+        def _fake_one_forward(selected_bytes, _model):
+            seen_inputs.append(selected_bytes)
+            return None, raw_png, {'face_isolation': {'applied': False}}
+
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', return_value=None),
+            patch.object(capture_api, 'detect_face_details', return_value=fake_det),
+            patch.object(controller, 'one_forward', side_effect=_fake_one_forward),
+            patch.object(ap, 'prepare', return_value=(altered_png, {'applied_stages': ['protect_auto']}, {'protect-overlay.png': raw_png}, dict(fake_auto_dec))),
+            patch.object(ap, 'evaluate_step2_stage_rollback', return_value=(False, 'fiqa_quality_drop')) as rb_mock,
+            patch.object(ap, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(ap, 'prepare_mosaics', return_value=(None, None, None, {})),
+            patch.object(ap, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(ap, 'prepare_photometric', return_value=(None, [], {}, {})),
+            patch.object(ap, 'prepare_noise', return_value=(None, None, {})),
+            patch.object(ap, 'prepare_motion', return_value=(None, None, {})),
+        ):
+            res_rb = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+        rb_mock.assert_called_once()
+        self.assertEqual(seen_inputs[-1], raw_png)
+        self.assertFalse(res_rb['metadata']['preparation_applied'])
+        auto_dec = res_rb['metadata']['automatic_preparation']
+        self.assertEqual(auto_dec['route'], 'direct')
+        self.assertEqual(auto_dec['step2_rollback'], 'fiqa_quality_drop')
+        self.assertEqual(auto_dec['rolled_back_route'], 'protect_auto')
+
+    def test_restoration_status_excludes_binary_and_ndarray_state_after_restore(self):
+        from fastapi.encoders import jsonable_encoder
+        from implementation import automatic_covering as ac
+
+        rng = np.random.default_rng(11)
+        raw_png = controller.png(rng.integers(60, 200, size=(256, 256, 3), dtype=np.uint8))
+        alpha_png = controller.png(np.full((256, 256, 3), 255, dtype=np.uint8))
+
+        def _fake_one_forward(selected_bytes, _model):
+            controller.STATE['last_full_bg_png'] = raw_png
+            controller.STATE['last_face_alpha_png'] = alpha_png
+            return None, raw_png, {
+                'face_isolation': {'applied': True},
+                '_face_alpha_png_bytes': alpha_png,
+            }
+
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', return_value=None),
+            patch.object(controller, 'one_forward', side_effect=_fake_one_forward),
+        ):
+            controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='on', preparation_mode='bypass',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+
+        self.assertNotIn('last_full_bg_png', controller.STATE)
+        self.assertNotIn('last_face_alpha_png', controller.STATE)
+        # Also verify concurrent in-flight binary/ndarray STATE keys never break JSON encoding.
+        controller.STATE['last_face_alpha_png'] = alpha_png
+        try:
+            payload = controller.status()
+            encoded = jsonable_encoder(payload)
+            worker_state = encoded['controller']['worker']
+            self.assertNotIn('last_face_alpha_png', worker_state)
+            self.assertNotIn('last_full_bg_png', worker_state)
+        finally:
+            controller.STATE.pop('last_face_alpha_png', None)
+
+    def test_lcd_moire_preview_and_restore_parity_at_strength_5_and_ort_prescreen_fallback(self):
+        from implementation import automatic_covering as ac
+        from onnxruntime.capi import onnxruntime_pybind11_state as ort_state
+
+        rng = np.random.default_rng(17)
+        native = rng.integers(50, 210, size=(256, 256, 3), dtype=np.uint8)
+        raw_png = controller.png(native)
+
+        # 1) preview_only=True and preview_only=False must produce byte-identical prepared input at strength=5.0.
+        captured_restore_selected = []
+
+        def _cap_forward(sel_bytes, _model):
+            captured_restore_selected.append(sel_bytes)
+            return None, raw_png, {'face_isolation': {'applied': False}}
+
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', side_effect=ort_state.Fail('synthetic ort fail')),
+            self.assertLogs('implementation.app', level='WARNING') as cm_app,
+        ):
+            prev = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+                prep_preset='lcd_moire_scanlines', prep_strength=5.0, preview_only=True,
+            )
+        self.assertTrue(any('prescreen_covering_exclude_mask fallback' in m for m in cm_app.output))
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', side_effect=ort_state.Fail('synthetic ort fail')),
+            patch.object(controller, 'one_forward', side_effect=_cap_forward),
+        ):
+            rest = controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+                prep_preset='lcd_moire_scanlines', prep_strength=5.0, preview_only=False,
+            )
+        self.assertEqual(prev['prepared_preview'], rest['prepared_input'])
+        self.assertEqual(rest['metadata']['mask_first_prescreen'], {'applied': False, 'excluded_px': 0})
+        self.assertEqual(len(captured_restore_selected), 1)
+
+    def test_one_forward_face_alpha_fail_closed_and_pipeline_face_box_and_protect_auto_union(self):
+        import subprocess
+        import tempfile
+        from implementation import automatic_covering as ac, automatic_preparation as ap, capture_api, runtime as rt
+
+        # 1) one_forward() fail-closed checks on face_alpha_mask.png: missing path, missing/bad SHA, RGB mode.
+        rng = np.random.default_rng(23)
+        native_sq = rng.integers(60, 200, size=(256, 256, 3), dtype=np.uint8)
+        raw_png = controller.png(native_sq)
+        canvas, obs, _, geom = controller.prepare_crop(native_sq)
+        raw_f32 = (canvas.astype(np.float32) / np.float32(255.0))
+        _, pix_u8 = rt.delivered_views(raw_f32, canvas, obs)
+        pix_png = controller.png(pix_u8)
+        raw_buf = io.BytesIO()
+        np.save(raw_buf, raw_f32, allow_pickle=False)
+        raw_npy_bytes = raw_buf.getvalue()
+
+        for case_name, alpha_mode, omit_path, omit_file, alpha_sha_override, fake_reparse, exp_regex in (
+            ('missing_path', 'L', True, False, 'match', False, r'Worker face-alpha output path missing\.'),
+            ('missing_sha', 'L', False, False, None, False, r'Worker face-alpha hash missing\.'),
+            ('bad_sha', 'L', False, False, '0' * 64, False, r'Worker face-alpha hash differs\.'),
+            ('non_L_mode', 'RGB', False, False, 'match', False, r'Expected 256x256 mode-L face-alpha mask\.'),
+            ('missing_file_with_path', 'L', False, True, 'match', False, r'Worker face-alpha output file missing or linked\.'),
+            ('ntfs_reparse_point', 'L', False, False, 'match', True, r'Worker face-alpha output file missing or linked\.'),
+        ):
+            def _make_fake_popen(
+                _alpha_mode=alpha_mode,
+                _omit_path=omit_path,
+                _omit_file=omit_file,
+                _sha_ov=alpha_sha_override,
+            ):
+                class _FakeProc:
+                    pid = 99999
+                    returncode = 0
+                    def __init__(self, cmd, **_kw):
+                        req_path = Path(cmd[cmd.index('--request') + 1])
+                        res_path = Path(cmd[cmd.index('--result') + 1])
+                        req = json.loads(req_path.read_text(encoding='utf-8'))
+                        out_dir = Path(req['output_dir'])
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        (out_dir / 'raw.npy').write_bytes(raw_npy_bytes)
+                        (out_dir / 'restoration.png').write_bytes(pix_png)
+                        fa_path = out_dir / 'face_alpha_mask.png'
+                        fa_bytes = b''
+                        if not _omit_file:
+                            arr = np.full((256, 256), 255, dtype=np.uint8) if _alpha_mode == 'L' else np.full((256, 256, 3), 255, dtype=np.uint8)
+                            Image.fromarray(arr, mode=_alpha_mode).save(fa_path, format='PNG')
+                            fa_bytes = fa_path.read_bytes()
+                        iso_meta = {'applied': True}
+                        if _sha_ov == 'match':
+                            iso_meta['face_alpha_file_sha256'] = controller.digest(fa_bytes)
+                        elif _sha_ov is not None:
+                            iso_meta['face_alpha_file_sha256'] = _sha_ov
+                        meta = {
+                            'uploaded_bytes_sha256': controller.digest(raw_png),
+                            'geometry': geom,
+                            'raw_rgb_sha256': controller.digest(raw_f32.tobytes()),
+                            'PNG_RGB8_sha256': controller.digest(pix_u8.tobytes()),
+                            'PNG_file_sha256': controller.digest(pix_png),
+                            'face_isolation': iso_meta,
+                        }
+                        res_obj = {
+                            'raw_path': str(out_dir / 'raw.npy'),
+                            'png_path': str(out_dir / 'restoration.png'),
+                            'metadata': meta,
+                        }
+                        if not _omit_path:
+                            res_obj['face_alpha_png_path'] = str(fa_path)
+                        res_path.write_text(json.dumps(res_obj), encoding='utf-8')
+                        (out_dir / 'status.json').write_text(
+                            json.dumps({'phase': 'complete', 'forward_attempts': 1, 'forward_returns': 1}),
+                            encoding='utf-8',
+                        )
+                    def poll(self):
+                        return 0
+                    def wait(self, timeout=None):
+                        return 0
+                return _FakeProc
+
+            orig_lstat = Path.lstat
+
+            def _patched_lstat(path_self, _orig=orig_lstat):
+                st = _orig(path_self)
+                if fake_reparse and path_self.name == 'face_alpha_mask.png':
+                    class _FakeStat:
+                        st_mode = st.st_mode
+                        st_file_attributes = getattr(st, 'st_file_attributes', 0) | 0x400
+                    return _FakeStat()
+                return st
+
+            with tempfile.TemporaryDirectory() as td:
+                with (
+                    patch.object(controller, 'verify_models'),
+                    patch.object(controller, 'data_path', return_value=Path(td)),
+                    patch.object(subprocess, 'Popen', _make_fake_popen()),
+                    patch.object(Path, 'lstat', _patched_lstat),
+                ):
+                    with self.assertRaisesRegex(ValueError, exp_regex, msg=f'case {case_name} must fail closed'):
+                        controller.one_forward(raw_png, controller.DEFAULT_MODEL)
+            controller.STATE['uncertain'] = False
+
+        # Malformed exclude_mask must also fail closed instead of being silently ignored.
+        with patch.object(controller, 'verify_models'):
+            with self.assertRaisesRegex(ValueError, r'Invalid exclude_mask'):
+                controller.one_forward(raw_png, controller.DEFAULT_MODEL, exclude_mask=np.zeros((16, 16), dtype=bool))
+        controller.STATE['uncertain'] = False
+
+        # 2) Pipeline forwards non-None face_box to prepare_source() AND unions prescreen + non-256 censor_bar_mask on protect_auto rollback.
+        tall_img = rng.integers(50, 210, size=(240, 160, 3), dtype=np.uint8)
+        tall_png = controller.png(tall_img)
+        censor_native = np.zeros((180, 120), dtype=bool)
+        censor_native[40:70, 30:90] = True
+        prescreen_256 = np.zeros((256, 256), dtype=bool)
+        prescreen_256[160:210, 88:168] = True
+        seen_face_boxes = []
+        seen_rb_excl = []
+
+        def _spy_prepare_vstreaks(*args, **kwargs):
+            seen_face_boxes.append(kwargs.get('face_box'))
+            return None, None
+
+        def _spy_rb(before_256, after_256, stage, *, exclude_mask=None):
+            seen_rb_excl.append(exclude_mask)
+            return False, 'fiqa_quality_drop'
+
+        fake_det = [{
+            'box': [20, 20, 80, 120],
+            'crop': [0, 0, 120, 180],
+            'score': 0.92,
+            'landmarks': [[42.0, 62.0], [78.0, 62.0], [60.0, 84.0], [45.0, 108.0], [75.0, 108.0]],
+            'roll_deg': 0.2,
+        }]
+        altered_crop = np.clip(tall_img[30:210, 20:140].astype(np.int16) + 20, 0, 255).astype(np.uint8)
+        altered_png = controller.png(altered_crop)
+
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', return_value=prescreen_256),
+            patch.object(ap, 'prepare_scanlines', return_value=(None, None)),
+            patch.object(ap, 'prepare_vertical_streaks', side_effect=_spy_prepare_vstreaks),
+            patch.object(ap, 'detect_synthetic_censor_bar', return_value=(censor_native, {'detected': True, 'bar_bounds': [30, 40, 90, 70]})),
+            patch.object(capture_api, 'detect_face_details', return_value=fake_det),
+            patch.object(ap, 'prepare', return_value=(altered_png, {'applied_stages': ['protect_auto']}, {}, {'route': 'protect_auto'})),
+            patch.object(ap, 'evaluate_step2_stage_rollback', side_effect=_spy_rb),
+            patch.object(ap, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(ap, 'prepare_mosaics', return_value=(None, None, None, {})),
+            patch.object(ap, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(ap, 'prepare_photometric', return_value=(None, [], {}, {})),
+            patch.object(ap, 'prepare_noise', return_value=(None, None, {})),
+            patch.object(ap, 'prepare_motion', return_value=(None, None, {})),
+            patch.object(controller, 'one_forward', return_value=(None, raw_png, {'face_isolation': {'applied': False}})),
+        ):
+            controller._execute_restore_pipeline(
+                started=0.0, contents=tall_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='[20,30,120,180]', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+        self.assertIn((20, 30, 120, 180), seen_face_boxes)
+        self.assertEqual(len(seen_rb_excl), 1)
+        union_excl = seen_rb_excl[0]
+        self.assertIsNotNone(union_excl)
+        self.assertEqual(union_excl.shape, (256, 256))
+        # Must include BOTH prescreen_256 lower-face region AND letterbox-projected non-256 censor_native bar
+        self.assertTrue(bool(union_excl[180, 128]))
+        self.assertTrue(bool(union_excl[78, 128]))
+
+    def test_roll_before_blur_warps_exclude_masks_and_fallback_warnings_logged(self):
+        from implementation import automatic_covering as ac, automatic_preparation as ap, capture_api, skin_tone_policy as stp
+
+        rng = np.random.default_rng(29)
+        img = rng.integers(70, 190, size=(256, 256, 3), dtype=np.uint8)
+        raw_png = controller.png(img)
+        # Off-center masks so a 12-deg upright roll shifts their coordinates unmistakably.
+        prescreen_256 = np.zeros((256, 256), dtype=bool)
+        prescreen_256[165:195, 35:75] = True
+        censor_256 = np.zeros((256, 256), dtype=bool)
+        censor_256[35:60, 175:215] = True
+
+        # Eye landmarks tilted by ~+12 deg triggers roll_before_blur (|roll| >= 5 deg).
+        fake_det = [{
+            'box': [56, 48, 144, 160],
+            'crop': [0, 0, 256, 256],
+            'score': 0.94,
+            'landmarks': [[92.0, 96.0], [162.0, 111.0], [128.0, 134.0], [100.0, 168.0], [154.0, 178.0]],
+            'roll_deg': 12.1,
+        }]
+
+        seen_rb_excl = []
+        seen_of_excl = []
+        seen_skin_excl = []
+
+        def _spy_rb(before_256, after_256, stage, *, exclude_mask=None):
+            seen_rb_excl.append(exclude_mask.copy() if exclude_mask is not None else None)
+            return True, 'ok'
+
+        # Worker returns an isolated face + RGB (non-L) face_alpha_png to also verify warning-logged fallback.
+        bad_alpha_buf = io.BytesIO()
+        Image.fromarray(np.full((256, 256, 3), 255, dtype=np.uint8), mode='RGB').save(bad_alpha_buf, format='PNG')
+        bad_alpha_png = bad_alpha_buf.getvalue()
+        fake_raw = np.clip(img.astype(np.float32) / np.float32(255.0) + np.float32(0.06), 0.0, 1.0)
+        raw_buf = io.BytesIO()
+        np.save(raw_buf, fake_raw, allow_pickle=False)
+        fake_raw_bytes = raw_buf.getvalue()
+        fake_fb_png = controller.png(np.clip(img.astype(np.int16) + 18, 0, 255).astype(np.uint8))
+
+        def _spy_one_forward(sel_bytes, model_id, *, exclude_mask=None):
+            seen_of_excl.append(exclude_mask.copy() if exclude_mask is not None else None)
+            return fake_raw_bytes, raw_png, {
+                'face_isolation': {'applied': True},
+                '_full_background_png_bytes': fake_fb_png,
+                '_face_alpha_png_bytes': bad_alpha_png,
+            }
+
+        orig_preserve = stp.preserve_r1_color_and_skin
+
+        def _spy_preserve(restored_f32, reference_u8, observed, **kwargs):
+            seen_skin_excl.append(kwargs.get('exclude_mask').copy() if kwargs.get('exclude_mask') is not None else None)
+            return orig_preserve(restored_f32, reference_u8, observed, **kwargs)
+
+        altered_png = controller.png(np.clip(img.astype(np.int16) + 10, 0, 255).astype(np.uint8))
+
+        with (
+            patch.object(ac, 'prescreen_covering_exclude_mask', return_value=prescreen_256),
+            patch.object(ap, 'prepare_scanlines', return_value=(None, None)),
+            patch.object(ap, 'prepare_vertical_streaks', return_value=(None, None)),
+            patch.object(ap, 'detect_synthetic_censor_bar', return_value=(censor_256, {'detected': True, 'bar_bounds': [175, 35, 215, 60]})),
+            patch.object(capture_api, 'detect_face_details', return_value=fake_det),
+            patch.object(ap, 'prepare', return_value=(altered_png, {'applied_stages': ['protect_auto']}, {}, {'route': 'protect_auto'})),
+            patch.object(ap, 'evaluate_step2_stage_rollback', side_effect=_spy_rb),
+            patch.object(ap, 'prepare_composables', return_value=(None, [], {}, {})),
+            patch.object(ap, 'prepare_mosaics', return_value=(None, None, None, {})),
+            patch.object(ap, 'prepare_macroblocking', return_value=(None, None, None, {})),
+            patch.object(ap, 'prepare_photometric', return_value=(None, [], {}, {})),
+            patch.object(ap, 'prepare_noise', return_value=(None, None, {})),
+            patch.object(ap, 'prepare_motion', return_value=(None, None, {})),
+            patch.object(controller, 'one_forward', side_effect=_spy_one_forward),
+            patch.object(stp, 'preserve_r1_color_and_skin', side_effect=_spy_preserve),
+            patch.object(stp, '_query_bisenet_skin_mask', return_value=None),
+            self.assertLogs('implementation.app', level='WARNING') as cm_app,
+            self.assertLogs('implementation.skin_tone_policy', level='WARNING') as cm_stp,
+        ):
+            controller._execute_restore_pipeline(
+                started=0.0, contents=raw_png, input_review='picture_upload',
+                restoration='auto', preparation_mode='automatic',
+                protect=None, apply=None, radius=1.0, preview_id='', confirmed=False,
+                include_bundle=False, model=controller.DEFAULT_MODEL, capture_id='', owner=None,
+                picture_crop='', match_blur=False, include_smoothed_frame=False,
+                apply_periodic_filter=True, prefilter_token='',
+            )
+
+        self.assertEqual(len(seen_rb_excl), 1)
+        self.assertEqual(len(seen_of_excl), 1)
+        self.assertEqual(len(seen_skin_excl), 1)
+        unwarped_union = prescreen_256 | censor_256
+        # Roll-warped masks must differ from unwarped coordinates AND remain non-empty.
+        self.assertTrue(bool(seen_rb_excl[0].any()))
+        self.assertFalse(np.array_equal(seen_rb_excl[0], unwarped_union))
+        self.assertTrue(bool(seen_of_excl[0].any()))
+        self.assertFalse(np.array_equal(seen_of_excl[0], prescreen_256))
+        self.assertTrue(np.array_equal(seen_of_excl[0], seen_skin_excl[0]))
+        # Roll-warped prescreen mask must be a subset of the roll-warped rollback union mask.
+        self.assertTrue(bool(np.all(seen_rb_excl[0][seen_of_excl[0]])))
+        # Both warning logs must fire on fallback paths.
+        self.assertTrue(any('face_alpha_png fallback' in m for m in cm_app.output))
+        self.assertTrue(any('static_box_fallback' in m for m in cm_stp.output))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -12,6 +12,7 @@ and blur severity:
 """
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
 
@@ -255,6 +256,83 @@ def _detect_landmarks_256_lazy(
     return None
 
 
+def _build_blur_detection_preview_256(rgb256: np.ndarray) -> np.ndarray:
+    """Build detection-only CLAHE + unsharp (sigma=1.2, amount=0.9) preview; never fed to V3.4."""
+    lab = cv2.cvtColor(rgb256, cv2.COLOR_RGB2LAB)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    lab[..., 0] = clahe.apply(lab[..., 0])
+    clahe_rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB).astype(np.float32)
+    blurred = cv2.GaussianBlur(clahe_rgb, (0, 0), sigmaX=1.2, sigmaY=1.2)
+    sharp = clahe_rgb + np.float32(0.9) * (clahe_rgb - blurred)
+    return np.clip(np.rint(sharp), 0, 255).astype(np.uint8)
+
+
+def _blur_rescue_landmark_bounds_ok(pts: np.ndarray) -> bool:
+    """Enforce strict eye-distance (14 <= d_eye <= 145) and roll (|roll| <= 45 deg) sanity bounds."""
+    if pts is None or pts.shape != (5, 2) or not np.isfinite(pts).all():
+        return False
+    eye_vec = pts[1] - pts[0]
+    d_eye = float(np.hypot(float(eye_vec[0]), float(eye_vec[1])))
+    if not (14.0 <= d_eye <= 145.0):
+        return False
+    roll_deg = float(np.degrees(np.arctan2(float(eye_vec[1]), float(eye_vec[0]))))
+    if abs(roll_deg) > 45.0:
+        return False
+    if float(pts[:, 0].min()) < -16.0 or float(pts[:, 0].max()) > 272.0:
+        return False
+    if float(pts[:, 1].min()) < -16.0 or float(pts[:, 1].max()) > 272.0:
+        return False
+    return True
+
+
+def _detect_landmarks_blur_rescue_256(
+    rgb256: np.ndarray,
+    min_confidence: float = MIN_CONFIDENCE_YUNET,
+) -> tuple[np.ndarray, float, str] | None:
+    """Bounded detection-only CLAHE+unsharp (sigma=1.2, amount=0.9) + 1.25x padded fallback for blurry crops."""
+    try:
+        preview = _build_blur_detection_preview_256(rgb256)
+    except (cv2.error, ValueError, TypeError) as exc:
+        logging.getLogger(__name__).warning(
+            "_detect_landmarks_blur_rescue_256 preview fallback (%s): %s", type(exc).__name__, exc
+        )
+        return None
+
+    # Pass 1: native-scale CLAHE+unsharp detection preview.
+    det = _detect_landmarks_256_lazy(preview, min_confidence=min_confidence)
+    if det is not None:
+        pts, score, _ = det
+        if _blur_rescue_landmark_bounds_ok(pts):
+            return pts, float(score), "yunet_256_blur_rescue"
+
+    # Pass 2: 1.25x replicate-padded detection view (320x320 -> 256x256), projecting landmarks back.
+    pad = 32  # 256 + 2*32 = 320 = 1.25 * 256
+    padded = cv2.copyMakeBorder(preview, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    padded_256 = cv2.resize(padded, (256, 256), interpolation=cv2.INTER_AREA)
+    det_pad = _detect_landmarks_256_lazy(padded_256, min_confidence=min_confidence)
+    if det_pad is not None:
+        pts_pad, score_pad, _ = det_pad
+        scale_back = np.float32((256.0 + 2.0 * pad) / 256.0)
+        pts_native = pts_pad.astype(np.float32) * scale_back - np.float32(pad)
+        if _blur_rescue_landmark_bounds_ok(pts_native):
+            return pts_native, float(score_pad), "yunet_256_blur_rescue_pad125"
+
+    return None
+
+
+def _canvas_blur_variance(rgb256: np.ndarray, observed: np.ndarray) -> float:
+    gray = cv2.cvtColor(rgb256, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    lap = cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0.6), cv2.CV_32F)
+    inner = observed.copy()
+    inner[:4] = False
+    inner[-4:] = False
+    inner[:, :4] = False
+    inner[:, -4:] = False
+    if int(inner.sum()) < 64:
+        inner = observed
+    return float(np.var(lap[inner])) if bool(inner.any()) else 0.0
+
+
 def estimate_r1_ffhq_alignment(
     rgb256: np.ndarray,
     observed: np.ndarray,
@@ -338,10 +416,37 @@ def estimate_r1_ffhq_alignment(
 
     if pts is None:
         det = _detect_landmarks_256_lazy(rgb256)
-        if det is None:
-            bypass["skip_reason"] = "no_confident_landmarks"
-            return bypass
-        pts, conf, source_tag = det
+        if det is not None:
+            pts, conf, source_tag = det
+
+    # Bounded detection-only blur rescue when primary detection fails or has implausible roll/reproj on blurry crops.
+    est_blur = blur_val if blur_val is not None else _canvas_blur_variance(rgb256, observed)
+    is_blurry_crop = est_blur < 35.0
+    if pts is None and is_blurry_crop:
+        rescue = _detect_landmarks_blur_rescue_256(rgb256)
+        if rescue is not None:
+            pts, conf, source_tag = rescue
+    elif pts is not None and is_blurry_crop and source_tag != "step1_record":
+        mat_check = _umeyama_similarity(pts, _FFHQ_5PT_256)
+        reproj_check = 999.0
+        if mat_check is not None:
+            proj_c = (np.hstack([pts, np.ones((5, 1), dtype=np.float32)]) @ mat_check.T).astype(np.float32)
+            reproj_check = float(np.linalg.norm(proj_c - _FFHQ_5PT_256, axis=1).mean())
+        if reproj_check >= 11.5:
+            rescue = _detect_landmarks_blur_rescue_256(rgb256)
+            if rescue is not None:
+                r_pts, r_conf, r_tag = rescue
+                r_prop_ok, _ = _validate_landmark_proportions(r_pts)
+                r_mat = _umeyama_similarity(r_pts, _FFHQ_5PT_256) if r_prop_ok else None
+                if r_mat is not None:
+                    r_proj = (np.hstack([r_pts, np.ones((5, 1), dtype=np.float32)]) @ r_mat.T).astype(np.float32)
+                    r_reproj = float(np.linalg.norm(r_proj - _FFHQ_5PT_256, axis=1).mean())
+                    if r_reproj < reproj_check:
+                        pts, conf, source_tag = r_pts, r_conf, r_tag
+
+    if pts is None:
+        bypass["skip_reason"] = "no_confident_landmarks"
+        return bypass
 
     # Require at least 4 of 5 landmarks inside the observed support region.
     inside = 0

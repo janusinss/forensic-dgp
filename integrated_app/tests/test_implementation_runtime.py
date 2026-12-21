@@ -836,5 +836,429 @@ class Stage1AlignmentAndIsolationTests(unittest.TestCase):
             self.assertGreater(iso_ok["face_blur_variance"], 0.0)
 
 
+class Phase0ARestorationClarityTests(unittest.TestCase):
+    """Mandatory Phase 0-A unit & negative tests (fast invariants, LANCZOS/rint, quality, BiSeNet skin, blur rescue, worker)."""
+
+    def setUp(self):
+        from implementation import fiqa_scorer, v34_probe
+
+        fiqa_scorer.reset_fiqa_cache()
+        v34_probe.reset_probe_cache()
+        self.addCleanup(fiqa_scorer.reset_fiqa_cache)
+        self.addCleanup(v34_probe.reset_probe_cache)
+
+    def test_01_fast_invariants_reject_train_and_grad_and_verify_weights_runs_full_sha(self):
+        cf_path = runtime.MODEL_DIR / "codeformer.pth"
+        v34_path = runtime.MODEL_DIR / "v34_precond_modules.npz"
+        if not (cf_path.is_file() and v34_path.is_file()):
+            self.skipTest("V3.4 model weights not staged in MODEL_DIR.")
+        import torch
+
+        net = runtime.load_frozen_cpu_restorer("v3")
+        canvas = np.full((256, 256, 3), 120, dtype=np.uint8)
+
+        # Calling train(True) is refused directly.
+        with self.assertRaises(ValueError):
+            net.train(True)
+
+        # Mutating net.training = True directly is caught by _validate_fast_invariants inside restore_canvas.
+        net.training = True
+        try:
+            with torch.no_grad(), self.assertRaises(ValueError):
+                net.restore_canvas(canvas)
+        finally:
+            net.training = False
+
+        # Gradient-enabled context is refused.
+        with torch.enable_grad(), self.assertRaises(ValueError):
+            net.restore_canvas(canvas)
+
+        # Default restore_canvas (verify_weights=True) runs full canonical SHA-256 validate_invariants
+        # and stashes last_y_512; explicit opt-out verify_weights=False skips full re-hashing.
+        orig_validate = net.validate_invariants
+        validate_calls = []
+
+        def _spy_validate():
+            validate_calls.append(1)
+            return orig_validate()
+
+        with patch.object(net, "validate_invariants", side_effect=_spy_validate):
+            with torch.no_grad():
+                out_verified = net.restore_canvas(canvas)
+            self.assertEqual(len(validate_calls), 2)
+            self.assertEqual(out_verified.shape, (256, 256, 3))
+            self.assertIsNotNone(net.last_y_512)
+            self.assertEqual(net.last_y_512.shape, (512, 512, 3))
+            self.assertEqual(net.last_y_512.dtype, np.float32)
+            self.assertTrue(np.isfinite(net.last_y_512).all())
+
+            # Explicit verify_weights=False runs _validate_fast_invariants only and produces identical output.
+            with torch.no_grad():
+                out_fast = net.restore_canvas(canvas, verify_weights=False)
+            self.assertEqual(len(validate_calls), 2)
+            np.testing.assert_array_equal(out_fast, out_verified)
+
+    def test_01b_unpad_mask_to_native_non_square_parity_and_v34_probe_ort_fallback(self):
+        from implementation import quality, v34_probe
+
+        # 1) Non-square portrait (400x200) and landscape (200x400) prepare_crop -> unpad_mask_to_native parity.
+        for nh, nw in ((400, 200), (200, 400)):
+            img = np.full((nh, nw, 3), 120, dtype=np.uint8)
+            y0, y1 = nh // 4, (3 * nh) // 4
+            x0, x1 = nw // 4, (3 * nw) // 4
+            img[y0:y1, x0:x1] = (20, 220, 40)
+            canvas, obs, _, geom = runtime.prepare_crop(img)
+            # Mark green target region on padded 256x256 canvas
+            mask_256 = (canvas[..., 1] > 180) & obs
+            unpadded = runtime.unpad_mask_to_native(mask_256, (nh, nw), geometry=geom)
+            self.assertEqual(unpadded.shape, (nh, nw))
+            self.assertEqual(unpadded.dtype, np.bool_)
+            # Center of target box must be True; outside margin must be False
+            self.assertTrue(bool(unpadded[nh // 2, nw // 2]))
+            self.assertFalse(bool(unpadded[4, 4]))
+            # Verify quality_signals native noise calculation unpads non-square exclude_mask cleanly
+            sig = quality.quality_signals(canvas, (~obs).astype(np.uint8), native_rgb=img, exclude_mask=mask_256)
+            self.assertIn("noise_sigma_native", sig)
+
+        # 2) stage_reflection_accept handles real onnxruntime pybind11 Fail & cv2.error boundedly with warning log.
+        import cv2
+        from implementation import fiqa_scorer
+        from onnxruntime.capi import onnxruntime_pybind11_state as ort_state
+
+        dummy = np.full((64, 64, 3), 120, dtype=np.uint8)
+        with (
+            patch.object(quality, "compute_edge_ringing_index", side_effect=cv2.error("synthetic cv2 err")),
+            patch.object(fiqa_scorer, "score_face_crops_fiqa", side_effect=ort_state.Fail("synthetic ort fail")),
+            self.assertLogs("implementation.v34_probe", level="WARNING") as cm,
+        ):
+            ok, reason = v34_probe.stage_reflection_accept(None, None, "haze_dehaze", before_rgb=dummy, after_rgb=dummy)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "accepted")
+        self.assertGreaterEqual(len(cm.output), 2)
+
+        # 3) skin_tone_policy._query_bisenet_skin_mask emits warning log on real ORT Fail fallback.
+        from implementation import automatic_covering as ac, skin_tone_policy
+
+        with (
+            patch.object(ac, "_run_onnx_models", side_effect=ort_state.Fail("synthetic bisenet fail")),
+            self.assertLogs("implementation.skin_tone_policy", level="WARNING") as cm_sk,
+        ):
+            self.assertIsNone(skin_tone_policy._query_bisenet_skin_mask(dummy))
+        self.assertTrue(any("Fail" in msg for msg in cm_sk.output))
+
+    def test_02_prepare_crop_downscale_lanczos_and_upscale_bilinear_parity(self):
+        # 1) Upscale (<=256) keeps exact BILINEAR parity.
+        small = np.full((6, 2, 3), [7, 73, 231], dtype=np.uint8)
+        target_up, obs_up, _, _ = runtime.prepare_crop(small)
+        c_up = Image.new("RGB", (6, 6), (128, 128, 128))
+        c_up.paste(Image.fromarray(small), (2, 0))
+        expected_up = np.asarray(c_up.resize((256, 256), Image.Resampling.BILINEAR))
+        np.testing.assert_array_equal(target_up, expected_up)
+        self.assertTrue((target_up[:, :40] == 128).all())
+        self.assertFalse(obs_up.all())
+
+        # 2) Downscale (>256) uses anti-aliased cv2.INTER_AREA (keeping conservative_256 interior invariant
+        #    and preserving non-zero padding fringe outside nearest observed!).
+        import cv2
+        from implementation.preparation import conservative_256
+
+        yy, xx = np.mgrid[:620, :503]
+        checker = np.stack(((xx % 2) * 255, (yy % 2) * 255, ((xx + yy) % 3) * 127), axis=2).astype(np.uint8)
+        target_dn, obs_dn, _, _ = runtime.prepare_crop(checker)
+        c_dn = Image.new("RGB", (620, 620), (128, 128, 128))
+        c_dn.paste(Image.fromarray(checker), ((620 - 503) // 2, 0))
+        expected_dn = cv2.resize(np.asarray(c_dn), (256, 256), interpolation=cv2.INTER_AREA)
+        np.testing.assert_array_equal(target_dn, expected_dn)
+        self.assertTrue(np.any(target_dn[~obs_dn] != 128))
+        # Verify conservative_256 exact protected interior preservation on >256 downscale.
+        protect = np.zeros((620, 503), dtype=bool)
+        protect[160:460, 120:380] = True
+        modified = checker.copy()
+        modified[~protect] = 255 - modified[~protect]
+        target_mod, _, _, _ = runtime.prepare_crop(modified)
+        interior = conservative_256(protect, obs_dn)
+        np.testing.assert_array_equal(target_dn[interior], target_mod[interior])
+
+    def test_03_delivered_views_rint_vs_default_floor(self):
+        rgb = np.full((120, 80, 3), [40, 100, 180], dtype=np.uint8)
+        canvas, observed, _, _ = runtime.prepare_crop(rgb)
+        proposed = np.full((256, 256, 3), np.float32(0.501), dtype=np.float32)  # 0.501 * 255 = 127.755
+
+        _, px_floor = runtime.delivered_views(proposed, canvas, observed)
+        _, px_rint = runtime.delivered_views(proposed, canvas, observed, rounding="rint")
+
+        self.assertTrue((px_floor[observed] == 127).all())
+        self.assertTrue((px_rint[observed] == 128).all())
+        np.testing.assert_array_equal(px_floor[~observed], canvas[~observed])
+        np.testing.assert_array_equal(px_rint[~observed], canvas[~observed])
+        with self.assertRaises(ValueError):
+            runtime.delivered_views(proposed, canvas, observed, rounding="ceil")
+
+    def test_04_quality_signals_exclude_mask_and_edge_ringing_index(self):
+        import cv2
+        from implementation import quality
+
+        # Clean portrait with smooth oval + facial features; add noisy lower-half occluder.
+        rng = np.random.default_rng(2026)
+        yy, xx = np.mgrid[:256, :256].astype(np.float32)
+        clean = np.full((256, 256, 3), [175, 140, 120], dtype=np.float32)
+        oval = ((xx - 128.0) / 72.0) ** 2 + ((yy - 128.0) / 88.0) ** 2 <= 1.0
+        clean[~oval] = [60, 68, 78]
+        clean[92:104, 88:116] = [40, 35, 32]
+        clean[92:104, 140:168] = [40, 35, 32]
+        clean = cv2.GaussianBlur(clean, (5, 5), 1.0)
+        clean_u8 = np.clip(np.rint(clean), 0, 255).astype(np.uint8)
+
+        occluded = clean_u8.copy()
+        excl = np.zeros((256, 256), dtype=np.uint8)
+        excl[132:236, 48:208] = 255
+        occluded[excl > 0] = rng.integers(0, 256, size=(int((excl > 0).sum()), 3), dtype=np.uint8)
+
+        pad_mask = np.zeros((256, 256), dtype=np.uint8)
+        sig_without_excl = quality.quality_signals(occluded, pad_mask)
+        sig_with_excl = quality.quality_signals(occluded, pad_mask, exclude_mask=excl)
+
+        self.assertIn("edge_ringing_index", sig_with_excl)
+        self.assertIsNotNone(sig_with_excl["edge_ringing_index"])
+        # Ignoring the noisy lower-half occluder prevents massive noise/blur inflation.
+        self.assertLess(sig_with_excl["noise_sigma_255"], 2.0)
+        self.assertGreater(sig_without_excl["blur_variance"], sig_with_excl["blur_variance"] * 5.0)
+
+        # Fallback to pad_mask when exclude_mask leaves < 256 valid pixels.
+        full_excl = np.full((256, 256), 255, dtype=np.uint8)
+        full_excl[10:15, 10:15] = 0
+        sig_fallback = quality.quality_signals(clean_u8, pad_mask, exclude_mask=full_excl)
+        self.assertIsNotNone(sig_fallback["blur_variance"])
+
+        # Calibrated edge_ringing_index: clean portrait < 0.35, synthetic USM ringing > 0.65.
+        face_path = Path(__file__).resolve().parents[2] / "test_images" / "face 2 - default.jpg"
+        if face_path.is_file():
+            portrait = np.asarray(Image.open(face_path).convert("RGB").resize((256, 256), Image.Resampling.LANCZOS))
+        else:
+            portrait = clean_u8
+        ring_clean = quality.compute_edge_ringing_index(portrait)
+        blur = cv2.GaussianBlur(portrait.astype(np.float32), (0, 0), 1.5)
+        usm = np.clip(portrait.astype(np.float32) + 3.0 * (portrait.astype(np.float32) - blur), 0, 255).astype(np.uint8)
+        ring_usm = quality.compute_edge_ringing_index(usm)
+        self.assertLess(ring_clean, 0.35)
+        self.assertGreater(ring_usm, 0.65)
+
+    def test_05_skin_tone_policy_bisenet_anchor_ignores_colored_occluder_and_blur_rescue(self):
+        from implementation import automatic_covering, face_alignment_r1 as fa, skin_tone_policy as stp
+
+        obs = np.ones((256, 256), dtype=bool)
+        ref_u8 = np.full((256, 256, 3), (188, 140, 114), dtype=np.uint8)
+        # Bright neon-green surgical mask on lower face inside the legacy center box!
+        ref_u8[136:220, 44:212] = (15, 235, 65)
+        # Restored output has greenish skin shift on upper face, neutral gray on lower face.
+        restored_f = np.full((256, 256, 3), (168 / 255.0, 152 / 255.0, 128 / 255.0), dtype=np.float32)
+
+        bprob = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob[0] = 1.0
+        upper_skin = np.zeros((256, 256), dtype=bool)
+        upper_skin[40:128, 60:196] = True
+        lower_mask = np.zeros((256, 256), dtype=bool)
+        lower_mask[136:220, 44:212] = True
+        bprob[:, upper_skin] = 0.0
+        bprob[1, upper_skin] = 0.95
+        bprob[:, lower_mask] = 0.0
+        bprob[16, lower_mask] = 0.95
+
+        with patch.object(automatic_covering, "_run_onnx_models", return_value=(bprob, None)):
+            anchored, rep = stp.preserve_r1_color_and_skin(restored_f, ref_u8, obs, exclude_mask=lower_mask)
+
+        self.assertTrue(rep["applied"])
+        self.assertEqual(rep["anchor_source"], "bisenet_skin")
+        self.assertEqual(rep["skin_anchor_pixels"], int(upper_skin.sum()))
+        self.assertLess(rep["delta_e_ab_after"], rep["delta_e_ab_before"])
+        # Upper skin R channel moved UP toward warm 188 (not dragged green by the lower neon-green mask!).
+        self.assertGreater(float(anchored[80, 128, 0]), float(restored_f[80, 128, 0]))
+
+        # Bounded fallback on RuntimeError + ORT pybind11 error -> static_box_fallback without crashing.
+        exc_list = [RuntimeError("simulated bisenet error")]
+        try:
+            from onnxruntime.capi import onnxruntime_pybind11_state as ort_state
+
+            for name in ("Fail", "RuntimeException", "InvalidGraph"):
+                cls = getattr(ort_state, name, None)
+                if isinstance(cls, type) and issubclass(cls, Exception):
+                    exc_list.append(cls("simulated ort pybind11 failure"))
+                    break
+        except ImportError:
+            pass
+        for exc in exc_list:
+            with patch.object(automatic_covering, "_run_onnx_models", side_effect=exc):
+                _, fb_rep = stp.preserve_r1_color_and_skin(restored_f, ref_u8, obs, exclude_mask=lower_mask)
+            self.assertEqual(fb_rep["anchor_source"], "static_box_fallback")
+
+        # Face alignment blur rescue recovers tilted landmarks on blurry crop (blur_variance < 35) via CLAHE+unsharp.
+        import cv2
+
+        blur_face = np.full((256, 256, 3), (185, 145, 125), dtype=np.uint8)
+        cv2.circle(blur_face, (96, 120), 10, (25, 22, 20), -1)
+        cv2.circle(blur_face, (160, 120), 10, (25, 22, 20), -1)
+        cv2.line(blur_face, (100, 186), (156, 186), (40, 28, 28), 3)
+        cv2.line(blur_face, (128, 125), (128, 160), (60, 48, 42), 2)
+        rot_m = cv2.getRotationMatrix2D((128.0, 128.0), -14.0, 1.0).astype(np.float32)
+        tilted_pts = (np.hstack([fa._FFHQ_5PT_256, np.ones((5, 1), np.float32)]) @ rot_m.T).astype(np.float32)
+        calls = {"n": 0}
+
+        def _fake_lazy(_img, min_confidence=fa.MIN_CONFIDENCE_YUNET):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None  # primary fails on blurry crop
+            return tilted_pts, 0.82, "yunet_256"
+
+        with patch.object(fa, "_detect_landmarks_256_lazy", side_effect=_fake_lazy):
+            res_rescue = fa.estimate_r1_ffhq_alignment(
+                blur_face, obs, geometry={"native_size": [128, 128], "native_center_offset": [0, 0]}, blur_variance=12.0
+            )
+        self.assertTrue(res_rescue["applied"])
+        self.assertEqual(res_rescue["source"], "yunet_256_blur_rescue")
+        self.assertGreater(abs(res_rescue["roll_deg"]), 10.0)
+
+        # Sanity bounds reject >45 deg roll or tiny d_eye < 14 in blur rescue.
+        bad_tiny = tilted_pts.copy()
+        bad_tiny[1] = bad_tiny[0] + np.array([8.0, 0.0], dtype=np.float32)
+        self.assertFalse(fa._blur_rescue_landmark_bounds_ok(bad_tiny))
+
+        # Already-valid primary landmarks (reproj_err < 11.5) must NEVER be overridden by blur rescue.
+        valid_pts = tilted_pts.copy()
+        rescue_called = {"flag": False}
+
+        def _fail_if_rescue(_rgb, min_confidence=fa.MIN_CONFIDENCE_YUNET):
+            rescue_called["flag"] = True
+            return fa._FFHQ_5PT_256.copy(), 0.99, "yunet_256_blur_rescue"
+
+        with (
+            patch.object(fa, "_detect_landmarks_256_lazy", return_value=(valid_pts, 0.85, "yunet_256")),
+            patch.object(fa, "_detect_landmarks_blur_rescue_256", side_effect=_fail_if_rescue),
+        ):
+            res_keep = fa.estimate_r1_ffhq_alignment(
+                blur_face, obs, geometry={"native_size": [128, 128], "native_center_offset": [0, 0]}, blur_variance=12.0
+            )
+        self.assertFalse(rescue_called["flag"])
+        self.assertEqual(res_keep["source"], "yunet_256")
+
+        # Negative test: preview build failure logs structured warning and returns None.
+        for err_obj in (cv2.error("synthetic cv2 err"), ValueError("synthetic preview err")):
+            with (
+                patch.object(fa, "_build_blur_detection_preview_256", side_effect=err_obj),
+                self.assertLogs("implementation.face_alignment_r1", level="WARNING") as cm_br,
+            ):
+                self.assertIsNone(fa._detect_landmarks_blur_rescue_256(blur_face))
+            self.assertTrue(any("_detect_landmarks_blur_rescue_256 preview fallback" in m for m in cm_br.output))
+
+    def test_06_model_worker_allowlist_face_alpha_feather_exclude_mask_and_deliver_512(self):
+        from implementation import model_worker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            crop = np.full((256, 256, 3), [220, 40, 210], dtype=np.uint8)
+            crop[64:196, 64:196] = [190, 155, 130]
+            img_path = folder / "crop.png"
+            Image.fromarray(crop).save(img_path, format="PNG")
+
+            # Unknown request key rejected.
+            with self.assertRaises(ValueError):
+                model_worker.run_request(
+                    {"input_path": str(img_path), "model": "v3", "output_dir": str(folder / "bad"), "bogus": True}
+                )
+
+            # Oversized or wrong-mode PNG exclude_mask rejected BEFORE raster pixel decode.
+            oversized_mask_path = folder / "oversized_mask.png"
+            Image.fromarray(np.zeros((512, 512), dtype=np.uint8), mode="L").save(oversized_mask_path, format="PNG")
+            rgb_mask_path = folder / "rgb_mask.png"
+            Image.fromarray(np.zeros((256, 256, 3), dtype=np.uint8), mode="RGB").save(rgb_mask_path, format="PNG")
+            for bad_png in (oversized_mask_path, rgb_mask_path):
+                with patch("numpy.asarray", side_effect=AssertionError("must validate PNG mode/size before np.asarray")):
+                    with self.assertRaisesRegex(ValueError, r"256x256 mode-L PNG exclude_mask required\."):
+                        model_worker._load_exclude_mask(str(bad_png))
+
+            # Non-binary exclude_mask rejected.
+            bad_mask_path = folder / "bad_mask.png"
+            Image.fromarray(np.full((256, 256), 128, dtype=np.uint8), mode="L").save(bad_mask_path, format="PNG")
+            with self.assertRaises(ValueError):
+                model_worker.run_request(
+                    {
+                        "input_path": str(img_path),
+                        "model": "v3",
+                        "output_dir": str(folder / "bad_m"),
+                        "exclude_mask_path": str(bad_mask_path),
+                    }
+                )
+
+            # Valid exclude_mask + deliver_512=True + distance-decayed full_bg + explicit face_alpha_mask.png.
+            excl = np.zeros((256, 256), dtype=np.uint8)
+            excl[150:190, 96:160] = 255
+            excl_path = folder / "excl.png"
+            Image.fromarray(excl, mode="L").save(excl_path, format="PNG")
+
+            bprob = np.zeros((19, 256, 256), dtype=np.float32)
+            bprob[0] = 1.0
+            yy, xx = np.mgrid[:256, :256]
+            face_zone = (yy >= 64) & (yy < 196) & (xx >= 64) & (xx < 196)
+            bprob[0, face_zone] = 0.0
+            bprob[1, face_zone] = 1.0
+
+            class _Fake512Net:
+                def __init__(self):
+                    self.last_forward_sites = ("32", "64", "128", "256")
+                    self.last_base_calls = 1
+                    self.last_telemetry = {
+                        "arch_variant": "v34",
+                        "w_pred": 0.5,
+                        "g_photo": 0.1,
+                        "g_pre": 0.2,
+                        "alpha_clean": 0.3,
+                        "v34_state_sha": runtime.V34_STATE,
+                    }
+                    self.last_y_512 = None
+
+                def restore_canvas(self, canvas_in, observed=None):
+                    # Output distinct cyan-shifted image so full-context feather decay to original magenta bg is testable.
+                    self.last_y_512 = np.full((512, 512, 3), np.float32(0.501), dtype=np.float32)
+                    out = np.full((256, 256, 3), np.float32(0.25), dtype=np.float32)
+                    out[face_zone] = np.float32(0.75)
+                    return out
+
+            out_dir = folder / "ok_out"
+            with (
+                patch.object(model_worker, "_detect_landmarks_106_safe", return_value=(None, None)),
+                patch.object(model_worker, "_detect_scrfd_5pt_and_box", return_value=(None, None)),
+                patch.object(model_worker, "_detect_yunet_5pt_and_box", return_value=(None, None)),
+                patch.object(model_worker, "_run_bisenet_safe", return_value=bprob),
+                patch.object(model_worker, "_probe_v34_safe", return_value={"p_clean": 0.95, "blur": 0.0, "exposure": 0.0, "noise": 0.0}),
+                patch.object(model_worker, "load_frozen_cpu_restorer", return_value=_Fake512Net()),
+            ):
+                res = model_worker.run_request(
+                    {
+                        "input_path": str(img_path),
+                        "model": "v3",
+                        "output_dir": str(out_dir),
+                        "exclude_mask_path": str(excl_path),
+                        "deliver_512": True,
+                        "full_context_feather": True,
+                    }
+                )
+
+            self.assertIn("face_alpha_png_path", res)
+            alpha_img = np.asarray(Image.open(res["face_alpha_png_path"]))
+            self.assertEqual(alpha_img.shape, (256, 256))
+            # Excluded occluder region has 0 alpha; unmasked face interior has high alpha.
+            self.assertEqual(int(alpha_img[170, 128]), 0)
+            self.assertGreater(int(alpha_img[100, 128]), 240)
+
+            # Full-context feather decayed far background (>20 px outside face) back to original magenta [220,40,210].
+            bg_img = np.asarray(Image.open(res["full_bg_png_path"]))
+            np.testing.assert_array_equal(bg_img[10, 10], np.array([220, 40, 210], dtype=np.uint8))
+
+            # Opt-in 512x512 PNG written and quantized with rint (0.501 * 255 -> 128).
+            self.assertIn("png_512_path", res)
+            img_512 = np.asarray(Image.open(res["png_512_path"]))
+            self.assertEqual(img_512.shape, (512, 512, 3))
+            self.assertTrue((img_512 == 128).all())
+
+
 if __name__ == "__main__":
     unittest.main()

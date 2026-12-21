@@ -514,6 +514,40 @@ def _scan_yunet_face_records(image):
     return filtered
 
 
+def _rank_foreground_face_records(records, image_width, image_height):
+    """Promote a high-confidence large foreground face ahead of tiny background bystanders."""
+    if not records or len(records) <= 1:
+        return records
+    top = records[0]
+    top_area = max(1, int(top['box'][2]) * int(top['box'][3]))
+    max_score = max(float(r.get('score', 0.0)) for r in records)
+    fg_side_floor = int(round(0.14 * float(min(int(image_width), int(image_height)))))
+    best_fg_idx = None
+    best_fg_key = None
+    for idx, rec in enumerate(records):
+        if idx == 0:
+            continue
+        bw, bh = int(rec['box'][2]), int(rec['box'][3])
+        area = bw * bh
+        score = float(rec.get('score', 0.0))
+        if (
+            score >= 0.70
+            and score >= max_score - 0.10
+            and max(bw, bh) >= fg_side_floor
+            and area >= 4 * top_area
+            and _record_has_valid_landmarks(rec)
+        ):
+            key = (area, score)
+            if best_fg_key is None or key > best_fg_key:
+                best_fg_key = key
+                best_fg_idx = idx
+    if best_fg_idx is None:
+        return records
+    ranked = [records[best_fg_idx]]
+    ranked.extend(rec for idx, rec in enumerate(records) if idx != best_fg_idx)
+    return ranked
+
+
 def scan_face_records(image):
     """Hybrid SCRFD-2.5GF primary face scan with YuNet fallback and tiny/occluded roll guard."""
     if image is None or getattr(image, 'ndim', 0) != 3 or image.shape[2] != 3:
@@ -551,9 +585,9 @@ def scan_face_records(image):
                     merged.append(yn)
             if len(merged) > len(refined):
                 merged.sort(key=lambda r: (float(r.get('score', 0.0)), int(r['box'][2]) * int(r['box'][3])), reverse=True)
-                return merged[:100]
-        return refined
-    return _scan_yunet_face_records(image)
+                return _rank_foreground_face_records(merged[:100], width, height)
+        return _rank_foreground_face_records(refined, width, height)
+    return _rank_foreground_face_records(_scan_yunet_face_records(image), width, height)
 
 
 def scan_faces(image):

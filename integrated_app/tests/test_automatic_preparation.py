@@ -1421,5 +1421,179 @@ class Phase3HotPathTests(unittest.TestCase):
         self.assertFalse(np.array_equal(out_irr, out_reg))
 
 
+class Phase0AStep2GuardrailTests(unittest.TestCase):
+    """Mandatory Phase 0-A Step 2 guardrail tests (rest_01 face_box, rest_07 halftone veto, FIQA/ringing rollback, damping, lcd_moire)."""
+
+    def setUp(self):
+        from implementation import fiqa_scorer, v34_probe
+
+        fiqa_scorer.reset_fiqa_cache()
+        v34_probe.reset_probe_cache()
+        self.addCleanup(fiqa_scorer.reset_fiqa_cache)
+        self.addCleanup(v34_probe.reset_probe_cache)
+
+    def test_06_rest01_wall_vertical_streak_rejected_outside_face_box(self):
+        from pathlib import Path
+        import cv2
+        from implementation import scanline_cleanup
+
+        # 1) Synthetic frame with strong vertical wall bar at x=42..44 (outside face_box=[110, 40, 80, 100]).
+        yy, xx = np.mgrid[:240, :260].astype(np.float32)
+        base = np.clip(125.0 + 18.0 * np.sin(xx / 32.0) + 12.0 * np.cos(yy / 28.0), 0, 255)
+        img = np.stack([base, base, base], axis=-1).astype(np.float32)
+        img[10:230, 42:45] = np.clip(img[10:230, 42:45] + 45.0, 0, 255)
+        img_u8 = np.clip(np.rint(img), 0, 255).astype(np.uint8)
+
+        # Without face_box, legacy 0.15..0.85*w catches x=42..44 (0.15*260 = 39).
+        det_unbounded = scanline_cleanup.detect_vertical_streaks(img_u8)
+        self.assertIsNotNone(det_unbounded)
+        self.assertEqual(det_unbounded["mode"], "aperiodic")
+
+        # With face_box=[110, 40, 80, 100], wall streak at x=42..44 is rejected.
+        face_box = (110, 40, 80, 100)
+        self.assertIsNone(scanline_cleanup.detect_vertical_streaks(img_u8, face_box=face_box))
+        out_none, rep_none = scanline_cleanup.prepare_vertical_streaks(img_u8, face_box=face_box)
+        self.assertIsNone(out_none)
+        self.assertIsNone(rep_none)
+
+        # A streak crossing >= 45% of face height INSIDE face_box IS still detected.
+        face_streaked = img_u8.copy()
+        face_streaked[20:220, 145:147] = np.clip(face_streaked[20:220, 145:147].astype(np.int16) + 45, 0, 255).astype(np.uint8)
+        det_face = scanline_cleanup.detect_vertical_streaks(face_streaked, face_box=face_box)
+        self.assertIsNotNone(det_face)
+        self.assertTrue(all(110 <= c < 190 for c in det_face["streak_columns"]))
+
+        # 2) Real rest_01.jpg fixture (if present): background wall streaks rejected when face_box is provided.
+        rest01 = Path(__file__).resolve().parents[2] / "scratch" / "eval-v5-20faces" / "restoration" / "rest_01.jpg"
+        if rest01.is_file():
+            rgb1 = cv2.cvtColor(cv2.imread(str(rest01)), cv2.COLOR_BGR2RGB)
+            self.assertIsNone(scanline_cleanup.detect_vertical_streaks(rgb1, face_box=(133, 32, 34, 46)))
+
+    def test_07_rest07_halftone_glare_veto_and_earlier_highlight_shoulder(self):
+        from pathlib import Path
+        import cv2
+        from implementation import cast_dehaze
+
+        # 1) Synthetic hazy high-grain halftone print (sigma_255 >= 14.0 + strong bimodal HF dot energy) -> vetoed.
+        yy, xx = np.mgrid[:200, :200]
+        base_haze = np.full((200, 200, 3), 155, dtype=np.int16)
+        # Checkerboard/halftone dot pattern +/- 40 gives high Immerkær sigma (>14) and strong bimodal HP dots.
+        dots = np.where(((xx + yy) % 2) == 0, 42, -42).astype(np.int16)
+        halftone_u8 = np.clip(base_haze + dots[..., None], 0, 255).astype(np.uint8)
+
+        is_ht, ht_info = cast_dehaze._is_halftone_or_high_grain_print(halftone_u8, sat_mean=0.0)
+        self.assertTrue(is_ht)
+        self.assertGreaterEqual(ht_info["sigma_255"], 14.0)
+        self.assertIsNone(cast_dehaze.detect_cast_dehaze(halftone_u8))
+        out_ht, _, route_ht, rep_ht = cast_dehaze.prepare_cast_dehaze(halftone_u8)
+        self.assertIsNone(out_ht)
+        self.assertIsNone(route_ht)
+        self.assertIn("halftone_veto", rep_ht)
+
+        # 2) Smooth genuine haze (no halftone grain) is NOT vetoed.
+        smooth_haze = np.clip(
+            135.0 + 25.0 * np.sin(xx / 24.0) + 18.0 * np.cos(yy / 28.0), 100, 220
+        ).astype(np.uint8)
+        smooth_rgb = np.stack([smooth_haze, smooth_haze, smooth_haze], axis=-1)
+        det_smooth = cast_dehaze.detect_cast_dehaze(smooth_rgb)
+        self.assertIsNotNone(det_smooth)
+        self.assertEqual(det_smooth["route"], "haze_dehaze")
+
+        # 3) Earlier highlight shoulder (0.65 -> 0.85) prevents bright 0.86 specular forehead blowout.
+        bright_f = np.full((64, 64, 3), 0.55, dtype=np.float32)
+        bright_f[16:48, 16:48] = 0.86
+        dcp_out = cast_dehaze._face_safe_dcp(bright_f, omega=0.68, t0=0.28)
+        # Above 0.85, t_safe == 1.0 -> specular highlight stays exact 0.86 (zero blowout to 1.0!).
+        self.assertAlmostEqual(float(dcp_out[32, 32, 0]), 0.86, delta=0.01)
+
+        # 4) Real rest_07.jpg fixture (if present): halftone print vetoed from haze_dehaze.
+        rest07 = Path(__file__).resolve().parents[2] / "scratch" / "eval-v5-20faces" / "restoration" / "rest_07.jpg"
+        if rest07.is_file():
+            rgb7 = cv2.cvtColor(cv2.imread(str(rest07)), cv2.COLOR_BGR2RGB)
+            self.assertIsNone(cast_dehaze.detect_cast_dehaze(rgb7))
+
+    def test_08_fiqa_and_ringing_rollback_damping_ramp_and_lcd_moire_curve(self):
+        import cv2
+        from implementation import fiqa_scorer, v34_probe
+
+        # 1) Piecewise v34_probe.photometric_damping_factor ramp (threshold 0.35).
+        self.assertEqual(v34_probe.PHOTO_NET_DAMP_THRESHOLD, 0.35)
+        self.assertEqual(v34_probe.photometric_damping_factor({"g_photo": 0.08}), 1.0)
+        self.assertEqual(v34_probe.photometric_damping_factor({"g_photo": 0.35}), 0.88)
+        self.assertAlmostEqual(v34_probe.photometric_damping_factor({"g_photo": 0.65}), 0.71, places=3)
+        self.assertLess(v34_probe.photometric_damping_factor({"g_photo": 0.78}), 0.72)
+        self.assertAlmostEqual(v34_probe.photometric_damping_factor({"g_photo": 1.0}), 0.35, places=3)
+
+        # 2) compute_lcd_moire_effective_strength monotonic asymptotic curve.
+        s1 = automatic.compute_lcd_moire_effective_strength(1.0)
+        s3 = automatic.compute_lcd_moire_effective_strength(3.0)
+        s5 = automatic.compute_lcd_moire_effective_strength(5.0)
+        self.assertEqual(s1, 1.0)
+        self.assertEqual(s3, 3.0)
+        self.assertGreater(s5, s3)
+        self.assertLess(s5, 3.6)
+
+        # 3) Closed-loop eDifFIQA-T rollback rejects blur-degrading Step 2 stage (> 0.035 drop).
+        before_img = np.full((128, 128, 3), 140, dtype=np.uint8)
+        after_blur = cv2.GaussianBlur(before_img, (15, 15), 4.0)
+        with patch.object(fiqa_scorer, "score_face_crops_fiqa", return_value=[0.78, 0.71]):
+            ok_drop, reason_drop = automatic.evaluate_step2_stage_rollback(
+                before_img, after_blur, "color_cast_balance"
+            )
+        self.assertFalse(ok_drop)
+        self.assertEqual(reason_drop, "fiqa_quality_drop")
+
+        # Verified periodic moire/scanline (>=35% SNR drop) allows bounded <=0.05 FIQA dip, rejects >0.05.
+        with patch.object(fiqa_scorer, "score_face_crops_fiqa", return_value=[0.78, 0.738]):
+            ok_per, _ = automatic.evaluate_step2_stage_rollback(
+                before_img, after_blur, "scanlines", periodic_snr_drop=0.45
+            )
+        self.assertTrue(ok_per)
+        with patch.object(fiqa_scorer, "score_face_crops_fiqa", return_value=[0.78, 0.72]):
+            ok_per_bad, reason_per_bad = automatic.evaluate_step2_stage_rollback(
+                before_img, after_blur, "scanlines", periodic_snr_drop=0.45
+            )
+        self.assertFalse(ok_per_bad)
+        self.assertEqual(reason_per_bad, "fiqa_quality_drop")
+
+        # Missing ONNX asset ([None, None]) skips FIQA gracefully without raising.
+        with patch.object(fiqa_scorer, "score_face_crops_fiqa", return_value=[None, None]):
+            ok_none, reason_none = automatic.evaluate_step2_stage_rollback(
+                before_img, after_blur, "color_cast_balance"
+            )
+        self.assertTrue(ok_none)
+        self.assertEqual(reason_none, "accepted")
+
+        # Synthetic USM ringing rise (> 0.18) triggers edge_ringing_spike rollback.
+        yy, xx = np.mgrid[:128, :128].astype(np.float32)
+        sharp_base = np.clip(130.0 + 55.0 * np.sin(xx / 10.0) * np.cos(yy / 12.0), 0, 255).astype(np.uint8)
+        sharp_rgb = np.stack([sharp_base, sharp_base, sharp_base], axis=-1)
+        blur_s = cv2.GaussianBlur(sharp_rgb.astype(np.float32), (0, 0), 1.5)
+        ringed_rgb = np.clip(sharp_rgb.astype(np.float32) + 3.5 * (sharp_rgb.astype(np.float32) - blur_s), 0, 255).astype(np.uint8)
+        with patch.object(fiqa_scorer, "score_face_crops_fiqa", return_value=[0.75, 0.75]):
+            ok_ring, reason_ring = automatic.evaluate_step2_stage_rollback(
+                sharp_rgb, ringed_rgb, "motion_deblur"
+            )
+        self.assertFalse(ok_ring)
+        self.assertEqual(reason_ring, "edge_ringing_spike")
+
+        # prepare_composables rolls back a synthetic blur-degrading stage when FIQA drops > 0.035.
+        def _bad_blur_stage(src):
+            return cv2.GaussianBlur(src, (15, 15), 4.0), {"policy": "fake-blur"}, {}
+
+        with (
+            patch.object(automatic, "prepare_deringing", side_effect=_bad_blur_stage),
+            patch.object(automatic, "detect_and_clean_spatial_comb", return_value=(None, None, {})),
+            patch.object(automatic, "prepare_debanding", return_value=(None, None, {})),
+            patch.object(automatic, "prepare_antialiasing", return_value=(None, None, {})),
+            patch.object(automatic, "prepare_color_bleeding", return_value=(None, None, {})),
+            patch.object(fiqa_scorer, "score_face_crops_fiqa", return_value=[0.80, 0.72]),
+        ):
+            comp_out, comp_stages, _, _ = automatic.prepare_composables(sharp_rgb)
+        self.assertIsNone(comp_out)
+        self.assertEqual(comp_stages, [])
+
+
+
 
 

@@ -2,9 +2,14 @@
 
 Local experimental face restoration, reviewed input preparation, video face capture, and optional covering removal. Generated facial detail is an estimate; these models are not qualified for identifying people.
 
-## Windows installer 0.3.7
+## Windows installer 0.3.8
 
-Download the offline Windows installer. It includes Python, packages (`onnxruntime` included), all 10 verified models (restoration V3.4, Completion R2, upgraded ResUNetV2 V3.1 SWA covering detector, and the 5 Auto Mode ONNX models), and the bundled visible-context Filipino codebook prior (`filipino_codebook_prior_v1.npz`). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.7 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.7)
+Download the offline Windows installer. It includes Python, packages (`onnxruntime` included), all 10 verified models (restoration V3.4, Completion R2, upgraded ResUNetV2 V3.1 SWA covering detector, and the 5 Auto Mode ONNX models), and the bundled visible-context Filipino codebook prior (`filipino_codebook_prior_v1.npz`). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.8 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.8)
+
+### What changed in 0.3.8
+
+- **Max-Clarity Restoration & Auto Mode Pipeline (`runtime.py`, `model_worker.py`, `app.py`, `skin_tone_policy.py`, `quality.py`, `automatic_preparation.py`, `face_alignment_r1.py`, `v34_probe.py`, `cast_dehaze.py`, `scanline_cleanup.py`, `capture_worker.py`)**: Cuts single-shot CPU worker latency by `32.7%` (`17.90s → 12.05s`) via verified `verify_weights=False` single-shot opt-out while keeping `restore_canvas(..., verify_weights=True)` safe by default; adds Mask-First Sandwich pre-screening (`p50 ≥ 400 px`, `mean ≥ 0.78`, `prob ≥ 0.40`), BiSeNet semantic skin anchoring, distance-decayed full-context feathering, fail-closed `face_alpha_mask.png` verification (`lstat` regular-file + NTFS reparse-point guard + SHA-256), roll-aligned companion exclude masks, exact non-square `unpad_mask_to_native()`, `eDifFIQA-T` + ringing rollback guards, `lcd_moire_scanlines` preview/restore parity, `/face/restoration/status` binary-state safety, and `21/21` foreground capture ranking.
+- **Covering Detector & Completion Clarity Refinements (`automatic_covering.py`, `completion_runtime.py`, `completion_api.py`, `static/completion.js`)**: Keeps empirically superior **V3.1 SWA + CodeFormer V3.4 + Completion R2** bit-exact (holding Kaggle K1 V3.3, K2 Big-LaMa R3, and K3 V3.5 candidates after strict gate evaluation); rescues hard clear-glasses + dark-mask bridges (`noncctv_06` `6,374 → 7,057 px`, `FIQA 0.3524 → 0.3807`) and `masked_05` (`Q 49 → 81`, `seam 2.05 → 1.27`), suppresses sub-220 px low-confidence specks (`0/37` clean-face FP), improves paired completion quality (`Q 69.63 → 74.75`, `seam 1.361 → 1.249`, `waxy 1.069 → 1.035`, `outside_mask_diff == 0`), recomputes post-projection `crop_shim` visibility, and verified **`20/20`** unseen frontal CCTV + non-CCTV faces live in Chromium with `0` console/page/HTTP errors.
 
 ### What changed in 0.3.7
 

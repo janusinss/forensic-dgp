@@ -14,6 +14,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import threading
@@ -34,7 +35,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .preparation import MAX_MASK_BYTES, MAX_UPLOAD_BYTES, build_preview, decode_original, png
 from .quality import quality_signals
-from .runtime import MAX_IMAGE_SIDE, model_contract, prepare_crop
+from .runtime import MAX_IMAGE_SIDE, model_contract, prepare_crop, unpad_mask_to_native
 from .setup_models import ROOT, verify_models
 from .managed_paths import data_path
 import asyncio
@@ -671,7 +672,7 @@ def invoke(function, *args):
         LOCK.release()
 
 
-def one_forward(contents, model):
+def one_forward(contents, model, *, exclude_mask=None):
     need(model in ARMS, 'Only the V3.4 (preconditioned_v34_codeformer) model is supported.')
     if psutil.virtual_memory().available < 2684354560:
         raise RuntimeError('Restoration needs at least 2.5 GiB available RAM. Close unused applications and retry.')
@@ -681,11 +682,23 @@ def one_forward(contents, model):
     image_path = request_dir / 'input.bin'
     image_path.write_bytes(contents)
     job = {'input_path': str(image_path), 'model': model, 'output_dir': str(request_dir / 'output')}
+    exclude_mask_path = None
+    if exclude_mask is not None:
+        need(
+            isinstance(exclude_mask, np.ndarray) and exclude_mask.shape == (256, 256),
+            'Invalid exclude_mask; expected a (256, 256) ndarray.',
+        )
+        excl_bool = exclude_mask.astype(bool, copy=False)
+        if bool(excl_bool.any()):
+            exclude_mask_path = request_dir / 'exclude_mask.png'
+            Image.fromarray(excl_bool.astype(np.uint8) * np.uint8(255), mode='L').save(exclude_mask_path, format='PNG')
+            job['exclude_mask_path'] = str(exclude_mask_path)
     request_file, result_file = request_dir / 'request.json', request_dir / 'result.json'
     request_file.write_bytes(canonical(job))
     process = None
     STATE['active_worker'] = True
     STATE['last_full_bg_png'] = None
+    STATE['last_face_alpha_png'] = None
     try:
         with (request_dir / 'worker.log').open('wb') as log:
             process = subprocess.Popen([sys.executable, '-B', '-m', 'implementation.model_worker',
@@ -731,8 +744,19 @@ def one_forward(contents, model):
              and hmac.compare_digest(str(metadata['raw_rgb_sha256']), digest(raw.tobytes()))
              and hmac.compare_digest(str(metadata['PNG_RGB8_sha256']), digest(pixels.tobytes()))
              and hmac.compare_digest(str(metadata['PNG_file_sha256']), digest(png_bytes)), 'Worker delivery hashes differ.')
+        def _safe_regular_worker_file(path: Path) -> tuple[bool, bool]:
+            """Return (is_safe_regular, lstat_exists) rejecting symlinks and NTFS reparse points."""
+            try:
+                st = path.lstat()
+            except OSError:
+                return False, False
+            is_reparse = bool(getattr(st, 'st_file_attributes', 0) & 0x400)
+            is_safe = stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and not is_reparse
+            return is_safe, True
+
         full_bg_file = output / 'restoration_full_bg.png'
-        if full_bg_file.is_file() and not full_bg_file.is_symlink():
+        fb_safe, fb_exists = _safe_regular_worker_file(full_bg_file)
+        if fb_safe:
             if 'full_bg_png_path' in result:
                 need(Path(result['full_bg_png_path']).resolve() == full_bg_file.resolve(), 'Worker full-background output path differs.')
             full_bg_bytes = full_bg_file.read_bytes()
@@ -743,6 +767,28 @@ def one_forward(contents, model):
             if isinstance(iso_meta, dict) and iso_meta.get('full_bg_file_sha256'):
                 need(hmac.compare_digest(str(iso_meta['full_bg_file_sha256']), digest(full_bg_bytes)), 'Worker full-background hash differs.')
             STATE['last_full_bg_png'] = full_bg_bytes
+        elif fb_exists or 'full_bg_png_path' in result:
+            need(False, 'Worker full-background output file missing or linked.')
+        face_alpha_file = output / 'face_alpha_mask.png'
+        fa_safe, fa_exists = _safe_regular_worker_file(face_alpha_file)
+        if fa_safe:
+            need(
+                'face_alpha_png_path' in result and isinstance(result['face_alpha_png_path'], str),
+                'Worker face-alpha output path missing.',
+            )
+            need(Path(result['face_alpha_png_path']).resolve() == face_alpha_file.resolve(), 'Worker face-alpha output path differs.')
+            face_alpha_bytes = face_alpha_file.read_bytes()
+            need(0 < len(face_alpha_bytes) < 1024**2, 'Worker face-alpha output exceeds bounds.')
+            with Image.open(io.BytesIO(face_alpha_bytes)) as fa_img:
+                need(fa_img.mode == 'L' and fa_img.size == (256, 256), 'Expected 256x256 mode-L face-alpha mask.')
+            iso_meta = metadata.get('face_isolation')
+            exp_alpha_sha = iso_meta.get('face_alpha_file_sha256') if isinstance(iso_meta, dict) else None
+            need(isinstance(exp_alpha_sha, str) and bool(exp_alpha_sha), 'Worker face-alpha hash missing.')
+            need(hmac.compare_digest(exp_alpha_sha, digest(face_alpha_bytes)), 'Worker face-alpha hash differs.')
+            STATE['last_face_alpha_png'] = face_alpha_bytes
+            metadata['_face_alpha_png_bytes'] = face_alpha_bytes
+        elif fa_exists or 'face_alpha_png_path' in result:
+            need(False, 'Worker face-alpha output file missing or linked.')
         return raw_bytes, png_bytes, metadata
     except BaseException:
         STATE['uncertain'] = True
@@ -774,6 +820,13 @@ def one_forward(contents, model):
                 except (ValueError, KeyError, OSError):
                     STATE['uncertain'] = True
             STATE['active_worker'] = process is not None and process.poll() is None
+        if exclude_mask_path is not None:
+            try:
+                exclude_mask_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger(__name__).warning(
+                    'Failed to unlink exclude_mask_path %s: %s', exclude_mask_path, exc
+                )
         if cleanup_error is not None:
             raise RuntimeError('The owned worker could not be confirmed stopped. Do not retry; inspect its retained request and close the owned process before restarting.') from cleanup_error
 
@@ -1205,9 +1258,15 @@ def _set_restore_progress(percent, stage, label, *, active=True):
 @app.get('/face/restoration/status')
 def status():
     available = not LOCK.locked() and not STATE['uncertain']
+    worker_state = {
+        k: v
+        for k, v in dict(STATE).items()
+        if k not in ('last_full_bg_png', 'last_face_alpha_png', 'pending_exclude_mask')
+        and not isinstance(v, (bytes, bytearray, np.ndarray))
+    }
     return {'available': available, 'maximum_restore_forwards': 1, 'maximum_off_forwards': 0,
             'automatic_preparation': False, 'default_model': DEFAULT_MODEL,
-            'controller': {'selection': ARMS[DEFAULT_MODEL], 'worker': dict(STATE)}}
+            'controller': {'selection': ARMS[DEFAULT_MODEL], 'worker': worker_state}}
 
 
 @app.get('/face/restoration/progress')
@@ -2263,18 +2322,40 @@ def _apply_operator_prep_preset(
             used = []
             cur = native.copy()
 
-        # Suppress residual chroma moire waves; if auto-SNR gates didn't trip, add gentle de-grid smoothing.
+        # Suppress residual chroma moire waves; if auto-SNR gates didn't trip, add bounded
+        # edge-preserving bilateral + gentle luminance smoothing using asymptotic effective strength
+        # so mad(1) < mad(3) < mad(5) holds monotonically while preserving >= 60% Laplacian variance at s=5.
+        from .automatic_preparation import compute_lcd_moire_effective_strength
+
+        eff_s = compute_lcd_moire_effective_strength(strength_f)
         ycrcb = cv2.cvtColor(cur, cv2.COLOR_RGB2YCrCb)
-        sig_c = max(0.35, 0.95 * strength_f * scale_px)
+        sig_c = max(0.35, 0.95 * eff_s * scale_px)
         ycrcb[..., 1] = cv2.GaussianBlur(ycrcb[..., 1], (0, 0), sigmaX=sig_c, sigmaY=sig_c, borderType=cv2.BORDER_REFLECT_101)
         ycrcb[..., 2] = cv2.GaussianBlur(ycrcb[..., 2], (0, 0), sigmaX=sig_c, sigmaY=sig_c, borderType=cv2.BORDER_REFLECT_101)
         if not used_solver:
-            sig_y = max(0.25, 0.55 * strength_f * scale_px)
-            ycrcb[..., 0] = cv2.GaussianBlur(ycrcb[..., 0], (0, 0), sigmaX=sig_y, sigmaY=sig_y, borderType=cv2.BORDER_REFLECT_101)
+            d_bil = max(3, int(round(3.0 + 0.6 * min(eff_s, 3.6))) | 1)
+            # Edge-preserving bilateral filter with tight sigmaColor suppresses flat moire ripples
+            # while retaining >= 60% structural edge Laplacian variance even at strength=5.0.
+            sig_color = float(3.0 + 1.8 * eff_s)
+            sig_space = float(max(0.6, 0.45 * eff_s * scale_px))
+            y_bil = cv2.bilateralFilter(ycrcb[..., 0], d=d_bil, sigmaColor=sig_color, sigmaSpace=sig_space)
+            # Subtle edge-gated luminance polish (only blurs low-gradient flat areas, never sharp edges).
+            sig_y = min(1.05, 0.28 * eff_s) * scale_px
+            y_f = y_bil.astype(np.float32)
+            gx_m = cv2.Sobel(y_f, cv2.CV_32F, 1, 0, ksize=3)
+            gy_m = cv2.Sobel(y_f, cv2.CV_32F, 0, 1, ksize=3)
+            gmag_m = np.hypot(gx_m, gy_m)
+            flat_w = np.clip(np.float32(1.0) - gmag_m / np.float32(60.0), np.float32(0.0), np.float32(1.0))
+            if sig_y > 0.05:
+                y_blur = cv2.GaussianBlur(y_f, (0, 0), sigmaX=sig_y, sigmaY=sig_y, borderType=cv2.BORDER_REFLECT_101)
+                ycrcb[..., 0] = np.clip(np.rint(flat_w * y_blur + (np.float32(1.0) - flat_w) * y_f), 0.0, 255.0).astype(np.uint8)
+            else:
+                ycrcb[..., 0] = y_bil
             used.append('degrid_smooth_fallback')
         out = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2RGB)
         return out, f'{label} ({", ".join(used)})', {
             'preset': preset_key, 'strength': round(strength_f, 2),
+            'effective_strength': round(eff_s, 4),
             'stages': used, 'used_solver': used_solver, 'modulation': mod_mode,
         }
 
@@ -3223,7 +3304,30 @@ def _execute_restore_pipeline(
         need(np.ptp(native.reshape(-1, 3).astype(np.int16), axis=0).max() > 0,
              'No usable structure is visible. Upload a clearer face crop.')
         original, observed, _, geometry = prepare_crop(native)
-        signals = quality_signals(original, (~observed).astype(np.uint8), native_rgb=native)
+        # Mask-First Sandwich: run lightweight ResUNetV2 pre-screen once on canvas BEFORE Step 2/3
+        # to shield quality_signals, Step 2 prep, skin anchor, and worker matte from occluders.
+        prescreen_exclude_mask = None
+        if restoration != 'off' and preparation_mode != 'manual':
+            import cv2 as _cv2_ps
+            from .automatic_covering import _onnx_runtime_errors, prescreen_covering_exclude_mask
+            _ps_errors = (*_onnx_runtime_errors(), _cv2_ps.error, ImportError, OSError, RuntimeError, ValueError, TypeError)
+            try:
+                prescreen_exclude_mask = prescreen_covering_exclude_mask(original, observed)
+            except _ps_errors as exc:
+                logging.getLogger(__name__).warning(
+                    'prescreen_covering_exclude_mask fallback (%s): %s', type(exc).__name__, exc
+                )
+                prescreen_exclude_mask = None
+        mask_first_meta = {
+            'applied': bool(prescreen_exclude_mask is not None and prescreen_exclude_mask.any()),
+            'excluded_px': int(prescreen_exclude_mask.sum()) if prescreen_exclude_mask is not None else 0,
+        }
+        signals = quality_signals(
+            original,
+            (~observed).astype(np.uint8),
+            native_rgb=native,
+            exclude_mask=prescreen_exclude_mask,
+        )
         if restoration == 'auto' and not automatic and signals['blur_variance'] is None:
             raise ValueError('Too little area for Auto. Choose On or Off, or upload a clearer crop.')
         applied = automatic or restoration == 'on' or (restoration == 'auto' and signals['suggest_restoration'])
@@ -3478,12 +3582,18 @@ def _execute_restore_pipeline(
                         regional_report = {**cached_sl['report'], 'full_image_sha256': digest(sl_png), 'reused_step2_preview': True}
                         region_evidence = {'scanline-cleaned.png': sl_png}
                     elif unpatched_scans:
+                        _src_face_box = (
+                            tuple(int(v) for v in selected_rectangle)
+                            if selected_rectangle is not None
+                            else None
+                        )
                         smoothed_image, regional_report, region_evidence = prepare_source(
                             source_rgb,
                             v34_probe=raw_v34_probe,
                             native=native,
                             selected_rectangle=selected_rectangle,
                             prescreen=prescreen,
+                            face_box=_src_face_box,
                         )
                         if (
                             cached_vm_pre is not None
@@ -3794,6 +3904,30 @@ def _execute_restore_pipeline(
                 )
                 return warped[oy : oy + rh, ox : ox + rw] > 0
 
+            def _letterbox_mask_to_256(mask_arr):
+                if mask_arr is None or not isinstance(mask_arr, np.ndarray) or mask_arr.ndim < 2:
+                    return None
+                arr = mask_arr[..., 0] if mask_arr.ndim == 3 else mask_arr
+                h_m, w_m = arr.shape[:2]
+                if min(h_m, w_m) <= 0:
+                    return None
+                if (h_m, w_m) == (256, 256):
+                    return (arr > 0)
+                import cv2 as _cv2_lb
+                side_m = max(h_m, w_m)
+                top_m, left_m = (side_m - h_m) // 2, (side_m - w_m) // 2
+                sq_m = np.zeros((side_m, side_m), dtype=np.uint8)
+                sq_m[top_m : top_m + h_m, left_m : left_m + w_m] = (arr > 0).astype(np.uint8)
+                return _cv2_lb.resize(sq_m, (256, 256), interpolation=_cv2_lb.INTER_NEAREST) > 0
+
+            def _warp_mask_256_with_last_roll(mask_256):
+                if mask_256 is None or _last_roll_warp is None:
+                    return mask_256
+                rh, rw = _last_roll_warp['crop_shape']
+                native_m = unpad_mask_to_native(mask_256, (rh, rw), geometry)
+                warped_native = _warp_mask_with_last_roll(native_m)
+                return _letterbox_mask_to_256(warped_native)
+
             if 'scanline-cleaned.png' in region_evidence:
                 scanline_report = regional_report
                 cleaned_full_image = region_evidence['scanline-cleaned.png']
@@ -4025,10 +4159,27 @@ def _execute_restore_pipeline(
                     # with V34PhotoCorrectNet g_photo damping and reflection rollback guard.
                     if is_standard_mosaic:
                         m_probe = probe_v34(mosaic_out, include_photo=True)
-                        cd_out, cd_route, cd_rep, cd_ev = prepare_photometric(mosaic_out, v34_probe=m_probe)
+                        _excl_m = None
+                        if prescreen_exclude_mask is not None and prescreen_exclude_mask.any():
+                            from .runtime import unpad_mask_to_native
+                            _excl_m = unpad_mask_to_native(
+                                prescreen_exclude_mask,
+                                mosaic_out.shape[:2],
+                                geometry=geometry if mosaic_out.shape[:2] == native.shape[:2] else None,
+                            )
+                        cd_out, cd_route, cd_rep, cd_ev = prepare_photometric(
+                            mosaic_out, v34_probe=m_probe, exclude_mask=_excl_m
+                        )
                         if cd_out is not None and cd_route is not None and cd_rep is not None:
                             cd_after = probe_v34(cd_out)
-                            ok_cd, _ = stage_reflection_accept(m_probe, cd_after, cd_route)
+                            ok_cd, _ = stage_reflection_accept(
+                                m_probe,
+                                cd_after,
+                                cd_route,
+                                before_rgb=mosaic_out,
+                                after_rgb=cd_out,
+                                exclude_mask=_excl_m,
+                            )
                             if ok_cd:
                                 mosaic_out = cd_out
                                 extra_stages.append(cd_route)
@@ -4252,10 +4403,27 @@ def _execute_restore_pipeline(
                 # so haze_dehaze never re-amplifies any faint residual monitor stripes.
                 photo_applied = False
                 if 'vertical_moire' not in applied_stages and 'lcd_grid_notch' not in applied_stages:
-                    cd_out, cd_route, cd_report, cd_evidence = prepare_photometric(current_rgb, v34_probe=cur_probe)
+                    _excl_ph = None
+                    if prescreen_exclude_mask is not None and prescreen_exclude_mask.any():
+                        from .runtime import unpad_mask_to_native
+                        _excl_ph = unpad_mask_to_native(
+                            prescreen_exclude_mask,
+                            current_rgb.shape[:2],
+                            geometry=geometry if current_rgb.shape[:2] == native.shape[:2] else None,
+                        )
+                    cd_out, cd_route, cd_report, cd_evidence = prepare_photometric(
+                        current_rgb, v34_probe=cur_probe, exclude_mask=_excl_ph
+                    )
                     if cd_out is not None and cd_route is not None and cd_report is not None:
                         cd_after = probe_v34(cd_out, include_photo=True)
-                        ok_cd, _ = stage_reflection_accept(cur_probe, cd_after, cd_route)
+                        ok_cd, _ = stage_reflection_accept(
+                            cur_probe,
+                            cd_after,
+                            cd_route,
+                            before_rgb=current_rgb,
+                            after_rgb=cd_out,
+                            exclude_mask=_excl_ph,
+                        )
                         if ok_cd:
                             current_rgb = cd_out
                             applied_stages.append(cd_route)
@@ -4424,6 +4592,7 @@ def _execute_restore_pipeline(
                     else:
                         blur_source = source_rgb
                     full_excl = None
+                    effective_censor_mask = None
                     if censor_bar_mask is not None:
                         effective_censor_mask = (
                             _warp_mask_with_last_roll(censor_bar_mask)
@@ -4446,6 +4615,55 @@ def _execute_restore_pipeline(
                         face_record=_face_cache.get('record'),
                     )
                     blur_route = blur_decision.get('route')
+                    _protect_auto_rollback = None
+                    if candidate is not None and blur_route == 'protect_auto':
+                        from .automatic_preparation import evaluate_step2_stage_rollback
+
+                        _pa_before_256 = (
+                            prepare_crop(blur_native_in)[0]
+                            if (roll_before_blur or applied_stages)
+                            else original
+                        )
+                        _pa_after_256 = prepare_crop(decode_original(candidate))[0]
+                        _pa_excl_parts = []
+                        if (
+                            prescreen_exclude_mask is not None
+                            and isinstance(prescreen_exclude_mask, np.ndarray)
+                            and prescreen_exclude_mask.shape[:2] == (256, 256)
+                        ):
+                            _ps_for_rb = (
+                                _warp_mask_256_with_last_roll(prescreen_exclude_mask)
+                                if (roll_before_blur and _last_roll_warp is not None)
+                                else prescreen_exclude_mask
+                            )
+                            if _ps_for_rb is not None:
+                                _pa_excl_parts.append(_ps_for_rb.astype(bool, copy=False))
+                        if effective_censor_mask is not None:
+                            _cb_256 = _letterbox_mask_to_256(effective_censor_mask)
+                            if _cb_256 is not None:
+                                _pa_excl_parts.append(_cb_256)
+                        _pa_excl_256 = np.logical_or.reduce(_pa_excl_parts) if _pa_excl_parts else None
+                        _pa_ok, _pa_reason = evaluate_step2_stage_rollback(
+                            _pa_before_256,
+                            _pa_after_256,
+                            'protect_auto',
+                            exclude_mask=_pa_excl_256,
+                        )
+                        if not _pa_ok:
+                            _protect_auto_rollback = {
+                                'step2_rollback': _pa_reason,
+                                'rolled_back_route': 'protect_auto',
+                                'rollback_reason': _pa_reason,
+                            }
+                            candidate = None
+                            auto_evidence = {}
+                            blur_decision = {
+                                'policy': blur_decision.get('policy', 'face-versus-surroundings-v1'),
+                                'route': 'direct',
+                                'reason': f'protect_auto_rollback_{_pa_reason}',
+                                **_protect_auto_rollback,
+                            }
+                            blur_route = 'direct'
                     if candidate is not None and (not applied_stages or blur_route in ('protect_auto', 'face_gaussian')):
                         if applied_stages:
                             composed_stages = list(applied_stages) + [blur_route]
@@ -4504,18 +4722,24 @@ def _execute_restore_pipeline(
                             prepared, _, _, _ = prepare_crop(aligned_rgb)
                     elif applied_stages:
                         alignment_info = None
+                        _last_roll_warp = None
                         aligned_rgb = _apply_upright_roll_if_needed(current_rgb, min_abs_roll=15.0)
                         aligned_rgb = _maybe_apply_moire_degrid(aligned_rgb)
                         selected, prepared, preparation, auto_decision, macroblock_report = _package_artifact_stages(
                             aligned_rgb, native, applied_stages, stage_reports, stage_evidence, payloads
                         )
+                        if _protect_auto_rollback is not None and isinstance(auto_decision, dict):
+                            auto_decision.update(_protect_auto_rollback)
                     else:
                         alignment_info = None
+                        _last_roll_warp = None
                         aligned_rgb = _maybe_apply_moire_degrid(current_rgb)
                         if applied_stages:
                             selected, prepared, preparation, auto_decision, macroblock_report = _package_artifact_stages(
                                 aligned_rgb, native, applied_stages, stage_reports, stage_evidence, payloads
                             )
+                            if _protect_auto_rollback is not None and isinstance(auto_decision, dict):
+                                auto_decision.update(_protect_auto_rollback)
                         else:
                             blur_decision['face_detection'] = detection_method
                             auto_decision = blur_decision
@@ -4654,16 +4878,43 @@ def _execute_restore_pipeline(
                 'auto_decision': auto_decision,
                 'periodic_detected': bool(scanline_report or moire_report),
             }
-        raw_bytes, output, worker, full_bg_png = None, png(original), None, None
+        raw_bytes, output, worker, full_bg_png, face_alpha_png = None, png(original), None, None, None
         is_clean_bypass = bool(automatic and clean_fast_path)
         if applied:
             _set_restore_progress(54, 'inference', 'Running frozen CodeFormer V3.4 (CPU)...')
             STATE['last_full_bg_png'] = None
-            raw_bytes, output, worker = one_forward(selected, model)
+            STATE['last_face_alpha_png'] = None
+            effective_prescreen_exclude_mask = (
+                _warp_mask_256_with_last_roll(prescreen_exclude_mask)
+                if (
+                    prescreen_exclude_mask is not None
+                    and isinstance(alignment_info, dict)
+                    and alignment_info.get('applied')
+                    and _last_roll_warp is not None
+                )
+                else prescreen_exclude_mask
+            )
+            has_prescreen_excl = bool(
+                effective_prescreen_exclude_mask is not None and effective_prescreen_exclude_mask.any()
+            )
+            try:
+                if has_prescreen_excl:
+                    raw_bytes, output, worker = one_forward(
+                        selected, model, exclude_mask=effective_prescreen_exclude_mask
+                    )
+                else:
+                    raw_bytes, output, worker = one_forward(selected, model)
+            finally:
+                state_full_bg_png = STATE.pop('last_full_bg_png', None)
+                state_face_alpha_png = STATE.pop('last_face_alpha_png', None)
             if isinstance(worker, dict) and '_full_background_png_bytes' in worker:
                 full_bg_png = worker.pop('_full_background_png_bytes', None)
             if full_bg_png is None:
-                full_bg_png = STATE.pop('last_full_bg_png', None)
+                full_bg_png = state_full_bg_png
+            if isinstance(worker, dict) and '_face_alpha_png_bytes' in worker:
+                face_alpha_png = worker.pop('_face_alpha_png_bytes', None)
+            if face_alpha_png is None:
+                face_alpha_png = state_face_alpha_png
             if not is_clean_bypass and preparation_mode != 'manual':
                 from .face_alignment_r1 import estimate_r1_ffhq_alignment
                 from .skin_tone_policy import preserve_r1_color_and_skin
@@ -4709,25 +4960,41 @@ def _execute_restore_pipeline(
                             and float(np.abs(fb_f32[observed] - prep_f32[observed]).mean()) >= 1e-3
                         ):
                             fb_anch_f32, skin_tone_report = preserve_r1_color_and_skin(
-                                fb_f32, prepared, observed
+                                fb_f32, prepared, observed, exclude_mask=effective_prescreen_exclude_mask
                             )
                             if skin_tone_report and skin_tone_report.get('applied'):
                                 import cv2
 
                                 fb_anch_f32[~observed] = prep_f32[~observed]
-                                fb_u8 = np.floor(np.clip(fb_anch_f32, 0.0, 1.0) * np.float32(255.0)).astype(np.uint8)
+                                fb_u8 = np.clip(np.rint(fb_anch_f32 * np.float32(255.0)), 0, 255).astype(np.uint8)
                                 fb_u8[~observed] = prepared[~observed]
                                 full_bg_png = png(fb_u8)
 
-                                bg_neutral = (
-                                    (np.abs(raw_f32 - np.float32(128.0 / 255.0)).max(axis=2) <= np.float32(1.5 / 255.0))
-                                    & (np.abs(fb_f32 - np.float32(128.0 / 255.0)).max(axis=2) > np.float32(3.0 / 255.0))
-                                )
-                                face_w = np.where(
-                                    bg_neutral,
-                                    np.float32(0.0),
-                                    np.float32(1.0) - cv2.GaussianBlur(bg_neutral.astype(np.float32), (0, 0), 1.5),
-                                )
+                                face_w = None
+                                if face_alpha_png is not None:
+                                    try:
+                                        with Image.open(io.BytesIO(face_alpha_png)) as fa_im:
+                                            if fa_im.mode != 'L' or fa_im.size != (256, 256):
+                                                raise ValueError(
+                                                    f'expected 256x256 mode-L face_alpha_png, got mode={fa_im.mode!r} size={fa_im.size!r}'
+                                                )
+                                            alpha_u8 = np.asarray(fa_im, dtype=np.uint8)
+                                        face_w = alpha_u8.astype(np.float32) / np.float32(255.0)
+                                    except (OSError, ValueError) as exc:
+                                        logging.getLogger(__name__).warning(
+                                            'face_alpha_png fallback (%s): %s', type(exc).__name__, exc
+                                        )
+                                        face_w = None
+                                if face_w is None:
+                                    bg_neutral = (
+                                        (np.abs(raw_f32 - np.float32(128.0 / 255.0)).max(axis=2) <= np.float32(1.5 / 255.0))
+                                        & (np.abs(fb_f32 - np.float32(128.0 / 255.0)).max(axis=2) > np.float32(3.0 / 255.0))
+                                    )
+                                    face_w = np.where(
+                                        bg_neutral,
+                                        np.float32(0.0),
+                                        np.float32(1.0) - cv2.GaussianBlur(bg_neutral.astype(np.float32), (0, 0), 1.5),
+                                    )
                                 raw_f32 = np.clip(
                                     raw_f32 + face_w[..., None] * (fb_anch_f32 - fb_f32), 0.0, 1.0
                                 ).astype(np.float32)
@@ -4742,7 +5009,7 @@ def _execute_restore_pipeline(
                         clear_passthrough = float(np.abs(raw_f32[observed] - prep_f32[observed]).mean()) < 1e-3
                         if not clear_passthrough:
                             raw_f32, skin_tone_report = preserve_r1_color_and_skin(
-                                raw_f32, prepared, observed
+                                raw_f32, prepared, observed, exclude_mask=effective_prescreen_exclude_mask
                             )
                         if skin_tone_report and skin_tone_report.get('applied'):
                             raw_f32[~observed] = prep_f32[~observed]
@@ -4849,6 +5116,7 @@ def _execute_restore_pipeline(
         if input_advisories:
             metadata['input_advisories'] = input_advisories
         metadata['operating_condition'] = operating_condition
+        metadata['mask_first_prescreen'] = mask_first_meta
         if picture_regions is not None:
             metadata['picture_pixelation'] = picture_regions
         if frame_regions is not None:

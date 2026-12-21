@@ -184,6 +184,55 @@ def _damped_shades_of_gray(
     return np.clip(out, 0.0, 1.0)
 
 
+_IMMERKAER_KERNEL = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], dtype=np.float32)
+
+
+def _is_halftone_or_high_grain_print(
+    rgb: np.ndarray,
+    active: np.ndarray | None = None,
+    *,
+    sat_mean: float | None = None,
+) -> tuple[bool, dict[str, float]]:
+    """Detect halftone/high-grain prints whose dot modulation blows up under dark-channel dehazing."""
+    h, w = rgb.shape[:2]
+    if min(h, w) < 24:
+        return False, {"sigma_255": 0.0, "bimodal_dot_energy": 0.0, "dot_frac": 0.0}
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    mask = np.ones((h, w), dtype=bool) if active is None else (np.asarray(active) > 0)
+    mask[:3] = False
+    mask[-3:] = False
+    mask[:, :3] = False
+    mask[:, -3:] = False
+    if int(mask.sum()) < 64:
+        mask = np.ones((h, w), dtype=bool)
+
+    resp = cv2.filter2D(gray, cv2.CV_32F, _IMMERKAER_KERNEL, borderType=cv2.BORDER_REPLICATE)
+    sigma_255 = float(np.median(np.abs(resp[mask])) / (6.0 * 0.67448975))
+
+    hp = gray - cv2.GaussianBlur(gray, (0, 0), 1.2)
+    hp_act = hp[mask]
+    pos = hp_act[hp_act > 0.0]
+    neg = -hp_act[hp_act < 0.0]
+    pos_p75 = float(np.percentile(pos, 75)) if pos.size >= 32 else 0.0
+    neg_p75 = float(np.percentile(neg, 75)) if neg.size >= 32 else 0.0
+    bimodal_dot_energy = min(pos_p75, neg_p75)
+    dot_frac = float((np.abs(hp_act) >= 10.0).mean())
+
+    high_grain_halftone = sigma_255 >= 14.0 and bimodal_dot_energy >= 8.0
+    mono_halftone_print = (
+        sigma_255 >= 5.5
+        and bimodal_dot_energy >= 10.0
+        and dot_frac >= 0.25
+        and (sat_mean is not None and sat_mean <= 5.0)
+    )
+    info = {
+        "sigma_255": round(_finite_float(sigma_255), 3),
+        "bimodal_dot_energy": round(_finite_float(bimodal_dot_energy), 3),
+        "dot_frac": round(_finite_float(dot_frac), 4),
+    }
+    return bool(high_grain_halftone or mono_halftone_print), info
+
+
 def _face_safe_dcp(
     img_f: np.ndarray,
     omega: float = 0.68,
@@ -213,8 +262,8 @@ def _face_safe_dcp(
         sub=2 if min(h, w) >= 128 else 1,
     )
     t_safe = np.clip(t_ref, t0, 1.0)
-    # Smooth highlight shoulder keeps bright whites from clipping after atmospheric stretch.
-    hi = np.clip((gray - 0.72) / 0.23, 0.0, 1.0)
+    # Earlier smooth highlight shoulder (0.65 -> 0.85) prevents specular forehead/nose blowout.
+    hi = np.clip((gray - 0.65) / 0.20, 0.0, 1.0)
     hi = hi * hi * (3.0 - 2.0 * hi)
     t_safe = (t_safe + hi * (1.0 - t_safe))[..., None]
     recovered = (img_f - airlight[None, None, :]) / t_safe + airlight[None, None, :]
@@ -272,6 +321,10 @@ def detect_cast_dehaze(rgb: np.ndarray, mask: np.ndarray | None = None) -> dict 
         return None
     pm = photometric_metrics(src, mask=active if mask is not None else None)
     cast_fire, haze_fire = _evaluate_gates(pm)
+    if haze_fire:
+        is_ht, _ = _is_halftone_or_high_grain_print(src, active, sat_mean=pm.get("sat_mean"))
+        if is_ht:
+            haze_fire = False
     route = _route_for_gates(cast_fire, haze_fire)
     if route is None:
         return None
@@ -341,6 +394,12 @@ def prepare_cast_dehaze(
 
     pm_before = photometric_metrics(src, mask=active if mask is not None else None)
     cast_fire, haze_fire = _evaluate_gates(pm_before, allow_dark_cast=allow_dark_cast)
+    halftone_veto_info = None
+    if haze_fire and force_mode not in ("haze", "both"):
+        is_ht, ht_info = _is_halftone_or_high_grain_print(src, active, sat_mean=pm_before.get("sat_mean"))
+        if is_ht:
+            haze_fire = False
+            halftone_veto_info = ht_info
     if force_mode == "cast":
         cast_fire = True
     elif force_mode == "haze":
@@ -351,21 +410,19 @@ def prepare_cast_dehaze(
 
     route = _route_for_gates(cast_fire, haze_fire)
     if route is None:
-        return (
-            None,
-            None,
-            None,
-            {
-                "policy": POLICY,
-                "triggered": False,
-                "route": None,
-                "gates": {"cast": False, "haze": False},
-                "before": pm_before,
-                "changed_native_pixels": 0,
-                "masked": bool(mask is not None),
-                "ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            },
-        )
+        resp_none = {
+            "policy": POLICY,
+            "triggered": False,
+            "route": None,
+            "gates": {"cast": False, "haze": False},
+            "before": pm_before,
+            "changed_native_pixels": 0,
+            "masked": bool(mask is not None),
+            "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+        if halftone_veto_info is not None:
+            resp_none["halftone_veto"] = halftone_veto_info
+        return None, None, None, resp_none
 
     img_f = src.astype(np.float32) / 255.0
     if cast_fire:

@@ -33,6 +33,7 @@ const v034Features = major > 0 || minor > 3 || (minor === 3 && patch >= 4)
 const v035Features = major > 0 || minor > 3 || (minor === 3 && patch >= 5)
 const v036Features = major > 0 || minor > 3 || (minor === 3 && patch >= 6)
 const v037Features = major > 0 || minor > 3 || (minor === 3 && patch >= 7)
+const v038Features = major > 0 || minor > 3 || (minor === 3 && patch >= 8)
 
 function DownloadIcon() {
   return (
@@ -162,7 +163,9 @@ export default function App() {
                   <span className="step-number" aria-hidden="true">02</span>
                   <div>
                     <h3>Restore with Auto</h3>
-                    <p>{v037Features
+                    <p>{v038Features
+                      ? 'Pre-Conditioned Frozen CodeFormer V3.4 (32.7% faster CPU worker with Mask-First Sandwich pre-screening, BiSeNet semantic skin anchoring, distance-decayed full-background feathering, roll-aligned masks, and eDifFIQA-T + ringing rollback guards) paired with upgraded 30-handler Restoration Auto, universal SCRFD + YuNet foreground-recovery alignment, Full-Background default Step 4 review, and Step 5 Completion R2 with ResUNetV2 V3.1 SWA covering detection (0/37 negative false positives, glasses+mask bridge & tiny-speck fixes, smoother chroma-anchored Poisson/Hermite blending with zero outside-mask drift, and Manual Paint Parity).'
+                      : v037Features
                       ? 'Pre-Conditioned Frozen CodeFormer V3.4 paired with upgraded 30-handler Restoration Auto, universal SCRFD + YuNet foreground-recovery alignment (catching heavily occluded foreground subjects reliably), Full-Background default Step 4 review, and Step 5 Completion R2 with the upgraded ResUNetV2 V3.1 SWA covering detector (+9.3 pp test IoU, 0/37 negative false positives), eye-safe eyeglasses-rim & N95 mask refinement, symmetric lower-face alignment guards, bundled Filipino k-NN Codebook Prior v2, and Manual Paint Parity.'
                       : v036Features
                       ? 'Pre-Conditioned Frozen CodeFormer V3.4 paired with upgraded 30-handler Restoration Auto (dark-cast/colored-haze/glare fixes, motion-deblur recovery, period-coupled fine-mosaic & hex-mosaic chroma smoothing, FBCNN up to 768px, floral-headwear & staircase-aliasing guards), universal SCRFD + YuNet + cropped-2d106det alignment with 3/4-yaw protection, Full-Background default Step 4 review, and Step 5 Completion R2 with the trained ResUNetV2 covering detector, bundled Filipino k-NN Codebook Prior v2, Mixed Poisson Illumination Mirror, and standalone Auto-detect with Undo.'

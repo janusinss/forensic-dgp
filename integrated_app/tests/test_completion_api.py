@@ -2146,5 +2146,246 @@ class Phase3MaskRefinerAndAdaptiveRerankApiTests(unittest.TestCase):
         bad_metrics.write_text(json.dumps({'review_zip_fp': False, 'masked_03_coverage': float('nan')}), encoding='utf-8')
         self.assertEqual(v3_mod.run_evaluate_gate(good_ckpt, metrics_json=bad_metrics), 1)
 
+    def test_p0b_6_uncropped_framing_parity_shim_and_exterior_matte_halo_cleanup(self):
+        from implementation.completion_runtime import model_contract
+
+        # Clear caches before & after for test isolation.
+        def _clear_caches():
+            try:
+                from implementation import automatic_covering as ac
+                if hasattr(ac, '_ONNX_CACHE') and isinstance(ac._ONNX_CACHE, dict):
+                    ac._ONNX_CACHE.clear()
+            except ImportError:
+                pass
+        _clear_caches()
+        self.addCleanup(_clear_caches)
+
+        # 1) Uncropped portrait (<8% face_roi_fraction) emits framing_parity="uncropped_warning"
+        #    and routes propose() through face-box crop-and-project-back shim cleanly.
+        scene = np.full((256, 256, 3), (70, 82, 96), dtype=np.uint8)
+        scene[96:136, 108:144] = (188, 148, 128)  # small 36x40 face (~2.2% of 256x256 canvas)
+        scene_raw = api.png(scene)
+        _, _, _, geom = api.restoration.prepare_crop(scene)
+        meta = {
+            'model': 'v3',
+            'selection': 'preconditioned_v34_codeformer',
+            'uploaded_bytes_sha256': api.sha(scene_raw),
+            'result_file_sha256': api.sha(scene_raw),
+            'restoration_applied': True,
+            'preparation_applied': False,
+            'geometry': geom,
+        }
+        api.admit_restoration(api.canonical({
+            'metadata': meta,
+            'original_input': api.restoration.url(scene_raw),
+            'prepared_input': api.restoration.url(scene_raw),
+            'result': api.restoration.url(scene_raw),
+        }))
+
+        with patch.object(api, '_locate_small_face_box', return_value=[108, 96, 36, 40]):
+            prep = api.prepare(scene_raw, scene_raw, api.canonical(meta))
+        sid = prep['session_id']
+        self.assertIn('framing_parity', prep)
+        fp = prep['framing_parity']
+        self.assertEqual(fp['status'], 'uncropped_warning')
+        self.assertLess(fp['face_roi_fraction'], 0.08)
+        self.assertEqual(fp['crop_shim_box'], [108, 96, 36, 40])
+        self.assertTrue(bool(fp['recommended_action']))
+
+        seen_crop_rgbs = []
+
+        def _fake_detect(crop_rgb, prob, base, obs, **_kw):
+            seen_crop_rgbs.append(crop_rgb.copy())
+            m = np.zeros((256, 256), dtype=np.uint8)
+            m[120:180, 96:160] = 255  # centered lower-face mask in cropped 256x256 coordinates
+            return m, {'auto_detected_pixels': int((m > 0).sum()), 'families_triggered': ['mask_or_scarf']}
+
+        with patch('implementation.automatic_covering._load_onnx_sessions', return_value=object()), \
+             patch('implementation.covering_detector.predict_in_process_v2', return_value=np.zeros((256, 256), dtype=np.float32)), \
+             patch('implementation.automatic_covering.detect_face_covering', side_effect=_fake_detect):
+            prop = api.propose(sid)
+
+        self.assertEqual(len(seen_crop_rgbs), 1)
+        self.assertEqual(seen_crop_rgbs[0].shape, (256, 256, 3))
+        # Zoomed crop sees warm skin near center (proving shim cropped into [108, 96, 36, 40]!).
+        self.assertGreater(float(seen_crop_rgbs[0][120:136, 120:136, 0].mean()), 150.0)
+        prop_fp = prop['metadata']['framing_parity']
+        self.assertTrue(prop_fp['crop_shim_applied'])
+        self.assertIsInstance(prop_fp['crop_shim_rect'], list)
+        self.assertEqual(len(prop_fp['crop_shim_rect']), 4)
+
+        # Projected mask stays strictly inside the crop shim rect and input.png bytes remain untouched!
+        prop_mask = api.read_png(base64.b64decode(prop['proposal_png'].split(',', 1)[1]), 'L')
+        sx0, sy0, sx1, sy1 = prop_fp['crop_shim_rect']
+        self.assertGreater(int((prop_mask[sy0:sy1, sx0:sx1] > 0).sum()), 0)
+        outside_rect = np.ones((256, 256), dtype=bool)
+        outside_rect[sy0:sy1, sx0:sx1] = False
+        self.assertEqual(int((prop_mask[outside_rect] > 0).sum()), 0)
+        self.assertEqual((api.SESSIONS[sid]['path'] / 'input.png').read_bytes(), scene_raw)
+
+        # 2) Connected exterior #808080 matte halo cleanup (|pixel - 128| <= 8) cleans drifted
+        #    exterior halo rings while NEVER touching disconnected interior facial pixels even at (128,128,128)!
+        full_bg_rgb = np.full((256, 256, 3), (34, 62, 92), dtype=np.uint8)
+        full_bg_rgb[64:196, 64:192] = (182, 146, 126)  # face
+        full_bg_rgb[120:130, 120:130] = (128, 128, 128)  # interior neutral gray shadow/beard patch!
+
+        iso_rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        iso_rgb[64:196, 64:192] = full_bg_rgb[64:196, 64:192]
+        # Drifted matte-ring halo (|pixel - 128| = 6 <= 8) on exterior jaw border!
+        iso_rgb[62:64, 64:192] = (134, 128, 122)
+        iso_rgb[196:198, 64:192] = (122, 128, 134)
+
+        iso_raw = api.png(iso_rgb)
+        full_bg_raw = api.png(full_bg_rgb)
+        _, _, _, geom2 = api.restoration.prepare_crop(iso_rgb)
+        meta2 = {
+            'model': 'v3',
+            'selection': 'preconditioned_v34_codeformer',
+            'uploaded_bytes_sha256': api.sha(iso_raw),
+            'result_file_sha256': api.sha(iso_raw),
+            'restoration_applied': True,
+            'preparation_applied': False,
+            'geometry': geom2,
+        }
+        api.admit_restoration(api.canonical({
+            'metadata': meta2,
+            'original_input': api.restoration.url(iso_raw),
+            'prepared_input': api.restoration.url(iso_raw),
+            'result': api.restoration.url(iso_raw),
+            'full_background_result': api.restoration.url(full_bg_raw),
+        }))
+        sid2 = api.prepare(iso_raw, iso_raw, api.canonical(meta2))['session_id']
+        mask2 = np.zeros((256, 256), dtype=np.uint8)
+        mask2[140:204, 88:168] = 255  # overlaps jaw + exterior drifted halo (y=196..204)
+        mask2_raw = api.png(mask2)
+        rev2 = api.review(sid2, mask2_raw)
+
+        out2 = Path(self.temp.name) / 'p0b-halo-out'
+        out2.mkdir()
+        comp2 = iso_rgb.copy()
+        comp2[140:196, 88:168] = (184, 148, 128)      # completed chin skin inside face
+        comp2[196:204, 88:168] = (133, 126, 123)      # drifted #808080 halo (drift=5 <= 8) inside mask connected to exterior!
+        comp2_f = comp2.astype(np.float32) / np.float32(255)
+        comp2_rep = np.rint(comp2_f * np.float32(255)).clip(0, 255).astype(np.uint8)
+        comp2_rep[mask2 == 0] = iso_rgb[mask2 == 0]
+        (out2 / 'completion.png').write_bytes(api.png(comp2_rep))
+        np.save(out2 / 'raw.npy', comp2_f, allow_pickle=False)
+        np.savez_compressed(
+            out2 / 'stages.npz',
+            input_rgb=iso_rgb,
+            removal_mask=(mask2 // 255).astype(np.uint8),
+            completed_rgb=comp2_f,
+            output_rgb=comp2_rep,
+        )
+        cmeta2 = {
+            **model_contract(),
+            'neural_calls': 1,
+            'output_pins': {},
+            'source_pins': {'input': {'sha256': api.sha(iso_raw)}, 'mask': {'sha256': api.sha(mask2_raw)}},
+        }
+        (out2 / 'receipt.json').write_bytes(api.canonical(cmeta2))
+        cres2 = {
+            'png_path': str(out2 / 'completion.png'),
+            'raw_path': str(out2 / 'raw.npy'),
+            'stages_path': str(out2 / 'stages.npz'),
+            'metadata': cmeta2,
+        }
+        with patch.object(api, 'run_worker', return_value=(out2, cres2, {'seconds': 0.02, 'active_owned_processes': 0})):
+            gen2 = api.generate(sid2, mask2_raw, rev2['review_id'], True, True)
+
+        alt2 = api.read_png(base64.b64decode(gen2['full_background_result'].split(',', 1)[1]), 'RGB')
+        # Exterior drifted halo outside mask (y=62) AND inside mask (y=200) are BOTH cleaned to full_bg (34, 62, 92)!
+        self.assertTrue(np.array_equal(alt2[62, 128], (34, 62, 92)))
+        self.assertTrue(np.array_equal(alt2[200, 128], (34, 62, 92)))
+        # Interior facial skin & disconnected interior (128,128,128) shadow patch stay 100% untouched!
+        self.assertTrue(np.array_equal(alt2[125, 125], (128, 128, 128)))
+        self.assertTrue(np.array_equal(alt2[160, 128], comp2_rep[160, 128]))
+
+    def test_v038_crop_shim_recomputes_visibility_and_reports_observed_clipping(self):
+        from implementation.runtime import prepare_crop
+
+        # Wide letterboxed 128x256 scene -> observed is False for y < 64 and y >= 192.
+        wide_native = np.full((128, 256, 3), (42, 68, 96), dtype=np.uint8)
+        wide_native[2:42, 108:144] = (188, 148, 126)  # small face right against top observed edge (y=66..106 in 256)
+        scene, obs, _, geom = prepare_crop(wide_native)
+        self.assertFalse(bool(obs[50, 128]))
+        self.assertTrue(bool(obs[70, 128]))
+        native_raw = api.png(wide_native)
+        scene_raw = api.png(scene)
+        meta = {
+            'model': 'v3',
+            'selection': 'preconditioned_v34_codeformer',
+            'uploaded_bytes_sha256': api.sha(native_raw),
+            'selected_input_sha256': api.sha(native_raw),
+            'result_file_sha256': api.sha(scene_raw),
+            'restoration_applied': True,
+            'preparation_applied': False,
+            'geometry': geom,
+        }
+        api.admit_restoration(api.canonical({
+            'metadata': meta,
+            'original_input': api.restoration.url(scene_raw),
+            'prepared_input': api.restoration.url(scene_raw),
+            'result': api.restoration.url(scene_raw),
+        }))
+        small_roi = np.zeros((256, 256), dtype=bool)
+        small_roi[66:106, 108:144] = True
+        small_geo = {
+            'face_roi': small_roi,
+            'bands': {'eyes': (108, 72, 144, 84), 'nose': (114, 84, 138, 94), 'mouth': (114, 94, 138, 106)},
+            'source': '2d106det_hull',
+        }
+        with patch('implementation.completion_runtime.compute_face_roi_geometry', return_value=small_geo), \
+             patch.object(api, '_locate_small_face_box', return_value=[108, 66, 36, 40]):
+            prep = api.prepare(native_raw, scene_raw, api.canonical(meta))
+        sid = prep['session_id']
+        self.assertEqual(prep['framing_parity']['status'], 'uncropped_warning')
+
+        # Shimmed detector returns a mask extending to y=0 in crop space (landing on ~observed y < 64 after projection)
+        # AND a deliberately stale pre-shim visibility claiming 99% blocked!
+        def _fake_detect_stale(crop_rgb, prob, base, obs_crop, **_kw):
+            m = np.zeros((256, 256), dtype=np.uint8)
+            m[0:150, 64:192] = 255
+            return m, {
+                'auto_detected_pixels': int((m > 0).sum()),
+                'families_triggered': ['mask_or_scarf'],
+                'visibility': {
+                    'rejected': True,
+                    'face_covered_fraction': 0.99,
+                    'face_roi_occlusion_pct': 99.0,
+                    'coverage_tier': 'blocked',
+                    'rejection_reason': 'stale_pre_shim_visibility',
+                    'obliterated_features': ['eyes', 'nose', 'mouth'],
+                },
+            }
+
+        with patch('implementation.automatic_covering._load_onnx_sessions', return_value=object()), \
+             patch('implementation.covering_detector.predict_in_process_v2', return_value=np.zeros((256, 256), dtype=np.float32)), \
+             patch('implementation.automatic_covering.detect_face_covering', side_effect=_fake_detect_stale):
+            prop = api.propose(sid)
+
+        prop_fp = prop['metadata']['framing_parity']
+        self.assertTrue(prop_fp['crop_shim_applied'])
+        self.assertGreater(int(prop_fp['crop_shim_clipped_px']), 0)
+        vis = prop['metadata']['visibility']
+        self.assertGreater(int(vis['crop_shim_clipped_px']), 0)
+        self.assertIn('crop_shim_clipped_warning', vis)
+        # Must NOT reuse stale 99.0% / 'blocked' pre-shim visibility; must recompute against delivered mask!
+        self.assertLess(float(prop['metadata']['face_roi_occlusion_pct']), 99.0)
+        self.assertNotEqual(prop['metadata']['coverage_tier'], 'blocked')
+        self.assertEqual(prop['metadata']['auto_covering']['pre_shim_visibility']['coverage_tier'], 'blocked')
+        # Delivered mask must remain strictly zero outside observed bounds.
+        prop_mask = api.read_png(base64.b64decode(prop['proposal_png'].split(',', 1)[1]), 'L')
+        self.assertEqual(int((prop_mask[~obs] > 0).sum()), 0)
+        self.assertGreater(int((prop_mask[obs] > 0).sum()), 0)
+
+        # Negative test: _locate_small_face_box detector failure logs a structured warning and returns None.
+        with (
+            patch('implementation.capture_worker.scan_face_records', side_effect=RuntimeError('synthetic detector err')),
+            self.assertLogs('implementation.completion_api', level='WARNING') as cm_loc,
+        ):
+            self.assertIsNone(api._locate_small_face_box(scene))
+        self.assertTrue(any('_locate_small_face_box fallback' in m for m in cm_loc.output))
+
 
 if __name__=='__main__': unittest.main()

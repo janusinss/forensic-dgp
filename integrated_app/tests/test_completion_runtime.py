@@ -2270,5 +2270,289 @@ class Phase4CompletionRuntimeUpgradeTests(unittest.TestCase):
             self.assertLessEqual(uni_asym["x_mid"], 164.0)
 
 
+class Phase0BMaxClarityCompletionTests(unittest.TestCase):
+    def setUp(self):
+        self._clear_caches()
+        self.addCleanup(self._clear_caches)
+
+    @staticmethod
+    def _clear_caches():
+        try:
+            from implementation import automatic_covering as ac
+            if hasattr(ac, "_ONNX_CACHE") and isinstance(ac._ONNX_CACHE, dict):
+                ac._ONNX_CACHE.clear()
+        except ImportError:
+            pass
+        try:
+            from implementation import fiqa_scorer as fs
+            for attr in dir(fs):
+                obj = getattr(fs, attr, None)
+                if hasattr(obj, "cache_clear"):
+                    obj.cache_clear()
+        except ImportError:
+            pass
+
+    def test_p0b_1_cold_worker_onnx_matches_warm_worker_bit_exact(self):
+        face_path = ROOT.parent / "test_images" / "face 1 - default.jpg"
+        if not face_path.is_file():
+            self.skipTest("face 1 - default.jpg fixture not present")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cold_npy = Path(tmpdir) / "cold.npy"
+            warm_npy = Path(tmpdir) / "warm.npy"
+            common_setup = (
+                "import sys, numpy as np; from PIL import Image; "
+                "from implementation import completion_runtime as r; "
+                f"im = np.array(Image.open({str(face_path)!r}).convert('RGB').resize((256, 256))); "
+                "mask = np.zeros((256, 256), dtype=np.uint8); mask[148:208, 86:170] = 1; "
+                "obs = np.ones((256, 256), dtype=bool); "
+                "gen = im.astype(np.float32) / np.float32(255.0); "
+                "gen[mask != 0] = np.array([165, 130, 112], dtype=np.float32) / np.float32(255.0); "
+            )
+            cold_code = (
+                common_setup
+                + "assert 'onnxruntime' not in sys.modules, 'cold start had onnxruntime preloaded'; "
+                + "out = r._blend_inside_mask(im, gen, mask, obs); "
+                + f"np.save({str(cold_npy)!r}, out, allow_pickle=False)"
+            )
+            warm_code = (
+                "import onnxruntime; from implementation import automatic_covering as ac; ac._load_onnx_sessions(); "
+                + common_setup
+                + "out = r._blend_inside_mask(im, gen, mask, obs); "
+                + f"np.save({str(warm_npy)!r}, out, allow_pickle=False)"
+            )
+            res_cold = subprocess.run([sys.executable, "-B", "-c", cold_code], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(res_cold.returncode, 0, res_cold.stderr)
+            res_warm = subprocess.run([sys.executable, "-B", "-c", warm_code], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(res_warm.returncode, 0, res_warm.stderr)
+
+            cold_arr = np.load(cold_npy, allow_pickle=False)
+            warm_arr = np.load(warm_npy, allow_pickle=False)
+            self.assertTrue(np.array_equal(cold_arr, warm_arr), f"cold vs warm max diff={float(np.abs(cold_arr - warm_arr).max())}")
+
+    def test_p0b_2_empty_mask_imports_neither_torch_nor_onnxruntime(self):
+        code = (
+            "import sys, numpy as np; from implementation import completion_runtime as r; "
+            "x = np.full((256, 256, 3), 131, np.uint8); m = np.zeros((256, 256), np.uint8); "
+            "obs = np.ones((256, 256), dtype=bool); "
+            "out = r.complete(x, m); "
+            "assert out['metadata']['neural_calls'] == 0; "
+            "assert np.array_equal(out['output_rgb'], x); "
+            "b = r._blend_inside_mask(x, x.astype(np.float32) / np.float32(255.0), m, obs); "
+            "assert np.array_equal(b, x.astype(np.float32) / np.float32(255.0)); "
+            "assert 'torch' not in sys.modules, 'torch leaked'; "
+            "assert 'onnxruntime' not in sys.modules, 'onnxruntime leaked'"
+        )
+        res = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_p0b_3_bright_green_surgical_rim_rejected_by_skin_verified_poisson_ring(self):
+        import cv2
+
+        # Warm facial skin with bright green surgical rim wrapping the entire 4px raw_outer ring!
+        skin_rgb = np.array([192, 148, 126], dtype=np.uint8)
+        rgb = np.full((256, 256, 3), skin_rgb, dtype=np.uint8)
+        observed = np.ones((256, 256), dtype=bool)
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[144:204, 88:168] = 1
+        # Paint a 4px bright-green surgical mask rim right outside mask boundary (covering raw_outer!).
+        k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        rim_ring = (cv2.dilate(mask, k9) > 0) & (mask == 0)
+        rgb[rim_ring] = (32, 224, 68)  # bright green rim (DeltaE_ab >> 14)
+
+        # Mock BiSeNet skin probs & OFIQ px so face skin has bprob[1]=0.92, px=0.95 (even on rim_ring
+        # to prove DeltaE_ab <= 14 rejects green rim even if BiSeNet mislabels rim edge as skin!).
+        bprob = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob[1, 35:230, 50:206] = 0.92
+        bprob[0] = 1.0 - bprob[1]
+        px = np.full((256, 256), 0.95, dtype=np.float32)
+        seg = np.argmax(bprob, axis=0).astype(np.uint8)
+
+        gen = rgb.astype(np.float32) / np.float32(255.0)
+        gen[mask != 0] = np.array([175, 134, 114], dtype=np.float32) / np.float32(255.0)
+
+        with patch.object(runtime, "_ensure_bisenet_ofiq_loaded", return_value=object()), \
+             patch("implementation.automatic_covering._run_onnx_models", return_value=(bprob, px)):
+            blended = runtime._blend_inside_mask(rgb, gen, mask, observed, seg=seg)
+
+        orig_f = rgb.astype(np.float32) / np.float32(255.0)
+        # Bit-exact outside mask preservation (mask-only-v1).
+        self.assertTrue(np.array_equal(blended[mask == 0], orig_f[mask == 0]))
+        # Interior & inner seam MUST stay warm skin (R > G + 0.08), ZERO green surgical bleed!
+        inner_seam = blended[145:155, 100:156]
+        self.assertGreater(float((inner_seam[..., 0] - inner_seam[..., 1]).mean()), 0.08)
+        self.assertLess(float(inner_seam[..., 1].max()), 0.68)
+
+    def test_p0b_4_waxy_interior_triggers_clamped_pore_boost_with_eyes_and_outside_locked(self):
+        import cv2
+
+        rng = np.random.default_rng(1234)
+        # Crisp textured outer skin (high s_out) vs waxy/smooth interior with subtle pore ripple (s_in < 0.80 * s_out).
+        base = np.full((256, 256, 3), (186, 146, 126), dtype=np.float32)
+        yy, xx = np.mgrid[:256, :256]
+        outer_tex = (14.0 * np.sin(xx * 1.4) * np.cos(yy * 1.4) + rng.normal(0.0, 5.0, size=(256, 256)))[..., None]
+        rgb = np.clip(base + outer_tex, 0, 255).astype(np.uint8)
+
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[95:195, 76:180] = 1
+        observed = np.ones((256, 256), dtype=bool)
+
+        # Put BiSeNet eyes (4,5) + brows (2,3) inside upper part of mask to verify 7x7 eye_protect_guard locks them!
+        seg = np.ones((256, 256), dtype=np.uint8)
+        seg[104:112, 92:112] = 2  # left brow
+        seg[104:112, 144:164] = 3  # right brow
+        seg[115:125, 92:112] = 4  # left eye
+        seg[115:125, 144:164] = 5  # right eye
+        bprob = np.zeros((19, 256, 256), dtype=np.float32)
+        for cls in (1, 2, 3, 4, 5):
+            bprob[cls] = (seg == cls).astype(np.float32) * 0.92
+        px = np.full((256, 256), 0.95, dtype=np.float32)
+
+        # Waxy interior with gentle low-amplitude micro-texture (so L_hi is non-zero yet s_in << 0.80 * s_out).
+        waxy_tex = (2.8 * np.sin(xx * 1.2) * np.cos(yy * 1.2))[..., None].astype(np.float32)
+        gen = rgb.astype(np.float32) / np.float32(255.0)
+        gen_in = np.clip((base + waxy_tex) / 255.0, 0.0, 1.0).astype(np.float32)
+        gen[mask != 0] = gen_in[mask != 0]
+
+        # Compare pore-boosted run (textured outer skin) vs non-boosted control (flat outer skin with identical eyes).
+        rgb_flat_outer = np.full((256, 256, 3), (186, 146, 126), dtype=np.uint8)
+        gen_flat_outer = gen.copy()
+        gen_flat_outer[mask == 0] = rgb_flat_outer.astype(np.float32)[mask == 0] / np.float32(255.0)
+
+        with patch.object(runtime, "_ensure_bisenet_ofiq_loaded", return_value=object()), \
+             patch("implementation.automatic_covering._run_onnx_models", return_value=(bprob, px)):
+            out_boosted = runtime._blend_inside_mask(rgb, gen, mask, observed, seg=seg)
+            out_flat = runtime._blend_inside_mask(rgb_flat_outer, gen_flat_outer, mask, observed, seg=seg)
+
+        orig_f = rgb.astype(np.float32) / np.float32(255.0)
+        # Hard invariant: outside_mask_diff == 0.
+        self.assertTrue(np.array_equal(out_boosted[mask == 0], orig_f[mask == 0]))
+        encoded = runtime.encode_output(rgb, mask, out_boosted)
+        self.assertTrue(np.array_equal(encoded[mask == 0], rgb[mask == 0]))
+
+        # Cheek interior (inside mask & outside 7x7 eye guard) gets stronger high-pass detail than flat-outer baseline.
+        cheek_slice = (slice(145, 185), slice(95, 160))
+        lap_boosted = float(np.abs(cv2.Laplacian(cv2.cvtColor(out_boosted, cv2.COLOR_RGB2GRAY), cv2.CV_32F)[cheek_slice]).mean())
+        lap_flat = float(np.abs(cv2.Laplacian(cv2.cvtColor(out_flat, cv2.COLOR_RGB2GRAY), cv2.CV_32F)[cheek_slice]).mean())
+        self.assertGreater(lap_boosted, lap_flat * 1.10)
+
+        # Eye pixels inside eye_protect_guard stay tightly bounded (no high-pass overshoot).
+        eye_box = out_boosted[116:124, 94:110]
+        self.assertTrue(np.isfinite(eye_box).all())
+        self.assertLess(float(np.abs(eye_box - gen[116:124, 94:110]).max()), 0.12)
+
+    def test_p0b_5_harmonic_skin_hole_fill_preserves_white_default_and_escalates_caution_tier(self):
+        import torch
+
+        class CaptureNet:
+            def __init__(self):
+                self.seen = []
+            def eval(self): return self
+            def requires_grad_(self, _v): return self
+            def __call__(self, x, *, w, adain):
+                self.seen.append(x.detach().cpu().numpy().copy())
+                return (torch.zeros_like(x),)
+
+        rgb = np.full((256, 256, 3), (186, 144, 122), dtype=np.uint8)
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[128:222, 66:190] = 1
+        img_t = torch.from_numpy(rgb).permute(2, 0, 1)[None].float() / 255.0
+        mask_t = torch.from_numpy(mask)[None, None].float()
+
+        # 1) Default hook_cfg=None and explicit hole_fill_mode="white" are 100% bit-exact (+1.0 inside hole).
+        net_none = CaptureNet()
+        out_none = runtime.CompletionAdapter(net_none)(img_t, mask_t, hook_cfg=None)
+        net_white = CaptureNet()
+        out_white = runtime.CompletionAdapter(net_white)(
+            img_t, mask_t, hook_cfg=runtime.HookConfig("white_cfg", codebook_prior_enabled=False, hole_fill_mode="white")
+        )
+        self.assertTrue(torch.equal(out_none, out_white))
+        self.assertTrue(np.array_equal(net_none.seen[0], net_white.seen[0]))
+        hole_512 = np.repeat(np.repeat(mask > 0, 2, axis=0), 2, axis=1)
+        self.assertTrue(np.allclose(net_none.seen[0][0, :, hole_512], 1.0, atol=1e-6))
+
+        # 2) hole_fill_mode="harmonic_skin" fills hole with warm skin (NOT +1.0 white) and never leaks covered RGB!
+        rgb_a = rgb.copy(); rgb_a[mask != 0] = (0, 255, 0)
+        rgb_b = rgb.copy(); rgb_b[mask != 0] = (0, 0, 255)
+        net_ha, net_hb = CaptureNet(), CaptureNet()
+        cfg_harm = runtime.HookConfig("harm_cfg", codebook_prior_enabled=False, hole_fill_mode="harmonic_skin")
+        runtime.CompletionAdapter(net_ha)(
+            torch.from_numpy(rgb_a).permute(2, 0, 1)[None].float() / 255.0, mask_t, hook_cfg=cfg_harm
+        )
+        runtime.CompletionAdapter(net_hb)(
+            torch.from_numpy(rgb_b).permute(2, 0, 1)[None].float() / 255.0, mask_t, hook_cfg=cfg_harm
+        )
+        self.assertTrue(np.array_equal(net_ha.seen[0], net_hb.seen[0]))
+        # Hole interior is warm skin (< 0.85 in [-1, 1], NOT +1.0 white flash!).
+        self.assertLess(float(net_ha.seen[0][0, :, hole_512].max()), 0.85)
+        self.assertGreater(float(net_ha.seen[0][0, 0, hole_512].mean()), float(net_ha.seen[0][0, 2, hole_512].mean()) + 0.15)
+
+        # 3) Negative control: invalid hole_fill_mode raises ValueError.
+        with self.assertRaises(ValueError):
+            runtime.CompletionAdapter(CaptureNet())(
+                img_t, mask_t, hook_cfg=runtime.HookConfig("bad_fill", codebook_prior_enabled=False, hole_fill_mode="invalid")
+            )
+
+        # 4) max_passes=None auto-escalates 1 -> 3 on caution tier (>=45% ROI occlusion) with harmonic_skin on Pass 3,
+        #    while explicit max_passes=1 is strictly honored!
+        caution_mask = np.zeros((256, 256), dtype=np.uint8)
+        caution_mask[118:234, 54:202] = 1  # ~52% of static_ellipse face ROI -> caution tier!
+        net_auto = CaptureNet()
+        adapter_auto = runtime.CompletionAdapter(net_auto)
+        low_scores = [
+            (60, {"score_0_100": 60, "factors": {"occluder_clear": 82}}, 0.50),
+            (65, {"score_0_100": 65, "factors": {"occluder_clear": 84}}, 0.52),
+            (79, {"score_0_100": 79, "factors": {"occluder_clear": 88}}, 0.68),
+        ]
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=adapter_auto), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}), \
+             patch.object(runtime, "_score_completion_candidate", side_effect=low_scores):
+            res_auto = runtime.complete(rgb, caution_mask, q_threshold=78)
+        self.assertEqual(res_auto["metadata"]["neural_calls"], 3)
+        self.assertEqual(
+            [c["config"] for c in res_auto["metadata"]["adaptive_rerank"]["candidates"]],
+            ["base_w1", "d3_w1", "large_sw_adain"],
+        )
+        # Pass 3 (large_sw_adain) received harmonic_skin pre-fill (NOT +1.0 white flash!).
+        caution_hole_512 = np.repeat(np.repeat(caution_mask > 0, 2, axis=0), 2, axis=1)
+        self.assertLess(float(net_auto.seen[2][0, :, caution_hole_512].max()), 0.85)
+
+        # Explicit max_passes=1 stays 1 pass even on caution tier!
+        net_one = CaptureNet()
+        with patch.object(runtime, "load_frozen_cpu_completion", return_value=runtime.CompletionAdapter(net_one)), \
+             patch.object(runtime, "_estimate_ffhq_alignment", return_value={"applied": False}):
+            res_one = runtime.complete(rgb, caution_mask, max_passes=1)
+        self.assertEqual(res_one["metadata"]["neural_calls"], 1)
+
+    def test_p0_polish_chroma_ring_preserves_shaded_real_cheek_without_bright_chin_jump(self):
+        # Bright lit forehead vs shaded real lower cheek (same warm chroma, L* drop ~40 OpenCV units).
+        rgb = np.full((256, 256, 3), (192, 148, 126), dtype=np.uint8)
+        rgb[135:, :] = (146, 108, 90)  # shaded cheek skin (same hue/chroma, ~40 L* darker!)
+        observed = np.ones((256, 256), dtype=bool)
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[148:208, 86:170] = 1
+
+        bprob = np.zeros((19, 256, 256), dtype=np.float32)
+        bprob[1, 35:230, 50:206] = 0.92
+        bprob[0] = 1.0 - bprob[1]
+        px = np.full((256, 256), 0.95, dtype=np.float32)
+        seg = np.argmax(bprob, axis=0).astype(np.uint8)
+
+        gen = rgb.astype(np.float32) / np.float32(255.0)
+        # Match generated interior to shaded cheek tone
+        gen[mask != 0] = np.array([146, 108, 90], dtype=np.float32) / np.float32(255.0)
+
+        with patch.object(runtime, "_ensure_bisenet_ofiq_loaded", return_value=object()), \
+             patch("implementation.automatic_covering._run_onnx_models", return_value=(bprob, px)):
+            blended = runtime._blend_inside_mask(rgb, gen, mask, observed, seg=seg)
+
+        orig_f = rgb.astype(np.float32) / np.float32(255.0)
+        self.assertTrue(np.array_equal(blended[mask == 0], orig_f[mask == 0]))
+        # Interior cheek must match shaded cheek (NOT get pulled up toward bright lit forehead!).
+        cheek_in = blended[165:195, 105:155]
+        shaded_luma = float((146 + 108 + 90) / (3.0 * 255.0))
+        self.assertLess(abs(float(cheek_in.mean()) - shaded_luma), 0.035)
+
+
 if __name__ == "__main__":
     unittest.main()

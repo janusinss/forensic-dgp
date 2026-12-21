@@ -27,7 +27,19 @@ _PROBE_BUNDLE: dict[str, Any] | None = None
 
 CLEAN_P_CLEAN_MIN = 0.82
 CLEAN_MAX_DEG_CAP = 0.20
-PHOTO_NET_DAMP_THRESHOLD = 0.65
+PHOTO_NET_DAMP_THRESHOLD = 0.35
+FIQA_DROP_ROLLBACK_MAX = 0.035
+FIQA_PERIODIC_DROP_ROLLBACK_MAX = 0.05
+EDGE_RINGING_RISE_ROLLBACK_MAX = 0.18
+EDGE_RINGING_SPIKE_FLOOR = 0.35
+_PERIODIC_STAGE_NAMES = frozenset({
+    "scanlines",
+    "vertical_moire",
+    "vertical_streaks",
+    "spatial_comb",
+    "periodic_lines",
+    "lcd_moire_scanlines",
+})
 
 
 def reset_probe_cache() -> None:
@@ -246,64 +258,133 @@ def photometric_damping_factor(probe: dict[str, float] | None) -> float:
     g_photo = float(probe.get("g_photo", 0.0))
     if not math.isfinite(g_photo) or g_photo < PHOTO_NET_DAMP_THRESHOLD:
         return 1.0
-    # Smooth linear damping from 0.72 at g_photo=0.65 down to 0.35 at g_photo=1.0.
-    t = min(1.0, max(0.0, (g_photo - PHOTO_NET_DAMP_THRESHOLD) / (1.0 - PHOTO_NET_DAMP_THRESHOLD)))
-    return round(0.72 - 0.37 * t, 3)
+    # Piecewise smooth ramp: [0.35, 0.65] -> 0.88..0.71, [0.65, 1.0] -> 0.71..0.35.
+    if g_photo <= 0.65:
+        t = (g_photo - PHOTO_NET_DAMP_THRESHOLD) / (0.65 - PHOTO_NET_DAMP_THRESHOLD)
+        return round(0.88 - 0.17 * t, 3)
+    t = min(1.0, max(0.0, (g_photo - 0.65) / (1.0 - 0.65)))
+    return round(0.71 - 0.36 * t, 3)
 
 
 def stage_reflection_accept(
     before_probe: dict[str, float] | None,
     after_probe: dict[str, float] | None,
     stage_name: str,
+    *,
+    before_rgb: np.ndarray | None = None,
+    after_rgb: np.ndarray | None = None,
+    periodic_snr_drop: float | None = None,
+    exclude_mask: np.ndarray | None = None,
 ) -> tuple[bool, str]:
-    """Verify via V3.4 probe that a non-mosaic Step 2 stage did not harm a clean face or spike artifacts."""
-    if not isinstance(before_probe, dict) or not isinstance(after_probe, dict):
-        return True, "probe_unavailable"
+    """Verify via V3.4 probe, eDifFIQA-T, and edge_ringing_index that a Step 2 stage did not degrade quality."""
+    has_probes = isinstance(before_probe, dict) and isinstance(after_probe, dict)
+    if has_probes:
+        b_clean = float(before_probe.get("p_clean", 0.0))
+        a_clean = float(after_probe.get("p_clean", 0.0))
+        b_blur = float(before_probe.get("blur", 0.0))
+        a_blur = float(after_probe.get("blur", 0.0))
+        b_noise = float(before_probe.get("noise", 0.0))
+        a_noise = float(after_probe.get("noise", 0.0))
 
-    b_clean = float(before_probe.get("p_clean", 0.0))
-    a_clean = float(after_probe.get("p_clean", 0.0))
-    b_blur = float(before_probe.get("blur", 0.0))
-    a_blur = float(after_probe.get("blur", 0.0))
-    b_noise = float(before_probe.get("noise", 0.0))
-    a_noise = float(after_probe.get("noise", 0.0))
-
-    # Veto marginal cosmetic stages on strongly verified clean portraits.
-    if is_clean_control_probe(before_probe) and stage_name in (
-        "chroma_debleeding",
-        "low_light_recovery",
-        "glare_recovery",
-    ):
-        return False, "clean_control_veto"
-
-    # Never allow chroma_debleeding to degrade p_clean on already-clean inputs.
-    if stage_name == "chroma_debleeding" and b_clean >= 0.50 and (a_clean < b_clean - 0.08):
-        return False, "clean_probability_drop"
-
-    if stage_name == "noise_denoise":
-        noise_drop = b_noise - a_noise
-        blur_jump = a_blur - b_blur
-        if blur_jump > 0.22 and noise_drop < 0.05:
-            return False, "collateral_blur_spike"
-        if b_clean >= 0.82 and a_clean < b_clean - 0.15 and noise_drop < 0.08:
+        # Veto marginal cosmetic stages on strongly verified clean portraits.
+        if is_clean_control_probe(before_probe) and stage_name in (
+            "chroma_debleeding",
+            "low_light_recovery",
+            "glare_recovery",
+        ):
             return False, "clean_control_veto"
-        return True, "accepted"
 
-    if stage_name in (
-        "chroma_debleeding",
-        "cast_dehaze",
-        "color_cast_balance",
-        "haze_dehaze",
-        "low_light_recovery",
-        "glare_recovery",
-        "motion_deblur",
-    ):
-        if a_blur > b_blur + 0.15:
-            return False, "collateral_blur_spike"
-        if a_noise > b_noise + 0.15:
-            return False, "collateral_noise_spike"
-        if stage_name != "motion_deblur" and b_clean >= 0.72 and a_clean < b_clean - 0.15:
+        # Never allow chroma_debleeding to degrade p_clean on already-clean inputs.
+        if stage_name == "chroma_debleeding" and b_clean >= 0.50 and (a_clean < b_clean - 0.08):
             return False, "clean_probability_drop"
 
+        if stage_name == "noise_denoise":
+            noise_drop = b_noise - a_noise
+            blur_jump = a_blur - b_blur
+            if blur_jump > 0.22 and noise_drop < 0.05:
+                return False, "collateral_blur_spike"
+            if b_clean >= 0.82 and a_clean < b_clean - 0.15 and noise_drop < 0.08:
+                return False, "clean_control_veto"
+        elif stage_name in (
+            "chroma_debleeding",
+            "cast_dehaze",
+            "color_cast_balance",
+            "haze_dehaze",
+            "low_light_recovery",
+            "glare_recovery",
+            "motion_deblur",
+        ):
+            if a_blur > b_blur + 0.15:
+                return False, "collateral_blur_spike"
+            if a_noise > b_noise + 0.15:
+                return False, "collateral_noise_spike"
+            if stage_name != "motion_deblur" and b_clean >= 0.72 and a_clean < b_clean - 0.15:
+                return False, "clean_probability_drop"
+
+    if before_rgb is not None and after_rgb is not None:
+        import logging
+
+        _probe_log = logging.getLogger(__name__)
+        _native_errs: list[type[BaseException]] = [ImportError, OSError, RuntimeError, ValueError, TypeError]
+        try:
+            import cv2 as _cv2_err_mod
+            if hasattr(_cv2_err_mod, "error"):
+                _native_errs.append(_cv2_err_mod.error)
+        except ImportError:
+            pass
+        try:
+            from .automatic_covering import _onnx_runtime_errors
+            for _err_cls in _onnx_runtime_errors():
+                if _err_cls not in _native_errs:
+                    _native_errs.append(_err_cls)
+        except (ImportError, AttributeError):
+            pass
+        _gate_errors = tuple(_native_errs)
+
+        valid_mask = None
+        if exclude_mask is not None and isinstance(exclude_mask, np.ndarray):
+            if exclude_mask.shape[:2] == before_rgb.shape[:2]:
+                valid_mask = ~(exclude_mask > 0)
+        ring_before = 0.0
+        ring_after = 0.0
+        try:
+            from .quality import compute_edge_ringing_index
+
+            ring_before = compute_edge_ringing_index(before_rgb, valid_mask=valid_mask)
+            ring_after = compute_edge_ringing_index(after_rgb, valid_mask=valid_mask)
+            if (ring_after - ring_before) > EDGE_RINGING_RISE_ROLLBACK_MAX and ring_after >= EDGE_RINGING_SPIKE_FLOOR:
+                return False, "edge_ringing_spike"
+        except _gate_errors as exc:
+            _probe_log.warning("stage_reflection_accept ringing check fallback (%s): %s", type(exc).__name__, exc)
+
+        overwhelming_periodic_cleanup = (
+            stage_name in _PERIODIC_STAGE_NAMES
+            and periodic_snr_drop is not None
+            and math.isfinite(float(periodic_snr_drop))
+            and float(periodic_snr_drop) >= 0.85
+            and (ring_before - ring_after) >= 0.25
+        )
+        if not overwhelming_periodic_cleanup:
+            try:
+                from . import fiqa_scorer
+
+                scores = fiqa_scorer.score_face_crops_fiqa([before_rgb, after_rgb])
+                if len(scores) == 2 and scores[0] is not None and scores[1] is not None:
+                    fiqa_drop = float(scores[0]) - float(scores[1])
+                    is_verified_periodic = (
+                        stage_name in _PERIODIC_STAGE_NAMES
+                        and periodic_snr_drop is not None
+                        and math.isfinite(float(periodic_snr_drop))
+                        and float(periodic_snr_drop) >= 0.35
+                    )
+                    max_drop = FIQA_PERIODIC_DROP_ROLLBACK_MAX if is_verified_periodic else FIQA_DROP_ROLLBACK_MAX
+                    if fiqa_drop > max_drop:
+                        return False, "fiqa_quality_drop"
+            except _gate_errors as exc:
+                _probe_log.warning("stage_reflection_accept FIQA check fallback (%s): %s", type(exc).__name__, exc)
+
+    if not has_probes and (before_rgb is None or after_rgb is None):
+        return True, "probe_unavailable"
     return True, "accepted"
 
 

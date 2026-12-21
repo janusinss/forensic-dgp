@@ -571,7 +571,16 @@
             : null;
         const outputEl = byId('brush-result-output');
         const currentSrc = outputEl?.getAttribute?.('src') || outputEl?.src || '';
-        const useFullBg = Boolean(fullBg && (currentSrc === fullBg || currentSrc !== fixed.result.result));
+        const toggleBtn = byId('brush-toggle-full-bg');
+        const toggleExplicitIsolated = Boolean(
+            toggleBtn
+            && !toggleBtn.disabled
+            && !toggleBtn.classList?.contains?.('hidden')
+            && toggleBtn.getAttribute?.('aria-pressed') === 'false'
+        );
+        const explicitlyIsolated = toggleExplicitIsolated
+            || (Boolean(currentSrc) && currentSrc === fixed.result.result && currentSrc !== fullBg);
+        const useFullBg = Boolean(fullBg && !explicitlyIsolated);
         return {
             url: useFullBg ? fullBg : fixed.result.result,
             filename: useFullBg ? 'restoration-full-bg.png' : 'restoration-result.png',

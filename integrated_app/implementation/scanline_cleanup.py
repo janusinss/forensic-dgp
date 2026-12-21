@@ -490,7 +490,33 @@ def detect_and_clean_spatial_comb(
     return out, report, {'spatial-comb-cleaned.png': out_png}
 
 
-def _detect_aperiodic_vertical_streaks(source: np.ndarray) -> dict | None:
+def _resolve_face_box_bounds(
+    face_box: tuple[int, int, int, int] | list[int] | None,
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int] | None:
+    if face_box is None or not isinstance(face_box, (tuple, list)) or len(face_box) != 4:
+        return None
+    try:
+        fx, fy, fw, fh = (float(v) for v in face_box)
+    except (TypeError, ValueError):
+        return None
+    if not all(np.isfinite((fx, fy, fw, fh))) or fw < 8.0 or fh < 8.0:
+        return None
+    fx0 = max(0, min(width, int(round(fx))))
+    fy0 = max(0, min(height, int(round(fy))))
+    fx1 = max(fx0, min(width, int(round(fx + fw))))
+    fy1 = max(fy0, min(height, int(round(fy + fh))))
+    if (fx1 - fx0) < 8 or (fy1 - fy0) < 8:
+        return None
+    return fx0, fy0, fx1, fy1
+
+
+def _detect_aperiodic_vertical_streaks(
+    source: np.ndarray,
+    *,
+    face_box: tuple[int, int, int, int] | list[int] | None = None,
+) -> dict | None:
     """Detect aperiodic vertical column bars/streaks across multi-scale widths kw=(9, 21) with >=6x directional dominance."""
     height, width = source.shape[:2]
     if min(height, width) < 64:
@@ -502,7 +528,12 @@ def _detect_aperiodic_vertical_streaks(source: np.ndarray) -> dict | None:
     if y1 - y0 < 32 or x1 - x0 < 32:
         return None
 
-    face_x0, face_x1 = int(width * 0.15), int(width * 0.85)
+    fb = _resolve_face_box_bounds(face_box, width, height)
+    if fb is not None:
+        face_x0, face_y0, face_x1, face_y1 = fb
+    else:
+        face_x0, face_x1 = int(width * 0.15), int(width * 0.85)
+        face_y0, face_y1 = y0, y1
     for kw in (9, 21):
         med_h = median_filter(luma, size=(1, kw), mode='nearest')
         res_h = luma - med_h
@@ -540,6 +571,13 @@ def _detect_aperiodic_vertical_streaks(source: np.ndarray) -> dict | None:
                     continue
             elif consistency < 0.52 or v_rough > 0.55 * mag:
                 continue
+            if fb is not None:
+                if not (face_x0 <= x < face_x1):
+                    continue
+                face_aligned = res_h[face_y0:face_y1, x] * sign
+                face_cont = float((face_aligned >= max(4.5, 0.45 * mag)).mean())
+                if face_cont < 0.45:
+                    continue
             v_cols.append(x)
             v_energy += mag
 
@@ -593,7 +631,11 @@ def _detect_aperiodic_vertical_streaks(source: np.ndarray) -> dict | None:
     return None
 
 
-def detect_vertical_streaks(source: np.ndarray) -> dict | None:
+def detect_vertical_streaks(
+    source: np.ndarray,
+    *,
+    face_box: tuple[int, int, int, int] | list[int] | None = None,
+) -> dict | None:
     """Detect periodic column banding (axis=1, horizontal/vertical >= 6) or aperiodic vertical streaks."""
     if not isinstance(source, np.ndarray) or source.ndim != 3 or source.shape[2] != 3 or source.dtype != np.uint8:
         return None
@@ -679,12 +721,16 @@ def detect_vertical_streaks(source: np.ndarray) -> dict | None:
                     'estimated_tilt_deg': round(float(np.median(tilt_vals)), 2),
                 }
 
-    return _detect_aperiodic_vertical_streaks(source)
+    return _detect_aperiodic_vertical_streaks(source, face_box=face_box)
 
 
-def prepare_vertical_streaks(source: np.ndarray) -> tuple[np.ndarray | None, dict | None]:
+def prepare_vertical_streaks(
+    source: np.ndarray,
+    *,
+    face_box: tuple[int, int, int, int] | list[int] | None = None,
+) -> tuple[np.ndarray | None, dict | None]:
     """Suppress detected periodic or aperiodic vertical streaks along columns with horizontal 5-tap ELA."""
-    report = detect_vertical_streaks(source)
+    report = detect_vertical_streaks(source, face_box=face_box)
     if report is None:
         return None, None
     height, width = source.shape[:2]

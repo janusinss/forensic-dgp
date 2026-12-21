@@ -594,5 +594,63 @@ class Phase2ScrfdAndFiqaTests(unittest.TestCase):
             ref = capture_worker._refine_scrfd_roll_jitter(dummy, [low_sc])
         self.assertAlmostEqual(ref[0]['score'], 0.8837, places=4)
 
+    def test_scan_face_records_ranks_large_foreground_ahead_of_tiny_background_bystanders(self):
+        # Regression for noncctv_masked_03 / comp_v31_09: when SCRFD assigns a slightly higher score
+        # to a tiny background bystander than to a huge valid foreground masked face, rank the
+        # foreground subject as Face 1 while preserving all secondary detections.
+        from unittest.mock import patch
+        from implementation import capture_worker
+
+        dummy = np.zeros((800, 800, 3), dtype=np.uint8)
+        bystander = {
+            'box': [668, 158, 52, 56],
+            'crop': [650, 140, 88, 92],
+            'score': 0.759,
+            'landmarks': [[682.0, 178.0], [706.0, 178.0], [694.0, 190.0], [684.0, 200.0], [704.0, 200.0]],
+            'roll_deg': -3.81,
+            'detector': 'scrfd_2.5g',
+        }
+        fg_masked = {
+            'box': [348, 143, 211, 261],
+            'crop': [264, 59, 379, 429],
+            'score': 0.744,
+            'landmarks': [[405.0, 232.0], [500.0, 233.0], [452.0, 286.0], [412.0, 342.0], [492.0, 342.0]],
+            'roll_deg': 0.53,
+            'detector': 'scrfd_2.5g',
+        }
+        fg_yunet = dict(fg_masked, box=[349, 132, 223, 281], score=0.902, roll_deg=3.29)
+
+        # 1) Large foreground SCRFD face (score 0.744) ranks #1 ahead of tiny bystander (0.759)
+        # while preserving SCRFD's native box/score when score >= 0.72 (zero regression on wild5.png).
+        with patch.object(capture_worker, '_scan_scrfd_records', return_value=[dict(bystander), dict(fg_masked)]), \
+             patch.object(capture_worker, '_scan_yunet_face_records', return_value=[]):
+            out = capture_worker.scan_face_records(dummy)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]['box'], [348, 143, 211, 261])
+        self.assertAlmostEqual(out[0]['score'], 0.744, places=3)
+
+        # 2) Low-confidence (< 0.72) large foreground SCRFD match still adopts YuNet's higher score and ranks #1.
+        fg_low = dict(fg_masked, score=0.65)
+        with patch.object(capture_worker, '_scan_scrfd_records', return_value=[dict(bystander), fg_low]), \
+             patch.object(capture_worker, '_scan_yunet_face_records', return_value=[dict(fg_yunet)]):
+            out2 = capture_worker.scan_face_records(dummy)
+        self.assertEqual(len(out2), 2)
+        self.assertEqual(out2[0]['box'], [349, 132, 223, 281])
+        self.assertAlmostEqual(out2[0]['score'], 0.902, places=3)
+
+        # 3) A low-confidence giant ghost box must NEVER be promoted ahead of a confident real face.
+        ghost = dict(fg_masked, score=0.52)
+        self.assertEqual(capture_worker._rank_foreground_face_records([dict(bystander), ghost], 800, 800)[0]['box'],
+                         bystander['box'])
+
+        # 4) Live check on noncctv_masked_03.jpg when present.
+        nm3 = APP_ROOT.parent / 'scratch' / 'v038_max_clarity' / 'e2e_phase2' / 'inputs' / 'noncctv_masked_03.jpg'
+        if nm3.exists():
+            img = cv2.imread(str(nm3))
+            recs = capture_worker.scan_face_records(img)
+            self.assertGreaterEqual(len(recs), 1)
+            self.assertGreaterEqual(recs[0]['box'][2], 180)
+            self.assertGreaterEqual(recs[0]['box'][3], 220)
+
 
 
