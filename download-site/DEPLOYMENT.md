@@ -1,6 +1,42 @@
 # Cloudflare Pages deployment
 
-## Current 0.3.6 offline preview
+## Current 0.3.7 offline preview
+
+Published December 21, 2026 in Asia/Manila. The
+[live download page](https://forensic-dgp.pages.dev/) runs
+[Pages deployment c1be094e](https://c1be094e.forensic-dgp.pages.dev/).
+
+The [GitHub prerelease](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.7)
+references `ForensicDGP_Setup-0.3.7.exe` from build source
+`c2554e99a982a238cdf9edaa3623e5749ec110ce` (`1,375,853,748` bytes, SHA-256
+`d0c361c33ea00451f479a33e53a195c78224d6a0e7e5c714692cbb5af16d614d`). GitHub confirmed
+`Content-Range: bytes 0-15/1375853748` (`HTTP 206`) and exact `.sha256` match, and
+Windows Defender (`MpCmdRun.exe -Scan -ScanType 3`) reported zero threats. This
+release upgrades the offline Covering Detector to **V3.1 SWA** (`ResUNetV2-w24`,
+`6.37 MiB`, `58.13 ms` CPU median, `0/37` negative false positives across
+`v3_val`/`v3_test`/`review_zips`/`ss14`, `v3_test` Macro IoU `0.8339` vs `0.7408`
+`+9.3 pp`, `v3_val` `0.7883` vs `0.7591` `+2.9 pp`, `masked_03=69.5%`,
+`masked_04=71.1%`, `masked_05=51.6%`) and ships four empirical Step 1–5
+completion fixes verified across 10 held-out frontal masked faces (`9/9`
+reconstructable faces completed with `0/9` vetoes, `0` HTTP 422 failures, mean
+quality `Q=70.2` vs `56.1` before, `1/1` sunglasses+KN95 hard control accurately
+blocked at `79.2%`, and Manual Paint Parity matching Auto at `Q=82` with zero
+neural calls on `/refine-mask`): symmetric high-bandana eye-graze guard + single
+validated `x_mid` eliminating unilateral outside-jawline grey spill in
+`completion_runtime.py`; eye-opening-preserving `_fill_small_mask_holes` +
+lower-face void fill (`fill_lower_void`), tightened Gate 5 lower eye-box bound,
+and `learned_v2`-supported `is_chromatic_cloth_face` in `automatic_covering.py`;
+YuNet-verified SCRFD score adoption and foreground masked-face merge in
+`capture_worker.py` (`10/10` foreground faces staged, `0` crop-review fallbacks);
+and `#808080` matte exterior restoration on `full_background_result` in
+`completion_api.py`, while keeping frozen CodeFormer V3.4 and Completion R2
+weights bit-exact. All 19 site tests, `tsc --noEmit`, Vite production build, and
+live Playwright audits across 375px, 768px, and 1280px passed with zero overflow,
+console, network, or accessibility errors. Published versions remain immutable:
+future updates must use a new version, build, and release rather than replacing
+`0.3.7`.
+
+## Historical 0.3.6 offline preview
 
 Published December 17, 2026 in Asia/Manila. The
 [live download page](https://forensic-dgp.pages.dev/) runs
