@@ -1,6 +1,42 @@
 # Cloudflare Pages deployment
 
-## Current 0.3.7 offline preview
+## Current 0.3.8 offline preview
+
+Published December 21, 2026 in Asia/Manila. The
+[live download page](https://forensic-dgp.pages.dev/) runs
+[Pages deployment a1500e1c](https://a1500e1c.forensic-dgp.pages.dev/).
+
+The [GitHub prerelease](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.8)
+references `ForensicDGP_Setup-0.3.8.exe` from build source
+`ed27d67a2c173fc260f3886967f1548e7d7ba55b` (`1,375,906,563` bytes, SHA-256
+`a7da0c895425a0a91295039cc926ccaa933fa0ad75c093dcea2c8437112765e7`). GitHub confirmed
+`Content-Range: bytes 0-15/1375906563` (`HTTP 206`) and exact `.sha256` match, and
+Windows Defender (`MpCmdRun.exe -Scan -ScanType 3`) reported zero threats. This
+release delivers the **Max-Clarity 3-Model & Auto Mode** pipeline upgrades while
+keeping empirically superior frozen **CodeFormer V3.4**, **Covering Detector V3.1
+SWA** (`0/37` clean-face FP), and **Completion R2** bit-exact (holding Kaggle K1
+V3.3, K2 Big-LaMa R3, and K3 V3.5 candidates after strict gate evaluation):
+`-32.7%` faster CPU restoration worker (`17.90s -> 12.05s`) via verified
+single-shot opt-out, Mask-First Sandwich pre-screening (`p50 >= 400 px`,
+`mean >= 0.78`, `prob >= 0.40`), BiSeNet semantic skin anchoring, distance-decayed
+full-context feathering, fail-closed `face_alpha_mask.png` validation (`lstat`
+regular-file + NTFS reparse-point check + SHA-256) and `exclude_mask` header
+validation prior to raster decode, roll-aligned companion exclude masks, exact
+non-square `unpad_mask_to_native()`, `eDifFIQA-T` + ringing rollback guards,
+`lcd_moire_scanlines` preview/restore parity, `/face/restoration/status`
+binary-state safety, clear-glasses + dark-mask bridge rescue (`noncctv_06`
+`6,374 -> 7,057 px`, `FIQA 0.3524 -> 0.3807`), `masked_05` rescue (`Q 49 -> 81`,
+`seam 2.05 -> 1.27`), sub-220 px speck suppression, paired completion clarity
+gains (`Q 69.63 -> 74.75`, `seam 1.361 -> 1.249`, `waxy 1.069 -> 1.035`,
+`outside_mask_diff == 0`), and post-projection `crop_shim` visibility
+recomputation—verified across 24/24 harness suites, Cold-Context Skeptic APPROVE,
+and 20/20 unseen frontal CCTV + non-CCTV faces live in Chromium (`0` console,
+page, or HTTP errors). All 19 site tests, `tsc --noEmit`, Vite production build,
+and live endpoint checks (`release.json`, `.sha256`, and responsive Playwright
+audit) passed cleanly. Published versions remain immutable: future updates must
+use a new version, build, and release rather than replacing `0.3.8`.
+
+## Historical 0.3.7 offline preview
 
 Published December 21, 2026 in Asia/Manila. The
 [live download page](https://forensic-dgp.pages.dev/) runs
