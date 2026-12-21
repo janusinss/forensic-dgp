@@ -24,8 +24,8 @@ MODEL_DIR = data_path(ROOT, 'models', 'completion')
 MANIFEST_PATH = Path(__file__).with_name("completion_assets.json")
 R2_SHA256 = "ed9f92baf06a73090343ad00cdc23b8493c9dde738a90cde9bdb650e69fee07c"
 R2_SIZE = 370773572
-DETECTOR_SHA256 = "8e825e22f94ef54f1e8b9aabb25d1a2dbf7b8cae0e870c0398f07f3d689d1e5a"
-DETECTOR_SIZE = 6368959
+DETECTOR_SHA256 = "8c522e6abfac29502dac091c534b1dd51115367174da72c381accd4cfadb8f28"
+DETECTOR_SIZE = 6369779
 
 
 class CompletionAssetError(RuntimeError):

@@ -344,6 +344,7 @@ def _refine_scrfd_roll_jitter(image, scrfd_records):
             if low_conf and yn_valid_lm and yn_score >= sc_score + 0.15:
                 rec['box'] = best_yn['box']
                 rec['crop'] = best_yn['crop']
+                rec['score'] = round(yn_score, 4)
                 rec['roll_deg'] = yn_roll
                 rec['landmarks'] = best_yn['landmarks']
             elif high_roll and abs(roll - yn_roll) >= 8.0 and abs(yn_roll) < abs(roll):
@@ -522,7 +523,36 @@ def scan_face_records(image):
         return []
     scrfd_records = _scan_scrfd_records(image)
     if scrfd_records:
-        return _refine_scrfd_roll_jitter(image, scrfd_records)
+        refined = _refine_scrfd_roll_jitter(image, scrfd_records)
+        max_scrfd_side = max((max(int(r['box'][2]), int(r['box'][3])) for r in refined), default=0)
+        if max_scrfd_side < int(round(0.14 * float(min(width, height)))):
+            yunet_errors = [ImportError, OSError, RuntimeError, ValueError]
+            try:
+                import cv2 as _cv2_mod
+                _cv2_err = getattr(_cv2_mod, 'error', None)
+                if isinstance(_cv2_err, type) and issubclass(_cv2_err, Exception) and _cv2_err not in yunet_errors:
+                    yunet_errors.append(_cv2_err)
+            except ImportError:
+                pass
+            try:
+                yunet_records = _scan_yunet_face_records(image)
+            except tuple(yunet_errors):
+                yunet_records = []
+            min_fg_side = max(64, int(round(2.0 * float(max_scrfd_side))))
+            merged = list(refined)
+            for yn in yunet_records:
+                bw_y, bh_y = int(yn['box'][2]), int(yn['box'][3])
+                if (
+                    float(yn.get('score', 0.0)) >= 0.72
+                    and max(bw_y, bh_y) >= min_fg_side
+                    and _record_has_valid_landmarks(yn)
+                    and all(_box_iou(yn['box'], prev['box']) < 0.30 for prev in merged)
+                ):
+                    merged.append(yn)
+            if len(merged) > len(refined):
+                merged.sort(key=lambda r: (float(r.get('score', 0.0)), int(r['box'][2]) * int(r['box'][3])), reverse=True)
+                return merged[:100]
+        return refined
     return _scan_yunet_face_records(image)
 
 

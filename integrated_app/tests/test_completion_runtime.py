@@ -2234,6 +2234,41 @@ class Phase4CompletionRuntimeUpgradeTests(unittest.TestCase):
                 vis_bad_yn = runtime.visibility_check256(closeup_mask, observed=obs, rgb=rgb)
             self.assertEqual(vis_bad_yn["face_roi_source"], "2d106det_hull")
 
+    def test_high_riding_symmetric_lower_mask_does_not_trigger_unilateral_mode(self):
+        # Regression for comp_v31_04: symmetric bandana sitting 3-4px below an unmasked eyelid
+        # grazed one eye center via 9x9 mask_pad and falsely activated unilateral=True + Step 5 grey bleed.
+        rgb = np.full((256, 256, 3), (185, 145, 128), dtype=np.uint8)
+        obs = np.ones((256, 256), dtype=bool)
+        bandana = np.zeros((256, 256), dtype=np.uint8)
+        bandana[102:232, 56:200] = 1  # symmetric lower-face bandana
+        pts5 = runtime._FFHQ_5PT_256.copy()
+        # Position left eye at y=97 (5px above mask -> outside 9x9 pad) and right eye at y=99 (3px above -> inside 9x9 pad!)
+        pts5[0] = np.array([96.0, 97.0], dtype=np.float32)
+        pts5[1] = np.array([160.0, 99.0], dtype=np.float32)
+        pts5[2] = np.array([128.0, 136.0], dtype=np.float32)
+        pts5[3] = np.array([102.0, 176.0], dtype=np.float32)
+        pts5[4] = np.array([154.0, 176.0], dtype=np.float32)
+        with patch("implementation.automatic_covering._run_landmarks_106", return_value=None), \
+             patch.object(runtime, "_detect_yunet_landmarks_256", return_value=(pts5, 0.95)):
+            info = runtime._estimate_ffhq_alignment(rgb, bandana, obs)
+        self.assertFalse(info["unilateral"])
+        self.assertEqual(info["anchors_used"], 2)
+
+        # Defense-in-depth: _detect_unilateral_mask rejects stale align_uni=True on symmetric lower-face masks
+        # and safely defaults non-finite/None/bool x_mid without raising TypeError or leaking NaN/Inf/bool.
+        import math
+        half_m = np.zeros((256, 256), dtype=np.uint8)
+        half_m[60:220, 20:115] = 1  # genuinely asymmetric left-half mask (align_uni remains True!)
+        for bad_x in (128.0, None, float("nan"), float("inf"), True):
+            uni = runtime._detect_unilateral_mask(bandana, obs, alignment={"unilateral": True, "x_mid": bad_x})
+            self.assertFalse(uni["is_unilateral"])
+        for bad_x in (None, float("nan"), float("inf"), True):
+            uni_asym = runtime._detect_unilateral_mask(half_m, obs, alignment={"unilateral": True, "x_mid": bad_x})
+            self.assertTrue(uni_asym["is_unilateral"])
+            self.assertTrue(math.isfinite(uni_asym["x_mid"]))
+            self.assertGreaterEqual(uni_asym["x_mid"], 92.0)
+            self.assertLessEqual(uni_asym["x_mid"], 164.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@ mask margin or post-completion restoration.
 | Separate inference asset | Bytes | SHA-256 |
 |---|---:|---|
 | `codeformer_completion_r2.pth` | 370773572 | `ed9f92baf06a73090343ad00cdc23b8493c9dde738a90cde9bdb650e69fee07c` |
-| `covering_detector_segmenter_v1.pth` | 2681549 | `ccc22d524073368bc4f5d6b6d2136c90d0e2a117083e4c75fa98d42d7bfff6cf` |
+| `covering_detector_segmenter_v1.pth` | 6369779 | `8c522e6abfac29502dac091c534b1dd51115367174da72c381accd4cfadb8f28` |
 
 R2 contains 497 frozen inference tensors with logical state SHA-256
 `300b13b8f01db17aa95ee95ca41dbbdfbd4e5e3257dd16657fcc7950d3351ea0`.

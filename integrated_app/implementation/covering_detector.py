@@ -16,10 +16,10 @@ from .managed_paths import data_path
 
 ROOT = Path(__file__).resolve().parents[1]
 DETECTOR_PATH = data_path(ROOT, 'models', 'completion') / 'covering_detector_segmenter_v1.pth'
-DETECTOR_BYTES = 6368959
-DETECTOR_SHA256 = '8e825e22f94ef54f1e8b9aabb25d1a2dbf7b8cae0e870c0398f07f3d689d1e5a'
-DETECTOR_STATE = 'ca9d6dbb5136683c342560ecac29037cb631f073b92c4e2660980fc441be408a'
-PARENT_SHA256 = 'ca9d6dbb5136683c342560ecac29037cb631f073b92c4e2660980fc441be408a'
+DETECTOR_BYTES = 6369779
+DETECTOR_SHA256 = '8c522e6abfac29502dac091c534b1dd51115367174da72c381accd4cfadb8f28'
+DETECTOR_STATE = '5e9452c03df42f24e9ec5994c7c43ed0d2826c7d7095a273ca931764890648c3'
+PARENT_SHA256 = '5e9452c03df42f24e9ec5994c7c43ed0d2826c7d7095a273ca931764890648c3'
 THRESHOLD = 0.5
 PROPOSAL_MARGIN = 3
 _IN_PROCESS_LOCK = None
@@ -45,7 +45,7 @@ def provenance():
         'weights_sha256': DETECTOR_SHA256, 'weights_bytes': DETECTOR_BYTES,
         'source_checkpoint_sha256': PARENT_SHA256,
         'logical_state_sha256': DETECTOR_STATE,
-        'source_epoch': 49, 'source_width': 24, 'input_size': [256, 256],
+        'source_epoch': 40, 'source_width': 24, 'input_size': [256, 256],
         'tensor_count': 158, 'device': 'cpu', 'precision': 'float32',
         'threshold': THRESHOLD, 'proposal_margin_pixels_at_256': PROPOSAL_MARGIN,
         'proposal_margin_policy': 'Fixed 3-pixel square dilation, clipped to observed support; editable before confirmation.',

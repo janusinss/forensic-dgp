@@ -24,14 +24,14 @@
     },
     "covering_detector": {
       "filename": "covering_detector_segmenter_v1.pth",
-      "size": 6368959,
-      "sha256": "8e825e22f94ef54f1e8b9aabb25d1a2dbf7b8cae0e870c0398f07f3d689d1e5a",
-      "logical_sha256": "ca9d6dbb5136683c342560ecac29037cb631f073b92c4e2660980fc441be408a",
+      "size": 6369779,
+      "sha256": "8c522e6abfac29502dac091c534b1dd51115367174da72c381accd4cfadb8f28",
+      "logical_sha256": "5e9452c03df42f24e9ec5994c7c43ed0d2826c7d7095a273ca931764890648c3",
       "tensors": 158,
       "format": "covering-segmenter-portable-v2",
       "width": 24,
       "size_pixels": 256,
-      "source_checkpoint_sha256": "ca9d6dbb5136683c342560ecac29037cb631f073b92c4e2660980fc441be408a",
+      "source_checkpoint_sha256": "5e9452c03df42f24e9ec5994c7c43ed0d2826c7d7095a273ca931764890648c3",
       "url": null,
       "model_qualified": false,
       "automatic_review_required": true

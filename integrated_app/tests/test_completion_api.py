@@ -1826,6 +1826,50 @@ class Phase3MaskRefinerAndAdaptiveRerankApiTests(unittest.TestCase):
         self.assertTrue(np.array_equal(alt_arr[5, 5], (30, 55, 85)))
         self.assertTrue(np.array_equal(alt_arr[cleaned_mask > 0], comp_rep[cleaned_mask > 0]))
 
+        # 4b) Matte #808080 exterior pixels inside mask are also restored to full_bg_rgb (no grey matte halo).
+        halo_mask = cleaned_mask.copy()
+        halo_mask[10:22, 10:22] = 255  # overlaps iso_rgb == (128,128,128) matte exterior
+        halo_mask_bytes = api.png(halo_mask)
+        rev_halo = api.review(sid, halo_mask_bytes)
+        comp_out_halo = Path(self.temp.name) / 'comp-b3-halo'
+        comp_out_halo.mkdir()
+        comp_halo_rgb = iso_rgb.copy()
+        comp_halo_rgb[cleaned_mask > 0] = (182, 146, 128)
+        comp_halo_rgb[10:22, 10:22] = (128, 128, 128)  # matte exterior preserved at #808080 inside mask
+        comp_halo_f = comp_halo_rgb.astype(np.float32) / np.float32(255)
+        comp_halo_rep = np.rint(comp_halo_f * np.float32(255)).clip(0, 255).astype(np.uint8)
+        comp_halo_rep[halo_mask == 0] = iso_rgb[halo_mask == 0]
+        (comp_out_halo / 'completion.png').write_bytes(api.png(comp_halo_rep))
+        np.save(comp_out_halo / 'raw.npy', comp_halo_f, allow_pickle=False)
+        np.savez_compressed(
+            comp_out_halo / 'stages.npz',
+            input_rgb=iso_rgb,
+            removal_mask=(halo_mask // 255).astype(np.uint8),
+            completed_rgb=comp_halo_f,
+            output_rgb=comp_halo_rep,
+        )
+        comp_halo_meta = {
+            **model_contract(),
+            'neural_calls': 1,
+            'source_pins': {'input': {'sha256': api.sha(iso_raw)}, 'mask': {'sha256': api.sha(halo_mask_bytes)}},
+            'output_pins': {
+                name: {'filename': name, 'bytes': len((comp_out_halo / name).read_bytes()), 'sha256': api.sha((comp_out_halo / name).read_bytes())}
+                for name in ('raw.npy', 'stages.npz', 'completion.png')
+            },
+        }
+        (comp_out_halo / 'receipt.json').write_bytes(api.canonical(comp_halo_meta))
+        comp_halo_res = {
+            'png_path': str(comp_out_halo / 'completion.png'),
+            'raw_path': str(comp_out_halo / 'raw.npy'),
+            'stages_path': str(comp_out_halo / 'stages.npz'),
+            'metadata': comp_halo_meta,
+        }
+        with patch.object(api, 'run_worker', return_value=(comp_out_halo, comp_halo_res, {'seconds': .02, 'active_owned_processes': 0})):
+            gen_halo = api.generate(sid, halo_mask_bytes, rev_halo['review_id'], True, True)
+        alt_halo_arr = api.read_png(base64.b64decode(gen_halo['full_background_result'].split(',', 1)[1]), 'RGB')
+        self.assertTrue(np.array_equal(alt_halo_arr[15, 15], (30, 55, 85)))
+        self.assertTrue(np.array_equal(alt_halo_arr[cleaned_mask > 0], comp_halo_rep[cleaned_mask > 0]))
+
         # 5) Reverse direction: preparing from restoration-full-bg.png produces additive visible_face_result.
         prep_bg = api.prepare(iso_raw, full_bg_raw, api.canonical(meta))
         sid_bg = prep_bg['session_id']

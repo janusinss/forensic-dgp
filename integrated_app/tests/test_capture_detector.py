@@ -558,4 +558,41 @@ class Phase2ScrfdAndFiqaTests(unittest.TestCase):
                 self.assertEqual(refined[0]['box'], [40, 40, 32, 32])
                 self.assertLessEqual(abs(refined[0]['roll_deg']), 12.0)
 
+    def test_scan_face_records_merges_large_yunet_foreground_when_scrfd_only_finds_tiny_bg(self):
+        # Regression for comp_v31_09: OpenCV 4.13 SCRFD missed heavily occluded 156x216 foreground man
+        # and returned only a 32x41 background bystander; scan_face_records must merge high-conf large YuNet face
+        # and adopt YuNet's higher score during low-conf roll/box refinement.
+        from unittest.mock import patch
+        from implementation import capture_worker
+
+        dummy = np.zeros((800, 800, 3), dtype=np.uint8)
+        tiny_bg = {
+            'box': [674, 0, 32, 41],
+            'crop': [661, 0, 58, 54],
+            'score': 0.7428,
+            'landmarks': [[682.0, 16.0], [698.0, 16.0], [690.0, 24.0], [684.0, 32.0], [696.0, 32.0]],
+            'roll_deg': 0.0,
+            'detector': 'scrfd_2.5g',
+        }
+        fg_yunet = {
+            'box': [295, 91, 156, 216],
+            'crop': [226, 22, 294, 354],
+            'score': 0.8837,
+            'landmarks': [[340.0, 175.0], [405.0, 177.0], [372.0, 220.0], [346.0, 260.0], [400.0, 262.0]],
+            'roll_deg': 1.7,
+        }
+        with patch.object(capture_worker, '_scan_scrfd_records', return_value=[dict(tiny_bg)]), \
+             patch.object(capture_worker, '_scan_yunet_face_records', return_value=[dict(fg_yunet), dict(tiny_bg)]):
+            merged = capture_worker.scan_face_records(dummy)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]['box'], [295, 91, 156, 216])
+        self.assertAlmostEqual(merged[0]['score'], 0.8837, places=4)
+
+        # Low-conf SCRFD match adopts YuNet's verified higher score alongside box/landmarks.
+        low_sc = dict(fg_yunet, score=0.45, detector='scrfd_2.5g')
+        with patch.object(capture_worker, '_scan_yunet_face_records', return_value=[dict(fg_yunet)]):
+            ref = capture_worker._refine_scrfd_roll_jitter(dummy, [low_sc])
+        self.assertAlmostEqual(ref[0]['score'], 0.8837, places=4)
+
+
 

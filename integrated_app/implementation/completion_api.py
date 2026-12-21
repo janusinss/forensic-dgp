@@ -941,14 +941,19 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
         need(sha(iso_raw) == record['pins']['restoration-result.png'], 'The reviewed source changed; start a new review.')
         iso_rgb = read_png(iso_raw, 'RGB')
         alt_rgb = final.copy()
-        neutral_bg = (
+        iso_is_128 = (
             (iso_rgb[..., 0] == 128)
             & (iso_rgb[..., 1] == 128)
             & (iso_rgb[..., 2] == 128)
-            & (mask == 0)
         )
+        neutral_bg = iso_is_128 & (mask == 0)
         if input_source_name == 'restoration-result.png':
-            alt_rgb[neutral_bg] = full_bg_rgb[neutral_bg]
+            matte_in_mask = (
+                iso_is_128
+                & (mask != 0)
+                & (np.abs(final.astype(np.int16) - np.int16(128)).max(axis=2) <= 2)
+            )
+            alt_rgb[neutral_bg | matte_in_mask] = full_bg_rgb[neutral_bg | matte_in_mask]
             response['full_background_result'] = restoration.url(png(alt_rgb))
         elif input_source_name == 'restoration-full-bg.png':
             alt_rgb[neutral_bg] = np.uint8(128)

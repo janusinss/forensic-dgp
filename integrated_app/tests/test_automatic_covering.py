@@ -1140,5 +1140,363 @@ class SafetyAndZeroFalsePositiveInvariantTests(unittest.TestCase):
         self.assertGreater(int((dim_occ_mask[136:208, 84:172] > 0).sum()), 3000)
 
 
+class V31DarkShadowAndMaskedGateTests(unittest.TestCase):
+    @staticmethod
+    def _make_pts106() -> np.ndarray:
+        pts106 = np.full((106, 2), [128.0, 140.0], dtype=np.float32)
+        theta_j = np.linspace(0.0, np.pi, 33)
+        pts106[0:33, 0] = 128.0 - 70.0 * np.cos(theta_j)
+        pts106[0:33, 1] = 112.0 + 112.0 * np.sin(theta_j)
+        pts106[43:52, 0] = np.linspace(76.0, 112.0, 9)
+        pts106[43:52, 1] = 84.0
+        pts106[97:106, 0] = np.linspace(144.0, 180.0, 9)
+        pts106[97:106, 1] = 84.0
+        pts106[33:43, 0] = np.linspace(83.0, 107.0, 10)
+        pts106[33:43, 1] = [103, 97, 97, 97, 103, 109, 109, 109, 103, 103]
+        pts106[87:97, 0] = np.linspace(149.0, 173.0, 10)
+        pts106[87:97, 1] = [103, 97, 97, 97, 103, 109, 109, 109, 103, 103]
+        pts106[38] = [95.0, 103.0]
+        pts106[88] = [161.0, 103.0]
+        pts106[86] = [128.0, 152.0]
+        return pts106
+
+    def _build_dark_masked_seg18_fixture(self):
+        obs = np.zeros((256, 256), dtype=bool)
+        obs[8:248, 8:248] = True
+        rgb = np.full((256, 256, 3), (18, 18, 20), dtype=np.uint8)
+        seg = np.full((256, 256), 18, dtype=np.int64)
+        px = np.full((256, 256), np.float32(0.10), dtype=np.float32)
+
+        # Tiny 180px warm skin anchor (bface=180 < 800, xseg_in_ellipse=180 < 200)
+        # so _reference_skin_lab establishes realistic skin L* and delta_e >= 90 on dark cloth.
+        rgb[80:90, 119:137] = (210, 165, 140)
+        seg[80:90, 119:137] = 1
+        px[80:90, 119:137] = np.float32(0.70)
+        bprob = _make_bprob_from_seg(seg)
+
+        pts106 = self._make_pts106()
+        hull_clip = ac.face_hull_from_106(pts106, dilate_px=6, forehead_lift=0.25) & obs
+        prob = np.zeros((256, 256), dtype=np.float32)
+        target_mask = hull_clip & (seg == 18) & (ac._YY >= 100) & (ac._YY < 224)
+        prob[target_mask] = np.float32(0.88)
+        base_prop = (prob >= np.float32(0.50)).astype(np.uint8) * 255
+        return rgb, bprob, px, obs, pts106, prob, base_prop
+
+    def test_neural_dark_masked_face_seg18_with_pts106_recovers_covering(self):
+        rgb, bprob, px, obs, pts106, prob, base_prop = self._build_dark_masked_seg18_fixture()
+        self.assertGreaterEqual(int((prob >= 0.50).sum()), 7000)
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            mask, meta = ac.detect_face_covering(rgb, prob, base_prop, obs, learned_v2=True)
+
+        self.assertIn("learned_v2", meta["families_triggered"])
+        self.assertGreaterEqual(int((mask > 0).sum()), 5000)
+        self.assertGreaterEqual(float(meta["face_roi_occlusion_pct"]), 50.0)
+        self.assertTrue(set(np.unique(mask).tolist()).issubset({0, 255}))
+        self.assertFalse(mask[~obs].any())
+
+    def test_neural_dark_masked_face_rejects_when_pts106_none_or_non_face(self):
+        rgb, bprob, px, obs, _, prob, base_prop = self._build_dark_masked_seg18_fixture()
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            mask, meta = ac.detect_face_covering(rgb, prob, base_prop, obs, learned_v2=True)
+
+        self.assertEqual(int((mask > 0).sum()), 0)
+        self.assertEqual(meta["auto_detected_pixels"], 0)
+        self.assertEqual(meta["families_triggered"], [])
+
+    def test_learned_v2_seg18_shadowed_skin_makeup_rejected_zero_fp(self):
+        obs = np.ones((256, 256), dtype=bool)
+        rgb = np.full((256, 256, 3), (45, 50, 58), dtype=np.uint8)
+        seg = np.full((256, 256), 17, dtype=np.int64)
+        px = np.full((256, 256), np.float32(0.05), dtype=np.float32)
+
+        # Lit bface core (2,500 px, has_face=True, eyes/nose/lips all absent)
+        lit_zone = (ac._YY >= 110) & (ac._YY < 160) & (ac._XX >= 103) & (ac._XX < 153)
+        rgb[lit_zone] = (190, 145, 120)
+        seg[lit_zone] = 1
+        px[lit_zone] = np.float32(0.80)
+
+        # Shadowed warm skin/makeup labeled seg==18 with skin >= 0.30 and dE < 75
+        shadow_zone = ac._FACE_ELLIPSE & (~lit_zone) & (ac._YY >= 66) & (ac._YY < 216)
+        rgb[shadow_zone] = (118, 82, 65)
+        seg[shadow_zone] = 18
+        px[shadow_zone] = np.float32(0.10)
+
+        bprob = _make_bprob_from_seg(seg)
+        prob = np.zeros((256, 256), dtype=np.float32)
+        prob[shadow_zone] = np.float32(0.88)
+        base_prop = (prob >= np.float32(0.50)).astype(np.uint8) * 255
+        self.assertGreaterEqual(int((prob >= 0.50).sum()), 8000)
+
+        pts106 = self._make_pts106()
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            mask, meta = ac.detect_face_covering(rgb, prob, base_prop, obs, learned_v2=True)
+
+        self.assertEqual(int((mask > 0).sum()), 0)
+        self.assertEqual(meta["auto_detected_pixels"], 0)
+
+    def test_beard_guard_still_blocks_white_beard_while_opaque_sunglasses_rim_preserved(self):
+        # Part 1: beard_guard=True (visible nose + lips) blocks lower-face thick white beard proposals.
+        rgb, seg_base, _, px_base, obs = _synthetic_valid_face_setup()
+        beard_rgb = rgb.copy()
+        beard_zone = ac._INNER_FACE & (ac._YY >= 186) & (ac._YY < 226) & (ac._XX >= 72) & (ac._XX < 184)
+        beard_rgb[beard_zone] = (235, 235, 232)
+        seg_b = seg_base.copy()
+        seg_b[beard_zone] = 1
+        px_b = px_base.copy()
+        px_b[beard_zone] = np.float32(0.25)
+        bprob_b = _make_bprob_from_seg(seg_b)
+
+        prob_b = np.zeros((256, 256), dtype=np.float32)
+        prob_b[beard_zone] = np.float32(0.95)
+        base_b = (prob_b >= np.float32(0.50)).astype(np.uint8) * 255
+        pts106 = self._make_pts106()
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_b, px_b)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            beard_mask, beard_meta = ac.detect_face_covering(beard_rgb, prob_b, base_b, obs, learned_v2=True)
+
+        self.assertEqual(int((beard_mask > 0).sum()), 0)
+        self.assertEqual(beard_meta["auto_detected_pixels"], 0)
+
+        # Part 2: bounded 5px onnx_opaque_eye top-rim survives hairline_suppress (y >= 64) while cap (y < 64) stays 0.
+        sg_rgb, seg_sg, _, px_sg, obs_sg = _synthetic_valid_face_setup()
+        # Hide open eyes while keeping nose visible -> hairline_suppress = (_YY < 80) & (seg != 6)
+        seg_sg[np.isin(seg_sg, (4, 5))] = 1
+        # Solid opaque sunglasses (seg==6) at y=80..112
+        sg_rgb[80:112, 72:116] = (14, 14, 16)
+        sg_rgb[80:112, 140:184] = (14, 14, 16)
+        seg_sg[80:112, 72:116] = 6
+        seg_sg[80:112, 140:184] = 6
+        px_sg[80:112, 72:116] = np.float32(0.12)
+        px_sg[80:112, 140:184] = np.float32(0.12)
+        # 2px top-rim band at y=78..80 labeled seg==1 (inside hairline_suppress, y>=64, within 5px of onnx_opaque_eye)
+        sg_rgb[78:80, 72:116] = (14, 14, 16)
+        sg_rgb[78:80, 140:184] = (14, 14, 16)
+        seg_sg[78:80, 72:116] = 1
+        seg_sg[78:80, 140:184] = 1
+        px_sg[78:80, 72:116] = np.float32(0.15)
+        px_sg[78:80, 140:184] = np.float32(0.15)
+        # Cap region above y=64 labeled seg==18 must remain 0
+        sg_rgb[40:62, 72:184] = (20, 20, 22)
+        seg_sg[40:62, 72:184] = 18
+        px_sg[40:62, 72:184] = np.float32(0.10)
+
+        bprob_sg = _make_bprob_from_seg(seg_sg)
+        prob_sg = np.zeros((256, 256), dtype=np.float32)
+        prob_sg[78:112, 72:116] = np.float32(0.90)
+        prob_sg[78:112, 140:184] = np.float32(0.90)
+        prob_sg[40:62, 72:184] = np.float32(0.90)
+        base_sg = (prob_sg >= np.float32(0.50)).astype(np.uint8) * 255
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_sg, px_sg)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            sg_mask, sg_meta = ac.detect_face_covering(sg_rgb, prob_sg, base_sg, obs_sg, learned_v2=True)
+
+        self.assertIn("learned_v2", sg_meta["families_triggered"])
+        self.assertGreaterEqual(float((sg_mask[78:80, 76:112] > 0).mean()), 0.80)
+        self.assertGreaterEqual(float((sg_mask[78:80, 144:180] > 0).mean()), 0.80)
+        self.assertEqual(int((sg_mask[:64, :] > 0).sum()), 0)
+
+    def test_chromatic_cloth_face_bypasses_beard_and_poisoned_lab_de(self):
+        # Tight cool-blue balaclava cloth (Lab b* < 116, YCrCb skin=0, L* < 118) with hidden eyes
+        # where cloth-draped nose/mouth contours fool BiSeNet into seg=1/10/12/13 and px=0.80.
+        obs = np.ones((256, 256), dtype=bool)
+        rgb = np.full((256, 256, 3), (28, 34, 46), dtype=np.uint8)
+        face_mask = ac._INNER_FACE.copy()
+        rgb[face_mask] = (42, 74, 128)  # Cool blue cloth: Lab b* ~ 98 < 116, L* ~ 82 < 118, YCrCb skin=0
+
+        seg = np.zeros((256, 256), dtype=np.int64)
+        seg[face_mask] = 1
+        # Eyes hidden behind cloth/goggles (no seg 4/5 -> eyes_visible=False)
+        seg[112:154, 118:138] = 10  # Hallucinated nose through cloth
+        seg[168:176, 108:148] = 12  # Hallucinated upper lip through cloth
+        seg[176:184, 108:148] = 13  # Hallucinated lower lip through cloth
+        # Slight luminance shading on cloth nose/lips while staying cool blue
+        rgb[112:154, 118:138] = (50, 84, 140)
+        rgb[168:184, 108:148] = (46, 78, 134)
+
+        bprob = _make_bprob_from_seg(seg)
+        px = np.where(face_mask, np.float32(0.80), np.float32(0.05)).astype(np.float32)
+
+        lower_cloth = face_mask & (ac._YY >= 140) & (ac._YY < 224)
+        prob = np.zeros((256, 256), dtype=np.float32)
+        prob[lower_cloth] = np.float32(0.90)
+        base_prop = (prob >= np.float32(0.50)).astype(np.uint8) * 255
+        pts106 = self._make_pts106()
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob, px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            mask, meta = ac.detect_face_covering(rgb, prob, base_prop, obs, learned_v2=True)
+
+        self.assertIn("learned_v2", meta["families_triggered"])
+        # Lower-face cloth (including y >= 160 previously sliced by beard_guard and comp_de < 22) must survive intact.
+        self.assertGreaterEqual(int((mask[160:224, :] > 0).sum()), 2500)
+        self.assertGreaterEqual(float((mask[lower_cloth] > 0).mean()), 0.70)
+        self.assertTrue(set(np.unique(mask).tolist()).issubset({0, 255}))
+
+    def test_grayscale_bearded_face_keeps_beard_guard(self):
+        # B&W grayscale portrait (R=G=B -> Lab b*=128.0) with visible eyes, nose, and lips
+        # must NOT trigger chromatic-cloth bypass and must keep beard_guard suppressing beard FP.
+        rgb, seg_base, _, px_base, obs = _synthetic_valid_face_setup()
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        bw_rgb = np.stack([gray, gray, gray], axis=-1)
+
+        beard_zone = ac._INNER_FACE & (ac._YY >= 186) & (ac._YY < 226) & (ac._XX >= 72) & (ac._XX < 184)
+        bw_rgb[beard_zone] = (38, 38, 38)
+        seg_bw = seg_base.copy()
+        seg_bw[beard_zone] = 1
+        px_bw = px_base.copy()
+        px_bw[beard_zone] = np.float32(0.25)
+        bprob_bw = _make_bprob_from_seg(seg_bw)
+
+        prob_bw = np.zeros((256, 256), dtype=np.float32)
+        prob_bw[beard_zone] = np.float32(0.95)
+        base_bw = (prob_bw >= np.float32(0.50)).astype(np.uint8) * 255
+        pts106 = self._make_pts106()
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_bw, px_bw)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            mask, meta = ac.detect_face_covering(bw_rgb, prob_bw, base_bw, obs, learned_v2=True)
+
+        self.assertEqual(int((mask > 0).sum()), 0)
+        self.assertEqual(meta["auto_detected_pixels"], 0)
+
+    def test_cool_blue_lit_bearded_face_with_sunglasses_keeps_beard_guard_zero_lower_fp(self):
+        # Negative control for is_chromatic_cloth_face: a cool/blue-tinted (Lab b* < 116) unmasked bearded
+        # face wearing opaque sunglasses (not eyes_visible) must NOT disable beard_guard or produce
+        # lower-face beard false positives when the lower face has no neural cloth support.
+        rgb, seg_base, _, px_base, obs = _synthetic_valid_face_setup()
+        # Apply strong cool-blue lighting cast across entire face (Lab b* ~ 102 < 116, YCrCb skin ~ 0)
+        cool_rgb = np.zeros_like(rgb)
+        cool_rgb[..., 0] = np.clip(rgb[..., 0].astype(np.int16) - 95, 25, 110).astype(np.uint8)
+        cool_rgb[..., 1] = np.clip(rgb[..., 1].astype(np.int16) - 55, 45, 130).astype(np.uint8)
+        cool_rgb[..., 2] = np.clip(rgb[..., 2].astype(np.int16) + 25, 110, 200).astype(np.uint8)
+
+        # Opaque sunglasses hiding eyes (seg==6, no seg 4/5 -> eyes_visible=False)
+        seg_cool = seg_base.copy()
+        seg_cool[np.isin(seg_cool, (4, 5))] = 1
+        glasses_box = (ac._YY >= 90) & (ac._YY < 120) & (ac._XX >= 66) & (ac._XX < 190)
+        seg_cool[glasses_box] = 6
+        cool_rgb[glasses_box] = (18, 22, 30)
+
+        # Dark beard on chin/jaw below visible nose and lips
+        beard_zone = ac._INNER_FACE & (ac._YY >= 186) & (ac._YY < 226) & (ac._XX >= 72) & (ac._XX < 184)
+        cool_rgb[beard_zone] = (20, 26, 44)
+        seg_cool[beard_zone] = 1
+
+        px_cool = px_base.copy()
+        px_cool[glasses_box] = np.float32(0.10)
+        px_cool[beard_zone] = np.float32(0.30)
+        bprob_cool = _make_bprob_from_seg(seg_cool)
+
+        # Neural detector predicts sunglasses cleanly (upper eye band) + small spurious chin-edge speck (<500px / <20%)
+        prob_cool = np.zeros((256, 256), dtype=np.float32)
+        prob_cool[glasses_box] = np.float32(0.92)
+        prob_cool[205:218, 118:138] = np.float32(0.60)  # 260px beard speck -> must stay suppressed by beard_guard!
+        base_cool = (prob_cool >= np.float32(0.50)).astype(np.uint8) * 255
+        pts106 = self._make_pts106()
+
+        with patch.object(ac, "_run_onnx_models", return_value=(bprob_cool, px_cool)), \
+             patch.object(ac, "_run_landmarks_106", return_value=pts106):
+            for mode_lbl, lv2, p_in, b_in in (
+                ("learned_v2_true", True, prob_cool, base_cool),
+                ("learned_v2_false_with_prob", False, prob_cool, base_cool),
+                ("learned_v2_false_zero_prob", False, np.zeros_like(prob_cool), np.zeros_like(base_cool)),
+            ):
+                with self.subTest(mode=mode_lbl):
+                    mask, _ = ac.detect_face_covering(cool_rgb, p_in, b_in, obs, learned_v2=lv2)
+                    # Sunglasses detected cleanly, while lower-face beard zone (y >= 170) has 0 false-positive pixels.
+                    self.assertGreater(int((mask[glasses_box] > 0).sum()), 1500)
+                    self.assertEqual(int((mask[170:230, :] > 0).sum()), 0)
+
+    def test_refine_manual_mask_preserves_clear_eyes_inside_eyeglasses_rims(self):
+        # Regression for comp_v31_05 & comp_v31_07: closed eyeglasses rim loops surround large clear-eye
+        # interiors (> 160 px in eye band); refine_manual_mask must NOT flood-fill over clear visible eyes
+        # while still filling small lower-face brush pinholes (<= 350 px).
+        rgb = np.full((256, 256, 3), (188, 152, 136), dtype=np.uint8)
+        rgb[145:210, 76:180] = (32, 34, 38)  # lower mask
+        obs = np.ones((256, 256), dtype=bool)
+        raw = np.zeros((256, 256), dtype=np.uint8)
+        raw[145:210, 76:180] = 255
+        raw[170:180, 120:134] = 0  # 140px lower-face pinhole -> MUST be filled
+        # Draw hollow 3px eyeglasses frame surrounding two large clear-eye lens interiors (~600px each)
+        raw[94:132, 68:116] = 255
+        raw[98:128, 72:112] = 0    # 1200px left clear eye interior -> MUST stay 0!
+        raw[94:132, 140:188] = 255
+        raw[98:128, 144:184] = 0   # 1200px right clear eye interior -> MUST stay 0!
+        raw[108:112, 116:140] = 255  # nose bridge
+
+        refined, stats = ac.refine_manual_mask(raw, rgb, obs, face_roi=ac._FACE_ELLIPSE)
+        # Lower pinhole filled
+        self.assertTrue((refined[170:180, 120:134] == 255).all())
+        # Both clear eye lens cores MUST stay unmasked!
+        self.assertEqual(int(refined[104:122, 78:106].sum()), 0)
+        self.assertEqual(int(refined[104:122, 150:178].sum()), 0)
+        self.assertLess(stats["holes_filled_px"], 350)
+
+        # Large enclosed lower-face void (e.g. bright monochrome N95 center y=132..182, 1600px) MUST be filled.
+        n95_raw = np.zeros((256, 256), dtype=np.uint8)
+        n95_raw[120:205, 70:186] = 255
+        n95_raw[132:182, 96:160] = 0  # 3200px lower-face void extending well below eye band (y_bottom=182 > 145)
+        n95_ref, n95_stats = ac.refine_manual_mask(n95_raw, rgb, obs, face_roi=ac._FACE_ELLIPSE)
+        self.assertTrue((n95_ref[136:178, 100:156] == 255).all())
+        self.assertGreaterEqual(n95_stats["holes_filled_px"], 3000)
+
+    def test_lower_eyelid_graze_under_15pct_does_not_false_veto_missing_eye(self):
+        # Regression for comp_v31_04: high-riding lower-face bandana grazing strictly >20px and <15% of eye core
+        # pixels must not trigger missing_or_asymmetric_eye veto when eyes were unmasked, whereas covering >=15%
+        # of eye core pixels MUST still trigger the veto.
+        rgb, seg, _, px, obs = _synthetic_valid_face_setup()
+        removal = np.zeros((256, 256), dtype=np.uint8)
+        removal[109:215, 65:191] = 255  # overlaps bottom row (y=109) of both eyes (seg 4/5 span y=96..109)
+        eye_px = int((np.isin(seg, (4, 5)) & obs).sum())
+        graze_px = int(((removal > 0) & np.isin(seg, (4, 5)) & obs).sum())
+        self.assertGreater(eye_px, 150)
+        self.assertGreaterEqual(graze_px, 21)
+        self.assertLess(graze_px, int(0.15 * eye_px))
+
+        # Simulate BiSeNet mislabeling both untouched eyes as class 4 (seg==5 empty)
+        seg_flip = seg.copy()
+        seg_flip[seg_flip == 5] = 4
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_flip), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q = ac.evaluate_completion_quality(rgb, rgb, removal, obs)
+        self.assertNotIn("missing_or_asymmetric_eye", q["veto_reasons"])
+
+        # Negative control: masking >= 15% of eye core pixels MUST still trigger missing_or_asymmetric_eye!
+        removal_hit = removal.copy()
+        removal_hit[105:110, 65:191] = 255
+        hit_px = int(((removal_hit > 0) & np.isin(seg, (4, 5)) & obs).sum())
+        self.assertGreaterEqual(hit_px, int(0.15 * eye_px))
+        with patch.object(ac, "_run_onnx_models", return_value=(_make_bprob_from_seg(seg_flip), px)), \
+             patch.object(ac, "_run_landmarks_106", return_value=None):
+            q_hit = ac.evaluate_completion_quality(rgb, rgb, removal_hit, obs)
+        self.assertIn("missing_or_asymmetric_eye", q_hit["veto_reasons"])
+
+    def test_curate_v31_parse_xml_safe_blocks_utf8_and_utf16_dtd_entity_and_oversize(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "curate_v31_training_pack.py"
+        if not script_path.is_file():
+            self.skipTest("scripts/curate_v31_training_pack.py not present in standalone install layout")
+        spec = importlib.util.spec_from_file_location("curate_v31_training_pack", str(script_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod._parse_xml_safe(b"<root><frame number='1'/></root>").tag, "root")
+        dtd_xml = '<!DOCTYPE a [<!ENTITY x "hi">]><a>&x;</a>'
+        for enc in ("utf-8", "utf-16", "utf-16-le", "utf-16-be"):
+            with self.subTest(encoding=enc):
+                with self.assertRaises(ValueError):
+                    mod._parse_xml_safe(dtd_xml.encode(enc))
+        with self.assertRaises(ValueError):
+            mod._parse_xml_safe(b"x" * (mod.MAX_XML_BYTES + 1))
+
+
 if __name__ == "__main__":
     unittest.main()

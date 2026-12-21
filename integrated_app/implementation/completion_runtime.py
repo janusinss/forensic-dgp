@@ -807,14 +807,25 @@ def _detect_unilateral_mask(
     le_cov = float(mask_bool[84:133, 60:119].mean())
     re_cov = float(mask_bool[84:133, 137:196].mean())
     align_uni = bool((alignment or {}).get("unilateral", False))
+    raw_x_mid = (alignment or {}).get("x_mid")
+    valid_align_x_mid = (
+        float(raw_x_mid)
+        if (isinstance(raw_x_mid, (int, float)) and not isinstance(raw_x_mid, bool) and math.isfinite(float(raw_x_mid)))
+        else None
+    )
+    if align_uni:
+        obs_m = mask_bool & observed
+        tot_m = max(1, int(obs_m.sum()))
+        x_sp = max(64, min(192, int(round(valid_align_x_mid if valid_align_x_mid is not None else 127.5))))
+        left_frac = float(obs_m[:, :x_sp].sum()) / float(tot_m)
+        if abs(le_cov - re_cov) < 0.20 and 0.38 <= left_frac <= 0.62:
+            align_uni = False
     geom_uni = (le_cov >= 0.55 and re_cov <= 0.20) or (re_cov >= 0.55 and le_cov <= 0.20)
     if not (align_uni or geom_uni):
         return {"is_unilateral": False, "x_mid": 127.5, "occluded_side": None}
 
     occluded_side = "left" if le_cov >= re_cov else "right"
-    x_mid = None
-    if align_uni and isinstance((alignment or {}).get("x_mid"), (int, float)):
-        x_mid = float(alignment["x_mid"])
+    x_mid = valid_align_x_mid if (align_uni and valid_align_x_mid is not None) else None
     if x_mid is None and seg is not None and seg.shape == (256, 256):
         vis_nose = (seg == 10) & (~mask_bool) & observed
         if int(vis_nose.sum()) >= 40:
@@ -882,14 +893,32 @@ def _estimate_ffhq_alignment(
         pts, _ = det
 
     import cv2
-    mask_pad = cv2.dilate((removal != 0).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+    raw_mask_bool = (removal != 0) & observed
+    mask_pad = cv2.dilate(raw_mask_bool.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
     vis_idx: list[int] = []
     for idx in range(5):
         px_i, py_i = int(round(float(pts[idx, 0]))), int(round(float(pts[idx, 1])))
-        if 0 <= px_i < 256 and 0 <= py_i < 256 and observed[py_i, px_i] and not mask_pad[py_i, px_i]:
+        if not (0 <= px_i < 256 and 0 <= py_i < 256 and observed[py_i, px_i]):
+            continue
+        if not mask_pad[py_i, px_i]:
             vis_idx.append(idx)
+        elif idx in (0, 1) and not raw_mask_bool[py_i, px_i]:
+            # A high-riding lower-face bandana/mask sitting 3-4px below an unmasked eyelid
+            # must not disqualify a clearly visible eye center via 9x9 mask_pad graze.
+            ey0, ey1 = max(0, py_i - 4), min(256, py_i + 5)
+            ex0, ex1 = max(0, px_i - 5), min(256, px_i + 6)
+            if float(raw_mask_bool[ey0:ey1, ex0:ex1].mean()) < 0.25:
+                vis_idx.append(idx)
 
     is_unilateral = (0 in vis_idx) ^ (1 in vis_idx)
+    if is_unilateral:
+        le_c = float(raw_mask_bool[84:133, 60:119].mean())
+        re_c = float(raw_mask_bool[84:133, 137:196].mean())
+        x_split = max(64, min(192, int(round(0.5 * (float(pts[0, 0]) + float(pts[1, 0]))))))
+        tot_m = max(1, int(raw_mask_bool.sum()))
+        left_frac = float(raw_mask_bool[:, :x_split].sum()) / float(tot_m)
+        if abs(le_c - re_c) < 0.20 and 0.38 <= left_frac <= 0.62:
+            is_unilateral = False
     unilateral_x_mid: float | None = None
     src_pts = None
     dst_pts = None

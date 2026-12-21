@@ -2,9 +2,14 @@
 
 Local experimental face restoration, reviewed input preparation, video face capture, and optional covering removal. Generated facial detail is an estimate; these models are not qualified for identifying people.
 
-## Windows installer 0.3.6
+## Windows installer 0.3.7
 
-Download the offline Windows installer. It includes Python, packages (`onnxruntime` included), all 10 verified models (restoration V3.4, Completion R2, upgraded ResUNetV2 covering detector, and the 5 Auto Mode ONNX models), and the bundled visible-context Filipino codebook prior (`filipino_codebook_prior_v1.npz`). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.6 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.6)
+Download the offline Windows installer. It includes Python, packages (`onnxruntime` included), all 10 verified models (restoration V3.4, Completion R2, upgraded ResUNetV2 V3.1 SWA covering detector, and the 5 Auto Mode ONNX models), and the bundled visible-context Filipino codebook prior (`filipino_codebook_prior_v1.npz`). Choose the folder for the full app during setup. Updates preserve saved records and prior model files. [Download page](https://forensic-dgp.pages.dev/) · [v0.3.7 release and checksum](https://github.com/janusinss/forensic-dgp-downloads/releases/tag/v0.3.7)
+
+### What changed in 0.3.7
+
+- **Upgraded Covering Detector V3.1 SWA (`covering_detector_segmenter_v1.pth`, `covering_detector.py`, `completion_assets.py`, `completion_assets.json`, `COMPLETION_MODEL_CARD.md`)**: Promotes the Kaggle `2× T4` `ResUNetV2-w24` SWA checkpoint (`6.37 MiB`, `58.1 ms` CPU median, `0/37` negative false positives across `v3_validation`, `v3_test`, `20/20` review zips, and `4/4` hard-negative controls; `v3_test` Macro IoU `0.7408 → 0.8339` `+9.3 pp`, `v3_validation` `0.7591 → 0.7883` `+2.9 pp`, `masked_04` `0% → 71.1%`, `masked_05` `26.0% → 51.6%`) alongside dark-shadow & chromatic-cloth gate fixes in `automatic_covering.py`.
+- **Empirical Step 1 & Step 5 Mask Completion Reliability Fixes (`completion_runtime.py`, `automatic_covering.py`, `capture_worker.py`, `completion_api.py`)**: Fixes high-riding symmetric lower-face mask alignment grazing an unmasked eyelid from falsely entering unilateral mode (eliminating lower-face grey checkerboard artifacts on patterned bandanas and false `missing_or_asymmetric_eye` vetoes), upgrades `refine_manual_mask` and `_refine_mask_p3` with eye-safe hole filling (`_fill_small_mask_holes` preserving clear-eye lens interiors inside eyeglasses rims while filling enclosed monochrome N95 voids), eliminates `#808080` matte halos in `full_background_result` when starting from isolated inputs, and adds YuNet foreground face recovery & score adoption in `capture_worker.py` so OpenCV 4.13 SCRFD never misses heavily occluded foreground subjects behind small background bystanders (verified across 10 held-out frontal masked faces: `10/10` foreground faces staged, `9/9` reconstructable faces completed with `0` vetoes and mean `Q=70.2`, `1/1` sunglasses+KN95 hard control accurately blocked at `79.2%`, and Manual Paint Parity matching Auto `Q=82`).
 
 ### What changed in 0.3.6
 
