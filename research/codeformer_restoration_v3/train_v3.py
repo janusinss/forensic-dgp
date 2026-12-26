@@ -790,6 +790,16 @@ def train_step_stage2_v34(
         if "is_nn_pixelated" in batch and batch["is_nn_pixelated"] is not None
         else None
     )
+    pix_periods = (
+        batch["pixelation_period_px"].to(device, non_blocking=True)
+        if "pixelation_period_px" in batch and batch["pixelation_period_px"] is not None
+        else None
+    )
+    is_pix_reg = (
+        batch["is_pixelation_regime"].to(device, non_blocking=True)
+        if "is_pixelation_regime" in batch and batch["is_pixelation_regime"] is not None
+        else None
+    )
 
     teacher = None
     if loss_fn.w_code > 0.0:
@@ -811,6 +821,8 @@ def train_step_stage2_v34(
         deg_targets=deg_targets,
         regimes=regimes,
         is_nn_pixelated=is_nn_pix,
+        pixelation_periods=pix_periods,
+        is_pixelation_regime=is_pix_reg,
     )
     (loss / float(grad_accum)).backward()
     return metrics
@@ -1146,6 +1158,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--no-lpips", action="store_true", help="Explicitly disable LPIPS perceptual loss")
     p.add_argument("--no-arcface", action="store_true", help="Explicitly disable ArcFace identity loss")
+    p.add_argument(
+        "--include-pixelation-regimes",
+        action="store_true",
+        help="Opt-in V3.4.1 pixelation-aware regimes (pixelation_mosaic_bspline, compound_jpeg_mosaic_bspline)",
+    )
+    p.add_argument(
+        "--w-block-cons",
+        type=float,
+        default=0.0,
+        help="Opt-in V3.4.1 pixelation block-consistency Charbonnier loss weight (default: 0.0)",
+    )
+    p.add_argument(
+        "--w-anti-ring",
+        type=float,
+        default=0.0,
+        help="Opt-in V3.4.1 pixelation Laplacian anti-ringing overshoot loss weight (default: 0.0)",
+    )
     p.add_argument("--allow-random-base", action="store_true", help="Allow random CodeFormer base (unit tests only)")
     p.add_argument("--allow-missing-manifests", action="store_true", help="Allow missing split manifests (unit tests only)")
     p.add_argument("--no-split-guard", action="store_true", help="Disable workspace split.json guard (unit tests only)")
@@ -1363,6 +1392,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         split="train",
         seed=args.seed,
         calibration=calibration,
+        include_pixelation_regimes=bool(args.include_pixelation_regimes),
     )
     loader, sampler = make_stratified_dataloader(
         dataset,
@@ -1373,12 +1403,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         seed=args.seed,
         drop_last=len(dataset) >= args.batch_size,
         calibration=calibration,
+        include_pixelation_regimes=bool(args.include_pixelation_regimes),
     )
 
     stage1_loss = Stage1Loss()
     v34_stage1_loss = V34Stage1Loss()
     v34_stage2_loss = (
-        V34Stage2Loss(lpips_model=lpips_model, arcface_model=arcface_model, device=device)
+        V34Stage2Loss(
+            lpips_model=lpips_model,
+            arcface_model=arcface_model,
+            device=device,
+            w_block_cons=float(args.w_block_cons),
+            w_anti_ring=float(args.w_anti_ring),
+        )
         if args.stage == "2v4"
         else None
     )
@@ -1551,6 +1588,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "stage": args.stage,
             "arch_variant": arch_variant,
             "calibration": calibration,
+            "include_pixelation_regimes": bool(args.include_pixelation_regimes),
+            "w_block_cons": float(args.w_block_cons),
+            "w_anti_ring": float(args.w_anti_ring),
             "init_loaded": init_report["loaded"],
             "init_skipped": init_report["skipped"],
             "native_cctv_cases": len(native_cctv_cases),

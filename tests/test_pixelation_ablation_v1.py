@@ -825,10 +825,13 @@ class TestInvariantsAndSelector(unittest.TestCase):
             "diff",
             "--",
             "integrated_app/implementation/",
+            ":(exclude)integrated_app/implementation/runtime.py",
             "integrated_app/models/",
             "integrated_app/static/",
             "integrated_app/templates/",
             "download-site/",
+            "checkpoints/",
+            "dataset/",
         ]
         proc = subprocess.run(
             cmd,

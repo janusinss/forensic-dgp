@@ -49,6 +49,21 @@ REGIME_WEIGHTS: Dict[str, float] = {
 _REGIME_PROBS = np.array([REGIME_WEIGHTS[r] for r in REGIMES], dtype=np.float64)
 _REGIME_PROBS /= _REGIME_PROBS.sum()
 
+# Opt-in V3.4.1 pixelation-aware regimes (REGIMES & REGIME_WEIGHTS remain unchanged for legacy parity)
+PIXELATION_REGIMES: Tuple[str, ...] = (
+    "pixelation_mosaic_bspline",
+    "compound_jpeg_mosaic_bspline",
+)
+REGIMES_WITH_PIXELATION: Tuple[str, ...] = REGIMES + PIXELATION_REGIMES
+_PIXELATION_EXTRA_WEIGHT = 0.08
+_REGIME_PROBS_WITH_PIXELATION = np.concatenate(
+    [
+        _REGIME_PROBS * (1.0 - _PIXELATION_EXTRA_WEIGHT * len(PIXELATION_REGIMES)),
+        np.full(len(PIXELATION_REGIMES), _PIXELATION_EXTRA_WEIGHT, dtype=np.float64),
+    ]
+)
+_REGIME_PROBS_WITH_PIXELATION /= _REGIME_PROBS_WITH_PIXELATION.sum()
+
 
 def _to_f32(img_u8: np.ndarray) -> np.ndarray:
     return img_u8.astype(np.float32) / np.float32(255.0)
@@ -200,6 +215,324 @@ def _nn_pixelate(
     return np.clip(back, 0.0, 1.0), lr_side
 
 
+def _grid_cell_edges_pix(length: int, period: float, phi: float) -> Tuple[float, int]:
+    """Return (origin_offset_<=0, num_cells) so cell j spans [origin + j*P, origin + (j+1)*P)."""
+    p = max(1.0, float(period))
+    phi_mod = float(phi % p)
+    origin = phi_mod - math.ceil(phi_mod / p) * p
+    if origin <= -p + 1e-9:
+        origin = 0.0
+    n_cells = int(math.ceil((length - origin) / p))
+    return float(origin), max(1, n_cells)
+
+
+def _cell_pixel_partition_pix(length: int, period: float, phi: float) -> list[Tuple[int, int]]:
+    """Non-overlapping pixel slices covering [0, length) aligned to (period, phi)."""
+    origin, n_cells = _grid_cell_edges_pix(length, period, phi)
+    slices: list[Tuple[int, int]] = []
+    prev_end = 0
+    for j in range(n_cells):
+        raw_end = int(round(origin + (j + 1) * period))
+        end = min(length, max(prev_end, raw_end))
+        if j == n_cells - 1:
+            end = length
+        if end > prev_end:
+            slices.append((prev_end, end))
+            prev_end = end
+    if prev_end < length:
+        if slices:
+            lo, _ = slices[-1]
+            slices[-1] = (lo, length)
+        else:
+            slices.append((0, length))
+    return slices
+
+
+def _sat_block_means(
+    arr_f64: np.ndarray,
+    y0: np.ndarray,
+    y1: np.ndarray,
+    x0: np.ndarray,
+    x1: np.ndarray,
+) -> np.ndarray:
+    """Exact 2D prefix-sum block means over [y0[j]:y1[j], x0[i]:x1[i]] with zero Python loops."""
+    h, w, c = arr_f64.shape
+    sat = np.zeros((h + 1, w + 1, c), dtype=np.float64)
+    np.cumsum(arr_f64, axis=0, out=sat[1:, 1:])
+    np.cumsum(sat[1:, 1:], axis=1, out=sat[1:, 1:])
+    sums = (
+        sat[y1[:, None], x1[None, :]]
+        - sat[y0[:, None], x1[None, :]]
+        - sat[y1[:, None], x0[None, :]]
+        + sat[y0[:, None], x0[None, :]]
+    )
+    areas = ((y1 - y0)[:, None] * (x1 - x0)[None, :]).astype(np.float64)[:, :, None]
+    return sums / np.maximum(areas, 1.0)
+
+
+def _apply_mosaic_with_phase(
+    img_u8: np.ndarray,
+    period: float,
+    phi_x: float,
+    phi_y: float,
+) -> np.ndarray:
+    """Apply integer or fractional mosaic with genuine sub-pixel phase offset (phi_x, phi_y)."""
+    h, w = img_u8.shape[:2]
+    p_f = max(2.0, float(period))
+    if abs(p_f - round(p_f)) < 1e-6:
+        y_slices = _cell_pixel_partition_pix(h, p_f, float(phi_y))
+        x_slices = _cell_pixel_partition_pix(w, p_f, float(phi_x))
+        y0 = np.array([s[0] for s in y_slices], dtype=np.intp)
+        y1 = np.array([s[1] for s in y_slices], dtype=np.intp)
+        x0 = np.array([s[0] for s in x_slices], dtype=np.intp)
+        x1 = np.array([s[1] for s in x_slices], dtype=np.intp)
+        means = _sat_block_means(img_u8.astype(np.float64), y0, y1, x0, x1)
+        means_u8 = np.clip(np.rint(means), 0.0, 255.0).astype(np.uint8)
+        y_rep = np.repeat(np.arange(len(y_slices), dtype=np.intp), y1 - y0)
+        x_rep = np.repeat(np.arange(len(x_slices), dtype=np.intp), x1 - x0)
+        return means_u8[y_rep[:, None], x_rep[None, :]].copy()
+
+    phi_x_m = float(phi_x) % p_f
+    phi_y_m = float(phi_y) % p_f
+    x_start = phi_x_m - p_f if phi_x_m > 1e-6 else 0.0
+    y_start = phi_y_m - p_f if phi_y_m > 1e-6 else 0.0
+    n_x = max(1, int(math.ceil((w - x_start) / p_f)))
+    n_y = max(1, int(math.ceil((h - y_start) / p_f)))
+
+    x_lo = int(math.floor(x_start))
+    y_lo = int(math.floor(y_start))
+    x_hi = int(math.ceil(x_start + n_x * p_f))
+    y_hi = int(math.ceil(y_start + n_y * p_f))
+    pad_l = max(0, -x_lo)
+    pad_t = max(0, -y_lo)
+    pad_r = max(0, x_hi - w)
+    pad_b = max(0, y_hi - h)
+    padded = cv2.copyMakeBorder(img_u8, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REFLECT_101)
+    ph, pw = padded.shape[:2]
+
+    js = np.arange(n_y, dtype=np.float64)
+    cy0 = np.clip(np.rint(y_start + js * p_f).astype(np.intp) + pad_t, 0, ph - 1)
+    cy1 = np.clip(np.rint(y_start + (js + 1.0) * p_f).astype(np.intp) + pad_t, cy0 + 1, ph)
+    is_ = np.arange(n_x, dtype=np.float64)
+    cx0 = np.clip(np.rint(x_start + is_ * p_f).astype(np.intp) + pad_l, 0, pw - 1)
+    cx1 = np.clip(np.rint(x_start + (is_ + 1.0) * p_f).astype(np.intp) + pad_l, cx0 + 1, pw)
+
+    cells = _sat_block_means(padded.astype(np.float64), cy0, cy1, cx0, cx1)
+    ups = max(2, int(round(p_f * 2.0)))
+    cells_u8 = np.clip(np.rint(cells), 0.0, 255.0).astype(np.uint8)
+    mosaic_nn = cv2.resize(cells_u8, (n_x * ups, n_y * ups), interpolation=cv2.INTER_NEAREST)
+    sx = ups / p_f
+    sy = ups / p_f
+    mat = np.array(
+        [
+            [sx, 0.0, -x_start * sx + 0.5 * sx - 0.5],
+            [0.0, sy, -y_start * sy + 0.5 * sy - 0.5],
+        ],
+        dtype=np.float64,
+    )
+    out = cv2.warpAffine(
+        mosaic_nn,
+        mat,
+        (w, h),
+        flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return out
+
+
+def _bspline_c2_precond(
+    img_u8: np.ndarray,
+    period: float,
+    phi_x: float,
+    phi_y: float,
+) -> np.ndarray:
+    """Self-contained phase-aligned inner-core cell-centroid C^2 Cubic B-spline pre-conditioner.
+
+    Matches the exact production C^2 Cubic B-spline operator without importing integrated_app.
+    """
+    from scipy.ndimage import map_coordinates, spline_filter
+
+    h, w = img_u8.shape[:2]
+    p_f = max(2.5, float(period))
+    y0, ny = _grid_cell_edges_pix(h, p_f, float(phi_y))
+    x0, nx = _grid_cell_edges_pix(w, p_f, float(phi_x))
+
+    js = np.arange(ny, dtype=np.float64)
+    ylo_f = y0 + js * p_f
+    yhi_f = y0 + (js + 1.0) * p_f
+    ylo = np.clip(np.rint(ylo_f).astype(np.intp), 0, h)
+    yhi = np.clip(np.rint(yhi_f).astype(np.intp), 0, h)
+    bad_y = yhi <= ylo
+    if bad_y.any():
+        mid = np.clip(np.floor(0.5 * (ylo_f[bad_y] + yhi_f[bad_y])).astype(np.intp), 0, h - 1)
+        ylo[bad_y] = mid
+        yhi[bad_y] = mid + 1
+    yspan = yhi - ylo
+    ymarg = np.where(yspan >= 4, np.minimum(1, np.maximum(0, (yspan - 1) // 4)), 0)
+    ys_lo = ylo + ymarg
+    ys_hi = yhi - ymarg
+    bad_ys = ys_hi <= ys_lo
+    ys_lo[bad_ys] = ylo[bad_ys]
+    ys_hi[bad_ys] = yhi[bad_ys]
+
+    is_ = np.arange(nx, dtype=np.float64)
+    xlo_f = x0 + is_ * p_f
+    xhi_f = x0 + (is_ + 1.0) * p_f
+    xlo = np.clip(np.rint(xlo_f).astype(np.intp), 0, w)
+    xhi = np.clip(np.rint(xhi_f).astype(np.intp), 0, w)
+    bad_x = xhi <= xlo
+    if bad_x.any():
+        mid = np.clip(np.floor(0.5 * (xlo_f[bad_x] + xhi_f[bad_x])).astype(np.intp), 0, w - 1)
+        xlo[bad_x] = mid
+        xhi[bad_x] = mid + 1
+    xspan = xhi - xlo
+    xmarg = np.where(xspan >= 4, np.minimum(1, np.maximum(0, (xspan - 1) // 4)), 0)
+    xs_lo = xlo + xmarg
+    xs_hi = xhi - xmarg
+    bad_xs = xs_hi <= xs_lo
+    xs_lo[bad_xs] = xlo[bad_xs]
+    xs_hi[bad_xs] = xhi[bad_xs]
+
+    arr_f = img_u8.astype(np.float64)
+    coarse = _sat_block_means(arr_f, ys_lo, ys_hi, xs_lo, xs_hi)
+
+    # Exact vectorized 10% trimmed mean per channel for cells with >= 10 inner-core pixels
+    hs = ys_hi - ys_lo
+    ws = xs_hi - xs_lo
+    max_h = int(hs.max())
+    max_w = int(ws.max())
+    area_grid = hs[:, None] * ws[None, :]
+    if int(area_grid.max()) >= 10:
+        # Gather padded (ny, nx, max_h, max_w, 3) patches; mask invalid pixels to +inf before sort
+        dy = np.arange(max_h, dtype=np.intp)
+        dx = np.arange(max_w, dtype=np.intp)
+        ry = np.minimum(ys_lo[:, None] + dy[None, :], h - 1)  # (ny, max_h)
+        rx = np.minimum(xs_lo[:, None] + dx[None, :], w - 1)  # (nx, max_w)
+        # Build 2D index grid (ny, max_h, nx, max_w) -> (ny, nx, max_h * max_w, 3)
+        patches = arr_f[ry[:, None, :, None], rx[None, :, None, :]].reshape(ny, nx, max_h * max_w, 3)
+        valid = (dy[None, :] < hs[:, None])[:, None, :, None] & (dx[None, :] < ws[:, None])[None, :, None, :]
+        valid_flat = valid.reshape(ny, nx, max_h * max_w, 1)
+        patches = np.where(valid_flat, patches, np.inf)
+        patches.sort(axis=2)
+        big_mask = area_grid >= 10
+        if big_mask.any():
+            n_big = area_grid[big_mask]
+            trim = np.maximum(1, n_big // 10)
+            keep_cnt = np.maximum(1, n_big - 2 * trim)
+            p_big = patches[big_mask]  # (M, K, 3)
+            # Replace +inf tail with 0 before prefix sum so cumsum stays finite
+            p_fin = np.where(np.isfinite(p_big), p_big, 0.0)
+            cs = np.zeros((p_fin.shape[0], p_fin.shape[1] + 1, 3), dtype=np.float64)
+            np.cumsum(p_fin, axis=1, out=cs[:, 1:, :])
+            m_idx = np.arange(p_fin.shape[0], dtype=np.intp)
+            hi_idx = n_big - trim
+            coarse[big_mask] = (cs[m_idx, hi_idx] - cs[m_idx, trim]) / keep_cnt[:, None].astype(np.float64)
+
+    row_coords = (np.arange(h, dtype=np.float64) + 0.5 - y0) / p_f - 0.5
+    col_coords = (np.arange(w, dtype=np.float64) + 0.5 - x0) / p_f - 0.5
+    grid_y, grid_x = np.meshgrid(row_coords, col_coords, indexing="ij")
+    out = np.empty((h, w, 3), dtype=np.float64)
+    for c in range(3):
+        coeffs = spline_filter(coarse[:, :, c], order=3, mode="nearest")
+        out[:, :, c] = map_coordinates(
+            coeffs, [grid_y, grid_x], order=3, prefilter=False, mode="nearest"
+        )
+    return np.clip(np.rint(out), 0.0, 255.0).astype(np.uint8)
+
+
+def _apply_pixelation_regime(
+    img_u8: np.ndarray,
+    regime: str,
+    rng: np.random.Generator,
+    *,
+    apply_bspline_precond: Optional[bool] = None,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Generate opt-in V3.4.1 pixelation-aware regimes with strict lo <= hi RNG guards."""
+    f0 = _to_f32(img_u8)
+    h, w = f0.shape[:2]
+    sp_scale = max(h, w) / 256.0
+    max_safe_p = max(3.0, min(16.0, float(min(h, w)) / 4.0))
+
+    if regime == "pixelation_mosaic_bspline":
+        p_lo, p_hi = 3.0, max_safe_p
+        p_hi = max(p_lo, p_hi)
+        if rng.random() < 0.50:
+            i_lo, i_hi = int(math.ceil(p_lo)), int(math.floor(p_hi))
+            i_hi = max(i_lo, i_hi)
+            period_256 = float(rng.integers(i_lo, i_hi + 1)) if i_hi > i_lo else float(i_lo)
+        else:
+            period_256 = float(rng.uniform(p_lo, p_hi)) if p_hi > p_lo else p_lo
+        q_val: Optional[int] = None
+    elif regime == "compound_jpeg_mosaic_bspline":
+        p_lo = min(4.0, max_safe_p)
+        p_hi = max(p_lo, min(12.0, max_safe_p))
+        if rng.random() < 0.50:
+            i_lo, i_hi = int(math.ceil(p_lo)), int(math.floor(p_hi))
+            i_hi = max(i_lo, i_hi)
+            period_256 = float(rng.integers(i_lo, i_hi + 1)) if i_hi > i_lo else float(i_lo)
+        else:
+            period_256 = float(rng.uniform(p_lo, p_hi)) if p_hi > p_lo else p_lo
+        q_lo, q_hi = 20, 45
+        q_val = int(rng.integers(q_lo, q_hi + 1)) if q_hi > q_lo else q_lo
+    else:
+        raise ValueError(f"Unknown pixelation regime: {regime}")
+
+    phi_max = max(0.0, period_256 - 1e-4)
+    phi_x_256 = float(rng.uniform(0.0, phi_max)) if phi_max > 0.0 else 0.0
+    phi_y_256 = float(rng.uniform(0.0, phi_max)) if phi_max > 0.0 else 0.0
+
+    period_eff = max(2.5, min(float(min(h, w)) * 0.25, period_256 * sp_scale))
+    phi_x_eff = float(phi_x_256 * sp_scale) % period_eff
+    phi_y_eff = float(phi_y_256 * sp_scale) % period_eff
+
+    mos_u8 = _apply_mosaic_with_phase(img_u8, period_eff, phi_x_eff, phi_y_eff)
+    if q_val is not None:
+        mos_u8 = _jpeg_compress(mos_u8, q_val, subsampling=2)
+
+    use_bspline = bool(apply_bspline_precond) if apply_bspline_precond is not None else bool(rng.random() < 0.70)
+    if use_bspline:
+        out_u8 = _bspline_c2_precond(mos_u8, period_eff, phi_x_eff, phi_y_eff)
+    else:
+        out_u8 = mos_u8
+
+    lr_side = max(8, int(round(float(max(h, w)) / max(period_eff, 1.0))))
+    f_clean = _downsample_upsample_smooth(f0, lr_side)
+    x_struct_clean_u8 = _to_u8(f_clean)
+    x_photo_tgt_u8 = x_struct_clean_u8.copy()
+
+    if q_val is not None:
+        codec_sev = float(np.clip(max((period_256 - 2.0) / 12.0, (95.0 - q_val) / 80.0), 0.50, 1.0))
+        blur_sev = float(np.clip((period_256 - 2.0) / 20.0, 0.20, 0.75))
+    else:
+        codec_sev = float(np.clip((period_256 - 2.0) / 14.0, 0.35, 1.0))
+        blur_sev = float(np.clip((period_256 - 2.0) / 24.0, 0.15, 0.65))
+    sev_max = max(blur_sev, codec_sev)
+    sufficiency = float(np.clip(1.0 - 0.55 * codec_sev - 0.25 * blur_sev, 0.05, 1.0))
+
+    targets: Dict[str, Any] = {
+        "regime": regime,
+        "is_clear": False,
+        "is_lowlight": False,
+        "is_nn_pixelated": True,
+        "is_pixelation_regime": True,
+        "is_coarse_confetti": False,
+        "pixelation_period_px": float(period_256),
+        "pixelation_phi_x": float(phi_x_256),
+        "pixelation_phi_y": float(phi_y_256),
+        "bspline_precond_applied": bool(use_bspline),
+        "exposure": 0.0,
+        "blur": float(blur_sev),
+        "noise": 0.0,
+        "codec_lr": float(codec_sev),
+        "grid": float(codec_sev),
+        "severity": float(sev_max),
+        "sufficiency": float(sufficiency),
+        "_x_struct_clean_native": x_struct_clean_u8,
+        "_x_photo_tgt_native": x_photo_tgt_u8,
+    }
+    return out_u8, targets
+
+
 def _add_rgb_confetti(
     img_f32: np.ndarray,
     rng: np.random.Generator,
@@ -335,10 +668,14 @@ def _apply_regime_v34(
     img_u8: np.ndarray,
     regime: str,
     rng: np.random.Generator,
+    *,
+    apply_bspline_precond: Optional[bool] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """V3.4 degradation generator producing exact x_struct_clean and x_photo_tgt targets,
     100%-strength NN pixelation grids, and 1px + 2-4px coarse raw RGB confetti.
     """
+    if regime in PIXELATION_REGIMES:
+        return _apply_pixelation_regime(img_u8, regime, rng, apply_bspline_precond=apply_bspline_precond)
     f0 = _to_f32(img_u8)
     f = f0.copy()
     h, w = f.shape[:2]
@@ -707,7 +1044,12 @@ def _apply_regime_v34(
         "is_clear": regime == "clear",
         "is_lowlight": regime in ("lowlight_sensor_noise", "joint_lowlight_blur_codec"),
         "is_nn_pixelated": bool(is_nn_pixelated),
+        "is_pixelation_regime": False,
         "is_coarse_confetti": bool(is_coarse_confetti),
+        "pixelation_period_px": 0.0,
+        "pixelation_phi_x": 0.0,
+        "pixelation_phi_y": 0.0,
+        "bspline_precond_applied": False,
         "exposure": float(exposure_sev),
         "blur": float(blur_sev),
         "noise": float(noise_sev),
@@ -726,11 +1068,15 @@ def _apply_regime(
     regime: str,
     rng: np.random.Generator,
     calibration: str = "v30",
+    *,
+    apply_bspline_precond: Optional[bool] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     if calibration not in ("v30", "v31", "v32", "v33", "v34"):
         raise ValueError(f"Unknown degradation calibration '{calibration}'. Expected 'v30', 'v31', 'v32', 'v33', or 'v34'.")
+    if regime in PIXELATION_REGIMES:
+        return _apply_pixelation_regime(img_u8, regime, rng, apply_bspline_precond=apply_bspline_precond)
     if calibration == "v34":
-        return _apply_regime_v34(img_u8, regime, rng)
+        return _apply_regime_v34(img_u8, regime, rng, apply_bspline_precond=apply_bspline_precond)
     use_v31_regimes = calibration in ("v31", "v32", "v33")
     is_v33 = calibration == "v33"
     f = _to_f32(img_u8)
@@ -1076,6 +1422,12 @@ def _apply_regime(
         "regime": regime,
         "is_clear": regime == "clear",
         "is_lowlight": regime in ("lowlight_sensor_noise", "joint_lowlight_blur_codec"),
+        "is_nn_pixelated": False,
+        "is_pixelation_regime": False,
+        "pixelation_period_px": 0.0,
+        "pixelation_phi_x": 0.0,
+        "pixelation_phi_y": 0.0,
+        "bspline_precond_applied": False,
         "exposure": float(exposure_sev),
         "blur": float(blur_sev),
         "noise": float(noise_sev),
@@ -1096,6 +1448,8 @@ def generate_cctv_pair(
     geometry_prob: float = 0.5,
     apply_geometry: Optional[bool] = None,
     calibration: str = "v30",
+    include_pixelation_regimes: bool = False,
+    apply_bspline_precond: Optional[bool] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
     """Generate a single (inp_256_u8, gt_256_u8, gt_512_u8, observed_256_bool, targets_dict) sample.
 
@@ -1128,9 +1482,14 @@ def generate_cctv_pair(
     actual_seed = int(seed) if seed is not None else int(np.random.SeedSequence().generate_state(1)[0])
     rng = np.random.default_rng(actual_seed)
 
-    chosen_regime = str(regime) if regime is not None else str(rng.choice(REGIMES, p=_REGIME_PROBS))
-    if chosen_regime not in REGIME_WEIGHTS:
-        raise ValueError(f"Unknown regime '{chosen_regime}'. Must be one of {REGIMES}.")
+    if regime is not None:
+        chosen_regime = str(regime)
+    elif include_pixelation_regimes:
+        chosen_regime = str(rng.choice(REGIMES_WITH_PIXELATION, p=_REGIME_PROBS_WITH_PIXELATION))
+    else:
+        chosen_regime = str(rng.choice(REGIMES, p=_REGIME_PROBS))
+    if chosen_regime not in REGIME_WEIGHTS and chosen_regime not in PIXELATION_REGIMES:
+        raise ValueError(f"Unknown regime '{chosen_regime}'. Must be one of {REGIMES_WITH_PIXELATION}.")
 
     use_geom = bool(apply_geometry) if apply_geometry is not None else bool(rng.random() < geometry_prob)
     is_pure_blur = chosen_regime in ("global_defocus_blur", "directional_motion_blur", "local_partial_blur")
@@ -1151,7 +1510,7 @@ def generate_cctv_pair(
                     targets["x_struct_clean_256"] = gt_256_u8.copy()
                     targets["x_photo_tgt_256"] = gt_256_u8.copy()
             else:
-                deg_native, targets = _apply_regime(gt_native, chosen_regime, rng, calibration=calibration)
+                deg_native, targets = _apply_regime(gt_native, chosen_regime, rng, calibration=calibration, apply_bspline_precond=apply_bspline_precond)
                 inp_256_u8, _ = _prepare_crop_exact(deg_native, out_size=256, resample=Image.Resampling.BILINEAR)
                 if "blur_mask" in targets and targets["blur_mask"] is not None:
                     targets["blur_mask"] = _prepare_mask_exact(targets["blur_mask"], out_size=256)
@@ -1169,14 +1528,14 @@ def generate_cctv_pair(
         else:
             gt_256_u8, observed_256_bool = _prepare_crop_exact(gt_native, out_size=256)
             gt_512_out, _ = _prepare_crop_exact(gt_native, out_size=512)
-            deg_native, targets = _apply_regime(gt_native, chosen_regime, rng, calibration=calibration)
+            deg_native, targets = _apply_regime(gt_native, chosen_regime, rng, calibration=calibration, apply_bspline_precond=apply_bspline_precond)
             inp_256_u8, _ = _prepare_crop_exact(deg_native, out_size=256)
     else:
         gt_512_out = base_512.copy()
         gt_256_u8 = _resize_pil_lanczos(base_512, (256, 256)) if use_lanczos_gt else _resize_pil_bilinear(base_512, (256, 256))
         observed_256_bool = np.ones((256, 256), dtype=bool)
         landmarks_256 = (FFHQ_CANONICAL_5PT_NORM * 256.0).astype(np.float32)
-        inp_256_u8, targets = _apply_regime(gt_256_u8, chosen_regime, rng, calibration=calibration)
+        inp_256_u8, targets = _apply_regime(gt_256_u8, chosen_regime, rng, calibration=calibration, apply_bspline_precond=apply_bspline_precond)
         if calibration == "v34":
             if is_pure_blur:
                 targets["x_struct_clean_256"] = inp_256_u8.copy()

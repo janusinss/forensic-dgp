@@ -1488,6 +1488,11 @@ V34_HARD_NEG_REGIMES: Tuple[str, ...] = (
     "daylight_sensor_noise",
 )
 
+PIXELATION_REGIMES: Tuple[str, ...] = (
+    "pixelation_mosaic_bspline",
+    "compound_jpeg_mosaic_bspline",
+)
+
 
 def _tv_4x4(params_4x4: Optional[torch.Tensor], ref_tensor: torch.Tensor) -> torch.Tensor:
     if params_4x4 is None:
@@ -1618,6 +1623,8 @@ class V34Stage1Loss(nn.Module):
         deg_targets: Optional[Union[torch.Tensor, Dict[str, torch.Tensor]]] = None,
         regimes: Optional[Sequence[str]] = None,
         is_nn_pixelated: Optional[torch.Tensor] = None,
+        pixelation_periods: Optional[torch.Tensor] = None,
+        is_pixelation_regime: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         x_pre = outputs["x_pre_256"]
         with torch.amp.autocast(device_type=x_pre.device.type, enabled=False):
@@ -1713,6 +1720,8 @@ class V34Stage2Loss(nn.Module):
         w_clear_l1: float = 2.00,
         w_w_reg: float = 0.25,
         w_margin: float = 0.06,
+        w_block_cons: float = 0.0,
+        w_anti_ring: float = 0.0,
         charb_eps: float = 1e-3,
     ):
         super().__init__()
@@ -1728,6 +1737,8 @@ class V34Stage2Loss(nn.Module):
         self.w_clear_l1 = float(w_clear_l1)
         self.w_w_reg = float(w_w_reg)
         self.w_margin = float(w_margin)
+        self.w_block_cons = float(w_block_cons)
+        self.w_anti_ring = float(w_anti_ring)
         self.charb_eps = float(charb_eps)
         self.stage1_helper = Stage1Loss(label_smoothing=0.05)
 
@@ -1765,6 +1776,8 @@ class V34Stage2Loss(nn.Module):
         deg_targets: Optional[Union[torch.Tensor, Dict[str, torch.Tensor]]] = None,
         regimes: Optional[Sequence[str]] = None,
         is_nn_pixelated: Optional[torch.Tensor] = None,
+        pixelation_periods: Optional[torch.Tensor] = None,
+        is_pixelation_regime: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         y_256 = outputs["y_256"]
         with torch.amp.autocast(device_type=y_256.device.type, enabled=False):
@@ -1851,6 +1864,65 @@ class V34Stage2Loss(nn.Module):
             else:
                 l_w_reg = y_f.new_tensor(0.0)
 
+            # Opt-in V3.4.1 pixelation-masked losses (strictly FP32, exact 0.0 when disabled or no pix samples)
+            l_block_cons = y_f.new_tensor(0.0)
+            l_anti_ring = y_f.new_tensor(0.0)
+            if self.w_block_cons > 0.0 or self.w_anti_ring > 0.0:
+                bsz = y_f.shape[0]
+                pix_mask = torch.zeros(bsz, device=y_f.device, dtype=torch.bool)
+                if is_pixelation_regime is not None:
+                    pm = is_pixelation_regime.bool().reshape(-1).to(device=y_f.device)
+                    if pm.shape[0] == bsz:
+                        pix_mask = pix_mask | pm
+                if is_nn_pixelated is not None:
+                    nm = is_nn_pixelated.bool().reshape(-1).to(device=y_f.device)
+                    if nm.shape[0] == bsz:
+                        pix_mask = pix_mask | nm
+                if regimes is not None:
+                    rm = torch.tensor(
+                        [str(r) in PIXELATION_REGIMES for r in regimes],
+                        device=y_f.device,
+                        dtype=torch.bool,
+                    )
+                    if rm.shape[0] == bsz:
+                        pix_mask = pix_mask | rm
+
+                if pix_mask.any():
+                    if self.w_block_cons > 0.0:
+                        bc_terms: List[torch.Tensor] = []
+                        active_idx = torch.nonzero(pix_mask, as_tuple=False).reshape(-1).tolist()
+                        per_vec = (
+                            pixelation_periods.float().reshape(-1).to(device=y_f.device)
+                            if pixelation_periods is not None
+                            else None
+                        )
+                        for idx_i in active_idx:
+                            if per_vec is not None and idx_i < per_vec.shape[0] and float(per_vec[idx_i].item()) > 0.0:
+                                k = int(max(3, min(16, round(float(per_vec[idx_i].item())))))
+                                scales = (k, min(16, k * 2)) if k <= 8 else (k,)
+                            else:
+                                scales = (4, 8)
+                            sample_losses: List[torch.Tensor] = []
+                            for ks in scales:
+                                yp = F.avg_pool2d(y_f[idx_i : idx_i + 1], kernel_size=ks, stride=ks)
+                                gp = F.avg_pool2d(gt_f[idx_i : idx_i + 1], kernel_size=ks, stride=ks)
+                                mp = F.avg_pool2d(m256[idx_i : idx_i + 1], kernel_size=ks, stride=ks)
+                                sample_losses.append(masked_charbonnier(yp, gp, mp, eps=self.charb_eps))
+                            bc_terms.append(torch.stack(sample_losses).mean())
+                        l_block_cons = torch.stack(bc_terms).mean()
+
+                    if self.w_anti_ring > 0.0:
+                        rgb_w = y_f.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
+                        lum_y = (y_f[pix_mask] * rgb_w).sum(dim=1, keepdim=True)
+                        lum_g = (gt_f[pix_mask] * rgb_w).sum(dim=1, keepdim=True)
+                        lap_k = y_f.new_tensor(
+                            [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]]
+                        ).view(1, 1, 3, 3)
+                        lap_y = F.conv2d(F.pad(lum_y, (1, 1, 1, 1), mode="reflect"), lap_k)
+                        lap_g = F.conv2d(F.pad(lum_g, (1, 1, 1, 1), mode="reflect"), lap_k)
+                        overshoot = F.relu(lap_y.abs() - lap_g.abs() - 0.02)
+                        l_anti_ring = masked_mean(overshoot, m256[pix_mask])
+
             total = (
                 self.w_lpips * l_lpips
                 + self.w_vgg_gram * l_vgg_gram
@@ -1863,6 +1935,8 @@ class V34Stage2Loss(nn.Module):
                 + self.w_clean_bce * l_clean_bce
                 + self.w_clear_l1 * l_clear_l1
                 + self.w_w_reg * l_w_reg
+                + self.w_block_cons * l_block_cons
+                + self.w_anti_ring * l_anti_ring
             )
             metrics = {
                 "loss_total": float(total.detach().item()),
@@ -1877,5 +1951,7 @@ class V34Stage2Loss(nn.Module):
                 "l_clean_bce": float(l_clean_bce.detach().item()),
                 "l_clear_l1": float(l_clear_l1.detach().item()),
                 "l_w_reg": float(l_w_reg.detach().item()),
+                "l_block_cons": float(l_block_cons.detach().item()),
+                "l_anti_ring": float(l_anti_ring.detach().item()),
             }
             return total, metrics

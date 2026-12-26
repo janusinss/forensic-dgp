@@ -399,12 +399,21 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                          for p in params),
                  "Exact 859 frozen CPU FP32 parameters with requires_grad=False required.")
 
-        def restore_canvas(self, canvas, observed=None, *, verify_weights: bool = True):
+        def restore_canvas(
+            self,
+            canvas,
+            observed=None,
+            *,
+            verify_weights: bool = True,
+            auto_pixelation: bool = False,
+            clean_control: bool | None = None,
+        ):
             """Run one frozen Pre-Conditioned CodeFormer V3.4 restoration on a 256x256 RGB8 canvas.
 
-            Defaults to ``verify_weights=True`` (full canonical SHA-256 pre/post-forward). Verified
-            single-shot callers that just executed ``load_frozen_cpu_restorer()`` may explicitly
-            opt out via ``verify_weights=False`` to run fast structural invariants only.
+            Defaults to ``verify_weights=True`` (full canonical SHA-256 pre/post-forward) and
+            ``auto_pixelation=False`` (100% bit-exact stock V3.4). Verified single-shot callers
+            that just executed ``load_frozen_cpu_restorer()`` may explicitly opt out via
+            ``verify_weights=False`` to run fast structural invariants only.
             """
             need(not torch.is_grad_enabled() and not torch.is_inference_mode_enabled(),
                  "Use torch.no_grad; gradient/inference_mode runtime refused.")
@@ -423,8 +432,56 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                     self.validate_invariants()
                 else:
                     self._validate_fast_invariants()
+
+                if auto_pixelation and clean_control is True:
+                    result_f32 = canvas.astype(np.float32) / np.float32(255.0)
+                    need(result_f32.shape == (256, 256, 3) and result_f32.dtype == np.float32
+                         and np.isfinite(result_f32).all()
+                         and 0.0 <= float(result_f32.min()) <= float(result_f32.max()) <= 1.0,
+                         "Invalid V3.4 output schema.")
+                    self.last_forward_sites = SITES
+                    self.last_base_calls = 0
+                    self.last_telemetry = {
+                        "arch_variant": "v34",
+                        "v34_state_sha": V34_STATE,
+                        "pixelation_grid_period_px": None,
+                        "pixelation_grid_confidence": 0.0,
+                        "pixelation_prefilter": "clean_noop",
+                        "pixelation_ddnm_sigma": 0.0,
+                    }
+                    if verify_weights:
+                        self.validate_invariants()
+                    else:
+                        self._validate_fast_invariants()
+                    return result_f32
+
+                pix_period_px = None
+                pix_confidence = 0.0
+                pix_prefilter = "none"
+                pix_ddnm_sigma = 0.0
+                grid_info = None
+                jpeg_detected = False
+                prep_canvas = canvas
+
+                if auto_pixelation:
+                    grid_info = estimate_pixelation_grid(canvas, observed=obs_np)
+                    pix_confidence = float(grid_info["confidence"])
+                    if grid_info["suspected"]:
+                        pix_period_px = float(grid_info["period_eff"]) if grid_info["period_eff"] > 0.0 else None
+                        if grid_info["high_confidence"]:
+                            jpeg_info = detect_pixelation_jpeg_blockiness(canvas, grid_info)
+                            jpeg_detected = bool(jpeg_info["jpeg_detected"])
+                        prep_canvas, prep_meta = prepare_pixelation_bspline(
+                            canvas,
+                            pixelation_detected=True,
+                            clean_control=False,
+                            grid_params=grid_info,
+                            jpeg_detected=jpeg_detected,
+                        )
+                        pix_prefilter = str(prep_meta["prefilter"])
+
                 with torch.autocast(device_type="cpu", enabled=False):
-                    inp_t = torch.from_numpy(canvas.transpose(2, 0, 1).copy()).to(dtype=torch.float32)[None] / 255.0
+                    inp_t = torch.from_numpy(prep_canvas.transpose(2, 0, 1).copy()).to(dtype=torch.float32)[None] / 255.0
                     obs_t = torch.from_numpy(obs_np.astype(np.float32))[None, None]
                     out = self.v34(inp_t, obs_t)
                     v34_raw = out["y_256"][0].detach().cpu().numpy().transpose(1, 2, 0).astype(np.float32, copy=True)
@@ -441,15 +498,59 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                         "alpha_clean": float(out["alpha_clean"].detach().cpu().item()),
                         "v34_state_sha": V34_STATE,
                     }
+
                 need(v34_raw.shape == (256, 256, 3) and v34_raw.dtype == np.float32
                      and np.isfinite(v34_raw).all() and 0.0 <= float(v34_raw.min()) <= float(v34_raw.max()) <= 1.0,
                      "Invalid V3.4 output schema.")
+
+                result_f32 = v34_raw
+                if auto_pixelation and grid_info is not None:
+                    if grid_info["suspected"] and grid_info["high_confidence"]:
+                        result_f32, pix_ddnm_sigma = apply_adaptive_ddnm_projection(
+                            v34_raw,
+                            canvas,
+                            grid_info,
+                            sigma=None,
+                            jpeg_detected=jpeg_detected,
+                            bilateral_guard=True,
+                        )
+                        if not obs_np.all():
+                            result_f32 = result_f32.copy()
+                            result_f32[~obs_np] = canvas[~obs_np].astype(np.float32) / np.float32(255.0)
+                    elif grid_info["suspected"]:
+                        pix_ddnm_sigma = 0.0
+                        if not obs_np.all():
+                            result_f32 = result_f32.copy()
+                            result_f32[~obs_np] = canvas[~obs_np].astype(np.float32) / np.float32(255.0)
+                    elif clean_control is None:
+                        deg_preds = out.get("deg_preds") or {}
+                        p_clean_val = float(out["p_clean"].detach().cpu().item()) if "p_clean" in out else 0.0
+                        max_deg_val = max(
+                            float(deg_preds[k].detach().cpu().item())
+                            for k in ("exposure", "blur", "noise", "codec_lr")
+                            if k in deg_preds
+                        ) if deg_preds else 1.0
+                        if p_clean_val >= 0.82 and max_deg_val <= 0.20:
+                            result_f32 = canvas.astype(np.float32) / np.float32(255.0)
+                            pix_prefilter = "clean_noop"
+                            pix_ddnm_sigma = 0.0
+
+                need(result_f32.shape == (256, 256, 3) and result_f32.dtype == np.float32
+                     and np.isfinite(result_f32).all()
+                     and 0.0 <= float(result_f32.min()) <= float(result_f32.max()) <= 1.0,
+                     "Invalid V3.4 output schema.")
+
+                telemetry["pixelation_grid_period_px"] = pix_period_px
+                telemetry["pixelation_grid_confidence"] = pix_confidence
+                telemetry["pixelation_prefilter"] = pix_prefilter
+                telemetry["pixelation_ddnm_sigma"] = float(pix_ddnm_sigma)
+
                 self.last_forward_sites, self.last_base_calls, self.last_telemetry = SITES, 1, telemetry
                 if verify_weights:
                     self.validate_invariants()
                 else:
                     self._validate_fast_invariants()
-                return v34_raw
+                return result_f32
             finally:
                 self._forward_lock.release()
 
@@ -581,3 +682,702 @@ def delivered_views(raw, canvas, observed, *, rounding="floor"):
         pixels = np.floor(raw * np.float32(255)).astype(np.uint8)
     pixels[~observed] = canvas[~observed]
     return raw, pixels
+
+
+# ---------------------------------------------------------------------------
+# Promoted Pixelation B-Spline + Adaptive DDNM v2 Config (Phase 2 Winner)
+# ---------------------------------------------------------------------------
+
+PIXELATION_PROMOTED_CONFIG = {
+    "winner_arm": "v2g_f090_m080_c080_bilat_uf",
+    "sigma_fine_le_5": 0.90,
+    "sigma_medium_5_to_9": 0.80,
+    "sigma_coarse_gt_9": 0.80,
+    "sigma_jpeg_mult": 0.75,
+    "jpeg_prefilter_mode": "blend_50",
+    "jpeg_prefilter_gauss_ratio": 0.35,
+    "bilateral_min_period": 10.0,
+    "bilateral_diameter": 7,
+    "bilateral_sigma_color": 14.0 / 255.0,
+    "bilateral_sigma_space_ratio": 0.28,
+}
+
+_JPEG_CORE_STD_THRESH = 0.45
+_JPEG_CORE_NONFLAT_FRAC_THRESH = 0.15
+_JPEG_CORE_STD_DCT_CORROBORATE_THRESH = 0.25
+_JPEG_DCT8_RATIO_THRESH = 1.18
+
+
+def _grid_cell_edges(length: int, period: float, phi: float) -> tuple[float, int]:
+    """Return (origin_offset_<=0, num_cells) so cell j spans [origin + j*P, origin + (j+1)*P)."""
+    need(period > 0.0, f"Period must be positive, got {period}.")
+    phi_mod = float(phi % period)
+    origin = phi_mod - math.ceil(phi_mod / period) * period
+    if origin <= -period + 1e-9:
+        origin = 0.0
+    n_cells = int(math.ceil((length - origin) / period))
+    return float(origin), max(1, n_cells)
+
+
+def _cell_partition_arrays(length: int, period: float, phi: float):
+    """Return (starts, lengths) intp arrays covering [0, length) aligned to (period, phi)."""
+    import numpy as np
+
+    origin, n_cells = _grid_cell_edges(length, period, phi)
+    slices: list[tuple[int, int]] = []
+    prev_end = 0
+    for j in range(n_cells):
+        raw_end = int(round(origin + (j + 1) * period))
+        end = min(length, max(prev_end, raw_end))
+        if j == n_cells - 1:
+            end = length
+        if end > prev_end:
+            slices.append((prev_end, end))
+            prev_end = end
+    if prev_end < length:
+        if slices:
+            lo, _ = slices[-1]
+            slices[-1] = (lo, length)
+        else:
+            slices.append((0, length))
+    starts = np.fromiter((s[0] for s in slices), dtype=np.intp, count=len(slices))
+    lens = np.fromiter((s[1] - s[0] for s in slices), dtype=np.intp, count=len(slices))
+    return starts, lens
+
+
+def _extract_grid_params(grid_params) -> tuple[float, float, float, float, bool]:
+    """Extract (period_x, period_y, phi_x, phi_y, high_confidence) accepting promoted or v1/v2 keys."""
+    if not isinstance(grid_params, dict):
+        return 0.0, 0.0, 0.0, 0.0, False
+    px_raw = grid_params.get("period_x")
+    if px_raw is None:
+        px_raw = grid_params.get("P_x", 0.0)
+    py_raw = grid_params.get("period_y")
+    if py_raw is None:
+        py_raw = grid_params.get("P_y", 0.0)
+    px = float(px_raw or 0.0)
+    py = float(py_raw or 0.0)
+    phi_x = float(grid_params.get("phi_x", 0.0) or 0.0)
+    phi_y = float(grid_params.get("phi_y", 0.0) or 0.0)
+    high_conf = bool(grid_params.get("high_confidence", False))
+    return px, py, phi_x, phi_y, high_conf
+
+
+def _score_axis_period_phase(
+    profile,
+    period: float,
+    baseline: float,
+    phase_step: float = 0.25,
+    phase_center: float | None = None,
+    phase_half_width: float | None = None,
+) -> tuple[float, float, float]:
+    """Return (score, best_boundary_idx, contrast_ratio) for a 1D gradient profile."""
+    import numpy as np
+
+    n = profile.size
+    if period < 2.2 or n < max(12, int(math.ceil(period * 3))):
+        return 0.0, 0.0, 1.0
+    n_steps = int(n / period)
+    if n_steps < 3:
+        return 0.0, 0.0, 1.0
+    max_idx = n - 1
+    if phase_center is not None and phase_half_width is not None:
+        phases = np.arange(
+            phase_center - phase_half_width,
+            phase_center + phase_half_width + 1e-9,
+            phase_step,
+            dtype=np.float64,
+        ) % period
+    else:
+        phases = np.arange(0.0, period, phase_step, dtype=np.float64)
+    if phases.size == 0:
+        return 0.0, 0.0, 1.0
+
+    k = np.arange(n_steps, dtype=np.float64)[None, :]
+    b_pos = phases[:, None] + period * k
+    valid = b_pos[:, -1] <= max_idx
+    if not np.any(valid):
+        n_steps -= 1
+        if n_steps < 3:
+            return 0.0, 0.0, 1.0
+        k = np.arange(n_steps, dtype=np.float64)[None, :]
+        b_pos = phases[:, None] + period * k
+        valid = b_pos[:, -1] <= max_idx
+    if not np.any(valid):
+        return 0.0, 0.0, 1.0
+    phases = phases[valid]
+    b_pos = b_pos[valid]
+
+    def _interp(pos):
+        pos_c = np.clip(pos, 0.0, float(max_idx))
+        i0 = pos_c.astype(np.intp)
+        frac = pos_c - i0
+        i1 = np.minimum(i0 + 1, max_idx)
+        return profile[i0] + frac * (profile[i1] - profile[i0])
+
+    def _robust_row_mean(vals):
+        if vals.shape[1] >= 10:
+            s = np.sort(vals, axis=1)
+            trim = max(1, vals.shape[1] // 10)
+            return s[:, trim:-trim].mean(axis=1)
+        return np.median(vals, axis=1)
+
+    e_val = _robust_row_mean(_interp(b_pos))
+    m_pos = (b_pos[:, 1:] + b_pos[:, :-1]) * 0.5
+    m_val = _robust_row_mean(_interp(m_pos))
+    if period >= 4.0 and b_pos.shape[1] >= 2:
+        q1 = _robust_row_mean(_interp(b_pos[:, :-1] + 0.25 * period))
+        q3 = _robust_row_mean(_interp(b_pos[:, :-1] + 0.75 * period))
+        int_val = np.maximum(m_val, 0.5 * (q1 + q3))
+    else:
+        int_val = m_val
+
+    strength = e_val / baseline
+    contrast = 1.0 + (e_val - int_val) / baseline
+    scores = np.minimum(strength, contrast)
+    best_i = int(np.argmax(scores))
+    best_score = float(scores[best_i])
+    best_b = float(phases[best_i] % period)
+    contrast_ratio = float(e_val[best_i] / max(float(int_val[best_i]), 1e-4))
+    return best_score, best_b, contrast_ratio
+
+
+def _estimate_axis_grid(profile) -> dict:
+    """Estimate fundamental period, boundary phase, score, and contrast ratio along one axis."""
+    import numpy as np
+
+    count = profile.size
+    mean_val = float(profile.mean())
+    if count < 16 or mean_val < 0.25:
+        return {"period": 0.0, "phi": 0.0, "score": 0.0, "contrast_ratio": 1.0}
+    baseline = max(0.35, mean_val)
+    prof64 = profile.astype(np.float64, copy=False)
+
+    fft_size = min(4096, max(512, 16 * count))
+    win = np.hanning(count)
+    spec = np.abs(np.fft.rfft((prof64 - mean_val) * win, n=fft_size))
+    peaks = np.flatnonzero((spec[1:-1] > spec[:-2]) & (spec[1:-1] >= spec[2:])) + 1
+    max_period = min(32.0, count / 4.0)
+    peaks = peaks[(peaks >= fft_size / max_period) & (peaks <= fft_size / 2.5)]
+    cand_periods: list[float] = []
+    if peaks.size:
+        top_peaks = peaks[np.argsort(spec[peaks])[::-1][:16]]
+        for pk in top_peaks:
+            for df in (-0.5, 0.0, 0.5):
+                freq = float(pk) + df
+                if freq > 0:
+                    p = fft_size / freq
+                    if 2.5 <= p <= max_period:
+                        cand_periods.append(p)
+    for p_int in range(3, min(25, count // 5) + 1):
+        cand_periods.append(float(p_int))
+    for p_half in (3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5):
+        if p_half <= max_period:
+            cand_periods.append(p_half)
+
+    cand_periods.sort()
+    dedup: list[float] = []
+    for p in cand_periods:
+        if not dedup or p - dedup[-1] >= 0.08:
+            dedup.append(p)
+
+    scored: list[tuple[float, float, float, float]] = []
+    for p in dedup:
+        step = 0.25 if p >= 5.0 else 0.15
+        sc, b, cr = _score_axis_period_phase(prof64, p, baseline, phase_step=step)
+        scored.append((sc, p, b, cr))
+    if not scored:
+        return {"period": 0.0, "phi": 0.0, "score": 0.0, "contrast_ratio": 1.0}
+
+    best_sc, best_p, best_b, best_cr = max(scored, key=lambda t: t[0])
+    fundamental = [t for t in scored if t[0] >= max(1.75, best_sc * 0.72)]
+    for mult in (2, 3, 4):
+        sub_p = best_p / mult
+        if sub_p >= 2.5:
+            sc_s, b_s, cr_s = _score_axis_period_phase(prof64, sub_p, baseline, phase_step=0.1)
+            if sc_s >= max(1.75, best_sc * 0.72):
+                fundamental.append((sc_s, sub_p, b_s, cr_s))
+    if fundamental:
+        fundamental.sort(key=lambda t: (round(t[1] * 2.0) / 2.0, -t[0]))
+        chosen_p = fundamental[0][1]
+        near = [t for t in fundamental if abs(t[1] - chosen_p) <= 0.35]
+        best_sc, best_p, best_b, best_cr = max(near, key=lambda t: t[0])
+
+    fine_ps = np.arange(max(2.5, best_p - 0.30), min(max_period, best_p + 0.30) + 1e-9, 0.025)
+    refined = (best_sc, best_p, best_b, best_cr)
+    for fp in fine_ps:
+        sc_f, b_f, cr_f = _score_axis_period_phase(
+            prof64, float(fp), baseline, phase_step=0.05, phase_center=best_b, phase_half_width=0.60,
+        )
+        if sc_f > refined[0]:
+            refined = (sc_f, float(fp), b_f, cr_f)
+
+    nearest_int = round(refined[1])
+    if abs(refined[1] - nearest_int) <= 0.12 and nearest_int >= 3:
+        sc_i, b_i, cr_i = _score_axis_period_phase(
+            prof64, float(nearest_int), baseline, phase_step=0.05, phase_center=refined[2], phase_half_width=0.60,
+        )
+        if sc_i >= refined[0] * 0.985:
+            nearest_b = round(b_i) % nearest_int
+            sc_ib, _, cr_ib = _score_axis_period_phase(
+                prof64, float(nearest_int), baseline, phase_step=0.05, phase_center=float(nearest_b), phase_half_width=0.0,
+            )
+            if abs(b_i - round(b_i)) <= 0.25 and sc_ib >= sc_i * 0.98:
+                refined = (sc_ib, float(nearest_int), float(nearest_b), cr_ib)
+            else:
+                refined = (sc_i, float(nearest_int), b_i, cr_i)
+
+    r_sc, r_p, r_b, r_cr = refined
+    return {
+        "period": round(float(r_p), 4),
+        "phi": round(float((r_b + 1.0) % r_p), 4),
+        "score": round(float(r_sc), 4),
+        "contrast_ratio": round(float(r_cr), 4),
+    }
+
+
+def _cell_average_project_fast(img, grid_params):
+    """Vectorized separable np.add.reduceat cell-average projection A(img) in float32 [0, 1]."""
+    import numpy as np
+
+    arr = np.asarray(img)
+    if arr.dtype == np.uint8:
+        arr_f = arr.astype(np.float32) / np.float32(255.0)
+    else:
+        arr_f = arr.astype(np.float32, copy=False)
+        need(bool(np.isfinite(arr_f).all()), "Non-finite values in image array.")
+    need(arr_f.ndim == 3 and arr_f.shape[2] == 3, f"Expected (H, W, 3) array, got {arr_f.shape}.")
+    h, w = arr_f.shape[:2]
+    px, py, phi_x, phi_y, _ = _extract_grid_params(grid_params)
+    if px < 1.5 or py < 1.5:
+        return arr_f.copy()
+    y_starts, y_lens = _cell_partition_arrays(h, py, phi_y)
+    x_starts, x_lens = _cell_partition_arrays(w, px, phi_x)
+    arr64 = arr_f.astype(np.float64, copy=False)
+    sum_yx = np.add.reduceat(np.add.reduceat(arr64, y_starts, axis=0), x_starts, axis=1)
+    area = (y_lens[:, None] * x_lens[None, :]).astype(np.float64)[..., None]
+    cell_means = (sum_yx / area).astype(np.float32)
+    return np.repeat(np.repeat(cell_means, y_lens, axis=0), x_lens, axis=1)
+
+
+def estimate_pixelation_grid(rgb, *, observed=None):
+    """Blind two-axis mosaic grid estimator gated by automatic_preparation.pixelation_signal."""
+    import numpy as np
+    from .automatic_preparation import pixelation_signal
+
+    arr = np.asarray(rgb)
+    need(arr.ndim == 3 and arr.shape[2] == 3, f"Expected (H, W, 3) RGB image, got {arr.shape}.")
+    arr_u8 = arr if arr.dtype == np.uint8 else np.clip(np.rint(arr.astype(np.float32) * 255.0), 0, 255).astype(np.uint8)
+    h, w = arr_u8.shape[:2]
+
+    off_y, off_x = 0, 0
+    sub_u8 = arr_u8
+    if observed is not None:
+        obs_b = np.asarray(observed, dtype=bool)
+        if obs_b.shape == (h, w) and not bool(obs_b.all()):
+            yy, xx = np.nonzero(obs_b)
+            if yy.size == 0:
+                return {
+                    "period_x": 0.0,
+                    "period_y": 0.0,
+                    "period_eff": 0.0,
+                    "phi_x": 0.0,
+                    "phi_y": 0.0,
+                    "confidence": 0.0,
+                    "high_confidence": False,
+                    "suspected": False,
+                }
+            off_y, y1 = int(yy.min()), int(yy.max()) + 1
+            off_x, x1 = int(xx.min()), int(xx.max()) + 1
+            sub_u8 = arr_u8[off_y:y1, off_x:x1]
+
+    sh, sw = sub_u8.shape[:2]
+    empty = {
+        "period_x": 0.0,
+        "period_y": 0.0,
+        "period_eff": 0.0,
+        "phi_x": 0.0,
+        "phi_y": 0.0,
+        "confidence": 0.0,
+        "high_confidence": False,
+        "suspected": False,
+    }
+    if min(sh, sw) < 24:
+        return empty
+
+    sig = pixelation_signal(sub_u8, (0, 0, sw, sh))
+    sig_susp = bool(sig.get("suspected", False))
+
+    sub_f = sub_u8.astype(np.float32)
+    gray = (
+        sub_f[..., 0] * np.float32(0.299)
+        + sub_f[..., 1] * np.float32(0.587)
+        + sub_f[..., 2] * np.float32(0.114)
+    )
+    if float(gray.std()) < 5.0:
+        return empty
+
+    prof_y = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+    prof_x = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+    ay = _estimate_axis_grid(prof_y)
+    ax = _estimate_axis_grid(prof_x)
+    px, py = ax["period"], ay["period"]
+    sx, sy = ax["score"], ay["score"]
+
+    if px >= 2.5 and py >= 2.5 and max(px, py) > 1.7 * min(px, py):
+        ratio = max(px, py) / min(px, py)
+        m_int = round(ratio)
+        if m_int in (2, 3, 4) and abs(ratio - m_int) <= 0.08:
+            if px > py:
+                sub_p = py
+                sc_s, b_s, cr_s = _score_axis_period_phase(
+                    prof_x.astype(np.float64, copy=False), sub_p, max(0.35, float(prof_x.mean())), phase_step=0.05
+                )
+                if sc_s >= max(1.75, sx * 0.65):
+                    px, sx = float(sub_p), float(sc_s)
+                    ax = {"period": px, "phi": float((b_s + 1.0) % sub_p), "score": sx, "contrast_ratio": float(cr_s)}
+            else:
+                sub_p = px
+                sc_s, b_s, cr_s = _score_axis_period_phase(
+                    prof_y.astype(np.float64, copy=False), sub_p, max(0.35, float(prof_y.mean())), phase_step=0.05
+                )
+                if sc_s >= max(1.75, sy * 0.65):
+                    py, sy = float(sub_p), float(sc_s)
+                    ay = {"period": py, "phi": float((b_s + 1.0) % sub_p), "score": sy, "contrast_ratio": float(cr_s)}
+
+    conf = min(sx, sy)
+    raw_high_conf = (
+        conf >= 1.65
+        and 2.5 <= px <= 32.0
+        and 2.5 <= py <= 32.0
+        and max(px, py) <= 1.8 * min(px, py)
+    )
+    if raw_high_conf and conf < 2.2 and min(ax["contrast_ratio"], ay["contrast_ratio"]) < 1.30:
+        raw_high_conf = False
+
+    phi_x = float((ax["phi"] + off_x) % px) if px > 0.0 else 0.0
+    phi_y = float((ay["phi"] + off_y) % py) if py > 0.0 else 0.0
+    period_eff = round(0.5 * (px + py), 4) if (px > 0.0 and py > 0.0) else round(float(sig.get("period_native") or 0.0), 4)
+
+    return {
+        "period_x": round(float(px), 4),
+        "period_y": round(float(py), 4),
+        "period_eff": float(period_eff),
+        "phi_x": round(phi_x, 4),
+        "phi_y": round(phi_y, 4),
+        "confidence": round(float(conf), 4),
+        "high_confidence": bool(sig_susp and raw_high_conf),
+        "suspected": bool(sig_susp),
+    }
+
+
+def detect_pixelation_jpeg_blockiness(rgb, grid_params):
+    """Blind detector for JPEG quantization ripples inside mosaicked cell cores."""
+    import numpy as np
+
+    px, py, phi_x, phi_y, high_conf = _extract_grid_params(grid_params)
+    if not high_conf or px < 2.5 or py < 2.5:
+        return {
+            "jpeg_detected": False,
+            "core_std": 0.0,
+            "core_nonflat_frac": 0.0,
+            "dct8_ratio": 1.0,
+        }
+
+    arr = np.asarray(rgb)
+    need(arr.ndim == 3 and arr.shape[2] == 3, f"Expected (H, W, 3) RGB image, got {arr.shape}.")
+    arr_u8 = arr if arr.dtype == np.uint8 else np.clip(np.rint(arr.astype(np.float32) * 255.0), 0, 255).astype(np.uint8)
+    arr_f = arr_u8.astype(np.float64)
+    h, w = arr_f.shape[:2]
+    p_mean = 0.5 * (px + py)
+
+    y_ch = 0.299 * arr_f[..., 0] + 0.587 * arr_f[..., 1] + 0.114 * arr_f[..., 2]
+    dct8_used = abs(p_mean - 8.0) > 1.0
+    dct8_ratio = 1.0
+    if dct8_used and h >= 24 and w >= 24:
+        dy = np.abs(np.diff(y_ch, axis=0)).mean(axis=1)
+        dx = np.abs(np.diff(y_ch, axis=1)).mean(axis=0)
+        idx_y8 = np.arange(7, h - 1, 8)
+        idx_x8 = np.arange(7, w - 1, 8)
+        mask_y = np.ones(h - 1, dtype=bool)
+        mask_y[idx_y8] = False
+        mask_x = np.ones(w - 1, dtype=bool)
+        mask_x[idx_x8] = False
+        ry = float(dy[idx_y8].mean() / max(float(dy[mask_y].mean()), 0.5))
+        rx = float(dx[idx_x8].mean() / max(float(dx[mask_x].mean()), 0.5))
+        dct8_ratio = 0.5 * (ry + rx)
+
+    y_starts, y_lens = _cell_partition_arrays(h, py, phi_y)
+    x_starts, x_lens = _cell_partition_arrays(w, px, phi_x)
+
+    def _eroded_keep(length: int, starts, lens):
+        keep = np.ones(length, dtype=bool)
+        for j in range(starts.size):
+            ln = int(lens[j])
+            if ln >= 4:
+                s0 = int(starts[j])
+                keep[s0] = False
+                keep[s0 + ln - 1] = False
+        return keep
+
+    y_keep = _eroded_keep(h, y_starts, y_lens)
+    x_keep = _eroded_keep(w, x_starts, x_lens)
+    y_cell = np.repeat(np.arange(y_starts.size, dtype=np.intp), y_lens)[y_keep]
+    x_cell = np.repeat(np.arange(x_starts.size, dtype=np.intp), x_lens)[x_keep]
+    if y_cell.size == 0 or x_cell.size == 0:
+        return {
+            "jpeg_detected": False,
+            "core_std": 0.0,
+            "core_nonflat_frac": 0.0,
+            "dct8_ratio": round(float(dct8_ratio), 4),
+        }
+
+    _, y_grp_starts, y_grp_counts = np.unique(y_cell, return_index=True, return_counts=True)
+    _, x_grp_starts, x_grp_counts = np.unique(x_cell, return_index=True, return_counts=True)
+    counts_2d = (y_grp_counts[:, None] * x_grp_counts[None, :]).astype(np.float64)
+    valid_cells = counts_2d >= 2.0
+    if not np.any(valid_cells):
+        return {
+            "jpeg_detected": False,
+            "core_std": 0.0,
+            "core_nonflat_frac": 0.0,
+            "dct8_ratio": round(float(dct8_ratio), 4),
+        }
+
+    sub_idx = np.ix_(y_keep, x_keep)
+
+    def _cell_std(chan):
+        sub = chan[sub_idx]
+        s1 = np.add.reduceat(np.add.reduceat(sub, y_grp_starts, axis=0), x_grp_starts, axis=1)
+        s2 = np.add.reduceat(np.add.reduceat(sub * sub, y_grp_starts, axis=0), x_grp_starts, axis=1)
+        mu = s1 / np.maximum(counts_2d, 1.0)
+        var = np.maximum(0.0, (s2 / np.maximum(counts_2d, 1.0)) - mu * mu)
+        return np.sqrt(var)
+
+    cell_std = (_cell_std(arr_f[..., 0]) + _cell_std(arr_f[..., 1]) + _cell_std(arr_f[..., 2])) / 3.0
+    vals_std = cell_std[valid_cells]
+    core_std = float(vals_std.mean())
+    core_nonflat_frac = float(np.mean(vals_std > 0.25))
+
+    primary_hit = core_std >= _JPEG_CORE_STD_THRESH and core_nonflat_frac >= _JPEG_CORE_NONFLAT_FRAC_THRESH
+    corroborated_hit = (
+        dct8_used
+        and dct8_ratio >= _JPEG_DCT8_RATIO_THRESH
+        and core_std >= _JPEG_CORE_STD_DCT_CORROBORATE_THRESH
+    )
+    return {
+        "jpeg_detected": bool(primary_hit or corroborated_hit),
+        "core_std": round(core_std, 4),
+        "core_nonflat_frac": round(core_nonflat_frac, 4),
+        "dct8_ratio": round(float(dct8_ratio), 4),
+    }
+
+
+def compute_adaptive_pixelation_sigma(period_px: float, *, jpeg_detected: bool = False) -> float:
+    """Return promoted period-adaptive DDNM sigma (v2g_f090_m080_c080_bilat_uf)."""
+    p = float(period_px)
+    need(math.isfinite(p) and p >= 0.0, f"period_px must be finite and >= 0, got {period_px}.")
+    if p <= 5.0:
+        sig = float(PIXELATION_PROMOTED_CONFIG["sigma_fine_le_5"])
+    elif p <= 9.0:
+        sig = float(PIXELATION_PROMOTED_CONFIG["sigma_medium_5_to_9"])
+    else:
+        sig = float(PIXELATION_PROMOTED_CONFIG["sigma_coarse_gt_9"])
+    if jpeg_detected:
+        sig *= float(PIXELATION_PROMOTED_CONFIG["sigma_jpeg_mult"])
+    return round(float(sig), 6)
+
+
+def _bspline_cell_centroid_u8(arr_u8, px: float, py: float, phi_x: float, phi_y: float):
+    """Exact phase-aligned inner-core cell-centroid C^2 Cubic B-spline resampling."""
+    import numpy as np
+    from scipy.ndimage import map_coordinates, spline_filter
+
+    h, w = arr_u8.shape[:2]
+    y0, ny = _grid_cell_edges(h, py, phi_y)
+    x0, nx = _grid_cell_edges(w, px, phi_x)
+    arr_f = arr_u8.astype(np.float64)
+    coarse = np.empty((ny, nx, 3), dtype=np.float64)
+    for j in range(ny):
+        ylo_f = y0 + j * py
+        yhi_f = y0 + (j + 1) * py
+        ylo = max(0, int(round(ylo_f)))
+        yhi = min(h, int(round(yhi_f)))
+        if yhi <= ylo:
+            ylo = max(0, min(h - 1, int(math.floor(0.5 * (ylo_f + yhi_f)))))
+            yhi = ylo + 1
+        yspan = yhi - ylo
+        ymarg = min(1, max(0, (yspan - 1) // 4)) if yspan >= 4 else 0
+        ys_lo, ys_hi = (ylo + ymarg, yhi - ymarg) if (yhi - ylo) > 2 * ymarg else (ylo, yhi)
+        if ys_hi <= ys_lo:
+            ys_lo, ys_hi = ylo, yhi
+
+        for i in range(nx):
+            xlo_f = x0 + i * px
+            xhi_f = x0 + (i + 1) * px
+            xlo = max(0, int(round(xlo_f)))
+            xhi = min(w, int(round(xhi_f)))
+            if xhi <= xlo:
+                xlo = max(0, min(w - 1, int(math.floor(0.5 * (xlo_f + xhi_f)))))
+                xhi = xlo + 1
+            xspan = xhi - xlo
+            xmarg = min(1, max(0, (xspan - 1) // 4)) if xspan >= 4 else 0
+            xs_lo, xs_hi = (xlo + xmarg, xhi - xmarg) if (xhi - xlo) > 2 * xmarg else (xlo, xhi)
+            if xs_hi <= xs_lo:
+                xs_lo, xs_hi = xlo, xhi
+
+            patch = arr_f[ys_lo:ys_hi, xs_lo:xs_hi].reshape(-1, 3)
+            if patch.shape[0] >= 10:
+                s = np.sort(patch, axis=0)
+                trim = max(1, patch.shape[0] // 10)
+                coarse[j, i] = s[trim:-trim].mean(axis=0)
+            else:
+                coarse[j, i] = patch.mean(axis=0)
+
+    row_coords = (np.arange(h, dtype=np.float64) + 0.5 - y0) / py - 0.5
+    col_coords = (np.arange(w, dtype=np.float64) + 0.5 - x0) / px - 0.5
+    grid_y, grid_x = np.meshgrid(row_coords, col_coords, indexing="ij")
+    out = np.empty((h, w, 3), dtype=np.float64)
+    for c in range(3):
+        coeffs = spline_filter(coarse[:, :, c], order=3, mode="nearest")
+        out[:, :, c] = map_coordinates(coeffs, [grid_y, grid_x], order=3, prefilter=False, mode="nearest")
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def prepare_pixelation_bspline(
+    canvas_u8,
+    *,
+    pixelation_detected: bool,
+    clean_control: bool = False,
+    grid_params=None,
+    jpeg_detected: bool | None = None,
+):
+    """Apply promoted C^2 Cubic B-spline pre-conditioner (with blind JPEG blend_50 or fallback)."""
+    import numpy as np
+
+    arr = np.asarray(canvas_u8)
+    need(isinstance(arr, np.ndarray) and arr.ndim == 3 and arr.shape[2] == 3 and arr.dtype == np.uint8,
+         "Expected (H, W, 3) uint8 RGB image.")
+    if clean_control:
+        return arr.copy(), {"prefilter": "clean_noop", "jpeg_detected": False, "high_confidence": False}
+    if not pixelation_detected:
+        return arr.copy(), {"prefilter": "none", "jpeg_detected": False, "high_confidence": False}
+
+    gp = estimate_pixelation_grid(arr) if grid_params is None else grid_params
+    px, py, phi_x, phi_y, high_conf = _extract_grid_params(gp)
+
+    if high_conf and px >= 2.5 and py >= 2.5:
+        if jpeg_detected is None:
+            is_jpeg = bool(detect_pixelation_jpeg_blockiness(arr, gp)["jpeg_detected"])
+        else:
+            is_jpeg = bool(jpeg_detected)
+        bs_u8 = _bspline_cell_centroid_u8(arr, px, py, phi_x, phi_y)
+        if not is_jpeg:
+            return bs_u8, {
+                "prefilter": "bspline_c2",
+                "jpeg_detected": False,
+                "high_confidence": True,
+                "period_eff": round(0.5 * (px + py), 4),
+            }
+        from scipy.ndimage import gaussian_filter
+
+        p_est = 0.5 * (px + py)
+        sigma_g = float(np.clip(PIXELATION_PROMOTED_CONFIG["jpeg_prefilter_gauss_ratio"] * p_est, 1.0, 6.0))
+        gauss_f = gaussian_filter(arr.astype(np.float32), sigma=(sigma_g, sigma_g, 0.0), mode="nearest")
+        blended = 0.5 * bs_u8.astype(np.float32) + 0.5 * gauss_f
+        return np.clip(np.rint(blended), 0, 255).astype(np.uint8), {
+            "prefilter": "bspline_jpeg_blend50",
+            "jpeg_detected": True,
+            "high_confidence": True,
+            "period_eff": round(p_est, 4),
+            "sigma_g": round(sigma_g, 4),
+        }
+
+    from scipy.ndimage import gaussian_filter
+
+    p_est = 0.5 * (px + py) if (px > 0.0 and py > 0.0) else float((gp or {}).get("period_eff") or (gp or {}).get("period_mean") or 4.0)
+    if p_est < 2.5:
+        p_est = 4.0
+    sigma = float(np.clip(0.45 * p_est, 1.1, 7.2))
+    blurred = gaussian_filter(arr.astype(np.float32), sigma=(sigma, sigma, 0.0))
+    return np.clip(np.rint(blurred), 0, 255).astype(np.uint8), {
+        "prefilter": "gaussian_fallback",
+        "jpeg_detected": False,
+        "high_confidence": False,
+        "sigma": round(sigma, 4),
+    }
+
+
+def apply_adaptive_ddnm_projection(
+    x_cf_f32,
+    obs_u8,
+    grid_params,
+    *,
+    sigma: float | None = None,
+    jpeg_detected: bool = False,
+    bilateral_guard: bool = True,
+):
+    """Apply promoted adaptive DDNM projection (v2g_f090_m080_c080_bilat_uf) in float32 [0, 1]."""
+    import numpy as np
+
+    x_f = np.asarray(x_cf_f32, dtype=np.float32)
+    need(x_f.ndim == 3 and x_f.shape[2] == 3 and bool(np.isfinite(x_f).all()),
+         "Expected finite (H, W, 3) float32 restoration array.")
+    need(0.0 <= float(x_f.min()) <= float(x_f.max()) <= 1.0, "Restoration values must be in [0.0, 1.0].")
+
+    if sigma is not None:
+        sigma_val = float(sigma)
+        need(math.isfinite(sigma_val) and 0.0 <= sigma_val <= 1.5, f"Invalid sigma={sigma}.")
+    else:
+        sigma_val = None
+
+    px, py, _, _, high_conf = _extract_grid_params(grid_params)
+    if grid_params is None or not high_conf or px < 1.5 or py < 1.5:
+        return x_f.copy(), 0.0
+
+    p_mean = 0.5 * (px + py)
+    sigma_used = (
+        compute_adaptive_pixelation_sigma(p_mean, jpeg_detected=jpeg_detected)
+        if sigma_val is None
+        else sigma_val
+    )
+    need(math.isfinite(sigma_used) and 0.0 <= sigma_used <= 1.5, f"Invalid sigma={sigma_used}.")
+    if sigma_used == 0.0:
+        return x_f.copy(), 0.0
+
+    y_arr = np.asarray(obs_u8)
+    y_f = y_arr.astype(np.float32) / np.float32(255.0) if y_arr.dtype == np.uint8 else y_arr.astype(np.float32, copy=False)
+    need(y_f.shape == x_f.shape and bool(np.isfinite(y_f).all()), "Shape mismatch or non-finite obs_u8.")
+
+    from scipy.ndimage import gaussian_filter
+
+    ax = _cell_average_project_fast(x_f, grid_params)
+    ay = _cell_average_project_fast(y_f, grid_params)
+    r = (ax - ay).astype(np.float32, copy=False)
+
+    sigma_bp = float(np.clip(0.32 * p_mean, 0.75, 5.5))
+    u_proj = gaussian_filter(r, sigma=(sigma_bp, sigma_bp, 0.0), mode="nearest").astype(np.float32)
+    au = _cell_average_project_fast(u_proj, grid_params)
+    num = float(np.sum(r.astype(np.float64) * au.astype(np.float64)))
+    den = float(np.sum(au.astype(np.float64) ** 2))
+    c_gain = float(np.clip(num / max(den, 1e-12), 0.0, 1.5))
+
+    x_hat = np.clip(x_f - np.float32(sigma_used * c_gain) * u_proj, 0.0, 1.0).astype(np.float32)
+    if bilateral_guard and p_mean >= float(PIXELATION_PROMOTED_CONFIG["bilateral_min_period"]):
+        import cv2
+
+        sigma_space = float(max(3.0, PIXELATION_PROMOTED_CONFIG["bilateral_sigma_space_ratio"] * p_mean))
+        x_hat = np.clip(
+            cv2.bilateralFilter(
+                x_hat,
+                d=int(PIXELATION_PROMOTED_CONFIG["bilateral_diameter"]),
+                sigmaColor=float(PIXELATION_PROMOTED_CONFIG["bilateral_sigma_color"]),
+                sigmaSpace=sigma_space,
+            ),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+
+    need(bool(np.isfinite(x_hat).all()) and 0.0 <= float(x_hat.min()) <= float(x_hat.max()) <= 1.0,
+         "Non-finite or out-of-range output produced by apply_adaptive_ddnm_projection.")
+    return x_hat, float(sigma_used)

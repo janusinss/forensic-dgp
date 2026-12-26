@@ -70,6 +70,12 @@ REGIME_GROUPS: Dict[str, Tuple[str, ...]] = {
     ),
 }
 
+# Opt-in V3.4.1 pixelation-aware regimes (kept separate from REGIMES_12 & REGIME_GROUPS for legacy parity)
+PIXELATION_REGIMES: Tuple[str, ...] = (
+    "pixelation_mosaic_bspline",
+    "compound_jpeg_mosaic_bspline",
+)
+
 # Exact 8 monitor_v2 IDs from v2_data_manifest.json (fallback if manifest omitted)
 DEFAULT_MONITOR_V2_IDS: Tuple[str, ...] = (
     "ffhq_08698",
@@ -674,6 +680,7 @@ class StratifiedRoleBatchSampler(Sampler[List[Tuple[int, str]]]):
         seed: int = 42,
         drop_last: bool = True,
         calibration: str = "v30",
+        include_pixelation_regimes: bool = False,
     ):
         if num_samples <= 0 or batch_size <= 0:
             raise ValueError("num_samples and batch_size must be positive")
@@ -689,6 +696,7 @@ class StratifiedRoleBatchSampler(Sampler[List[Tuple[int, str]]]):
         self.seed = int(seed)
         self.drop_last = bool(drop_last)
         self.calibration = str(calibration)
+        self.include_pixelation_regimes = bool(include_pixelation_regimes)
         self.epoch = 0
 
         # Compute exact per-batch quotas (guaranteed >= 1 per group when batch_size >= 3)
@@ -729,6 +737,9 @@ class StratifiedRoleBatchSampler(Sampler[List[Tuple[int, str]]]):
                 normal_pool = normal_pool + ("local_partial_blur",)
         else:
             normal_pool = REGIME_GROUPS["normal_degraded"]
+        if self.include_pixelation_regimes:
+            # Balance opt-in pixelation regimes alongside existing pool (zero forgetting on legacy regimes)
+            normal_pool = normal_pool + PIXELATION_REGIMES + PIXELATION_REGIMES
         lowlight_pool = REGIME_GROUPS["lowlight_joint"]
 
         n_batches = len(self)
@@ -770,6 +781,7 @@ class V3RestorationDataset(Dataset):
         seed: int = 20261119,
         max_samples: Optional[int] = None,
         calibration: str = "v30",
+        include_pixelation_regimes: bool = False,
     ):
         if calibration not in ("v30", "v31", "v32", "v33", "v34"):
             raise ValueError(f"Unknown dataset calibration '{calibration}'. Expected 'v30', 'v31', 'v32', 'v33', or 'v34'.")
@@ -779,6 +791,7 @@ class V3RestorationDataset(Dataset):
         self.degrade_fn = degrade_fn
         self.seed = int(seed)
         self.calibration = str(calibration)
+        self.include_pixelation_regimes = bool(include_pixelation_regimes)
 
         filtered: List[Tuple[str, str, Any]] = []
         for cid, name, loc in self.store.entries:
@@ -829,6 +842,8 @@ class V3RestorationDataset(Dataset):
         x_struct_clean_u8: Optional[np.ndarray] = None
         x_photo_tgt_u8: Optional[np.ndarray] = None
         is_nn_pixelated = False
+        is_pixelation_regime = False
+        pixelation_period_px = 0.0
         if self.degrade_fn is None:
             from research.codeformer_restoration_v3.degradations_v3 import (
                 FFHQ_CANONICAL_5PT_NORM,
@@ -841,6 +856,7 @@ class V3RestorationDataset(Dataset):
                 seed=seed_val,
                 geometry_prob=self.prepare_crop_prob if self.split == "train" else 0.0,
                 calibration=self.calibration if self.split == "train" else "v30",
+                include_pixelation_regimes=self.include_pixelation_regimes,
             )
             landmarks_np = raw_targets.get("landmarks_256")
             if landmarks_np is None:
@@ -853,6 +869,8 @@ class V3RestorationDataset(Dataset):
             if "x_photo_tgt_256" in raw_targets and raw_targets["x_photo_tgt_256"] is not None:
                 x_photo_tgt_u8 = np.asarray(raw_targets["x_photo_tgt_256"], dtype=np.uint8)
             is_nn_pixelated = bool(raw_targets.get("is_nn_pixelated", False))
+            is_pixelation_regime = bool(raw_targets.get("is_pixelation_regime", regime in PIXELATION_REGIMES))
+            pixelation_period_px = float(raw_targets.get("pixelation_period_px", 0.0))
         else:
             from research.codeformer_restoration_v3.degradations_v3 import FFHQ_CANONICAL_5PT_NORM
 
@@ -924,6 +942,8 @@ class V3RestorationDataset(Dataset):
             "landmarks": landmarks_t,
             "is_clear": torch.tensor(regime == "clear", dtype=torch.bool),
             "is_nn_pixelated": torch.tensor(is_nn_pixelated, dtype=torch.bool),
+            "is_pixelation_regime": torch.tensor(is_pixelation_regime, dtype=torch.bool),
+            "pixelation_period_px": torch.tensor(pixelation_period_px, dtype=torch.float32),
             "deg_targets": deg_vec,
             "regime": regime,
             "sample_id": cid,
@@ -939,15 +959,22 @@ def make_stratified_dataloader(
     seed: int = 42,
     drop_last: bool = True,
     calibration: Optional[str] = None,
+    include_pixelation_regimes: Optional[bool] = None,
 ) -> Tuple[DataLoader, StratifiedRoleBatchSampler]:
     """Build a high-throughput DataLoader backed by StratifiedRoleBatchSampler."""
     eff_cal = str(calibration) if calibration is not None else str(getattr(dataset, "calibration", "v30"))
+    eff_pix = (
+        bool(include_pixelation_regimes)
+        if include_pixelation_regimes is not None
+        else bool(getattr(dataset, "include_pixelation_regimes", False))
+    )
     sampler = StratifiedRoleBatchSampler(
         num_samples=len(dataset),
         batch_size=batch_size,
         seed=seed,
         drop_last=drop_last,
         calibration=eff_cal,
+        include_pixelation_regimes=eff_pix,
     )
     use_persistent = bool(persistent_workers and num_workers > 0)
     loader = DataLoader(
