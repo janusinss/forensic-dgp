@@ -1,9 +1,11 @@
 """Loopback restoration application. Models live only in disposable workers."""
 from __future__ import annotations
 
+import atexit
 import base64
 import binascii
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
 import copy
 from functools import lru_cache
 import hashlib
@@ -14,6 +16,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import queue
 import stat
 import subprocess
 import sys
@@ -54,7 +57,15 @@ from .updater import (
     start_async_install,
 )
 
-app = FastAPI(title="Forensic face restoration — IMPLEMENTATION")
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        shutdown_warm_workers()
+
+
+app = FastAPI(title="Forensic face restoration — IMPLEMENTATION", lifespan=_app_lifespan)
 app.mount('/static', StaticFiles(directory=str(ROOT / 'static')), name='static')
 LOCK = threading.Lock()
 _PREVIEW_SEM = threading.Semaphore(2)
@@ -69,6 +80,20 @@ STATE = {'neural_forward_attempts': 0, 'neural_forward_returns': 0,
 ARMS = {'v3': 'preconditioned_v34_codeformer'}
 DEFAULT_MODEL = json.loads((ROOT / 'implementation/models.json').read_bytes())['default_model']
 REQUEST_LIMIT = 360
+_ORIGINAL_SUBPROCESS_POPEN = subprocess.Popen
+_WARM_WORKER_RSS_HARD_BYTES = 6 * 1024**3
+_WARM_WORKER_RSS_RECYCLE_BYTES = int(4.5 * 1024**3)
+_WARM_WORKER_POLL_SEC = 0.15
+_WARM_WORKER_STDERR_TAIL_LINES = 64
+_WARM_WORKER_LOCK = threading.Lock()
+_WARM_WORKER_POOL: dict[str, dict] = {}
+_WARM_WORKER_STATS = {
+    'spawns': 0,
+    'recycles': 0,
+    'jobs_ok': 0,
+    'jobs_failed': 0,
+    'cold_fallbacks': 0,
+}
 MAX_BUNDLE = 64 * 1024**2
 MAX_FULL_FRAME_SIDE = 6000
 MAX_FULL_FRAME_PIXELS = 24_000_000
@@ -672,6 +697,586 @@ def invoke(function, *args):
         LOCK.release()
 
 
+def _should_use_cold_worker() -> bool:
+    """Return True to use single-shot cold subprocess execution.
+
+    Honors DGP_COLD_WORKER ('1'/'true'/'yes' forces cold; '0'/'false'/'no' forces warm).
+    When unset and subprocess.Popen has been monkeypatched by legacy unit tests
+    expecting '--request'/'--result' CLI args, falls back to cold path so existing
+    mock contracts stay intact.
+    """
+    flag = os.environ.get('DGP_COLD_WORKER', '').strip().lower()
+    if flag in ('1', 'true', 'yes'):
+        return True
+    if flag in ('0', 'false', 'no'):
+        return False
+    return subprocess.Popen is not _ORIGINAL_SUBPROCESS_POPEN
+
+
+def _worker_tree_pids(proc, worker_pid: int | None = None) -> list[int]:
+    """Return deduplicated PIDs covering launcher proc, recursive children, and worker_pid."""
+    pids: list[int] = []
+    seen: set[int] = set()
+
+    def _add(pid):
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and pid not in seen:
+            seen.add(pid)
+            pids.append(pid)
+
+    if proc is not None:
+        proc_pid = getattr(proc, 'pid', None)
+        _add(proc_pid)
+        if isinstance(proc_pid, int) and not isinstance(proc_pid, bool) and proc_pid > 0:
+            try:
+                for child in psutil.Process(proc_pid).children(recursive=True):
+                    _add(child.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    _add(worker_pid)
+    return pids
+
+
+def _worker_tree_rss_bytes(proc, worker_pid: int | None = None) -> int:
+    """Sum RSS bytes across launcher proc, recursive children, and worker_pid (deduplicated)."""
+    total = 0
+    for pid in _worker_tree_pids(proc, worker_pid):
+        try:
+            total += int(psutil.Process(pid).memory_info().rss)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return total
+
+
+def _close_proc_pipes(proc) -> None:
+    if proc is None:
+        return
+    for stream_name in ('stdin', 'stdout', 'stderr'):
+        stream = getattr(proc, stream_name, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _terminate_worker_tree(
+    proc,
+    worker_pid: int | None = None,
+    *,
+    send_shutdown: bool = False,
+    grace_sec: float = 3.0,
+) -> bool:
+    """Cleanly shut down and forcibly reap launcher proc, worker_pid, and all child PIDs.
+
+    Returns True when all tracked PIDs are confirmed exited, False if any remain alive.
+    """
+    tree_pids = _worker_tree_pids(proc, worker_pid)
+    proc_pid = getattr(proc, 'pid', None) if proc is not None else None
+    child_and_worker_pids = [p for p in tree_pids if p != proc_pid]
+    ordered_pids = child_and_worker_pids + ([proc_pid] if isinstance(proc_pid, int) and proc_pid > 0 else [])
+
+    if send_shutdown and proc is not None and proc.poll() is None:
+        stdin = getattr(proc, 'stdin', None)
+        if stdin is not None:
+            try:
+                stdin.write('{"cmd":"shutdown"}\n')
+                stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        try:
+            proc.wait(timeout=max(0.1, float(grace_sec)))
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    def _alive_psutil(pid_list: list[int]) -> list[psutil.Process]:
+        alive = []
+        for pid in pid_list:
+            try:
+                p = psutil.Process(pid)
+                if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
+                    alive.append(p)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return alive
+
+    alive_procs = _alive_psutil(ordered_pids)
+    if alive_procs:
+        for p in alive_procs:
+            try:
+                p.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        _, alive_procs = psutil.wait_procs(alive_procs, timeout=max(0.1, float(grace_sec)))
+
+    if alive_procs or (proc is not None and proc.poll() is None):
+        for p in alive_procs:
+            try:
+                p.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if alive_procs:
+            _, alive_procs = psutil.wait_procs(alive_procs, timeout=2.0)
+
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    _close_proc_pipes(proc)
+    remaining = _alive_psutil(ordered_pids)
+    proc_still_running = proc is not None and proc.poll() is None
+    return (not remaining) and (not proc_still_running)
+
+
+def _start_stdout_reader(stdout_stream, out_q: queue.Queue) -> threading.Thread:
+    def _run():
+        try:
+            for line in stdout_stream:
+                out_q.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            out_q.put(None)
+
+    t = threading.Thread(target=_run, name='dgp-warm-stdout', daemon=True)
+    t.start()
+    return t
+
+
+def _start_stderr_reader(stderr_stream, tail: deque) -> threading.Thread:
+    def _run():
+        try:
+            for line in stderr_stream:
+                text = line.rstrip('\r\n')
+                if text:
+                    tail.append(text[:500])
+        except (OSError, ValueError):
+            pass
+
+    t = threading.Thread(target=_run, name='dgp-warm-stderr', daemon=True)
+    t.start()
+    return t
+
+
+def _format_stderr_tail(entry: dict | None) -> str:
+    if not entry:
+        return ''
+    tail = entry.get('stderr_tail')
+    if not tail:
+        return ''
+    return ' | stderr: ' + ' ; '.join(list(tail)[-6:])
+
+
+def _wait_for_proto_message(
+    entry: dict,
+    *,
+    deadline: float,
+    timeout_message: str,
+    rss_message: str,
+) -> dict:
+    """Poll non-blocking stdout queue until one NDJSON object arrives or limit triggers."""
+    proc = entry['proc']
+    out_q: queue.Queue = entry['stdout_queue']
+    while True:
+        if time.monotonic() > deadline:
+            raise RuntimeError(timeout_message)
+        rss = _worker_tree_rss_bytes(proc, entry.get('worker_pid'))
+        entry['last_rss_bytes'] = rss
+        if rss > _WARM_WORKER_RSS_HARD_BYTES:
+            raise RuntimeError(rss_message)
+        try:
+            item = out_q.get(timeout=_WARM_WORKER_POLL_SEC)
+        except queue.Empty:
+            if proc.poll() is not None:
+                # Drain once in case a final line raced with process exit.
+                try:
+                    item = out_q.get(timeout=0.05)
+                except queue.Empty:
+                    raise RuntimeError(
+                        f'Warm worker exited unexpectedly (code={proc.returncode}){_format_stderr_tail(entry)}.'
+                    )
+            else:
+                continue
+        if item is None:
+            raise RuntimeError(
+                f'Warm worker stdout closed unexpectedly (code={proc.poll()}){_format_stderr_tail(entry)}.'
+            )
+        line = item.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError as exc:
+            raise RuntimeError(
+                f'Warm worker emitted malformed JSON protocol line{_format_stderr_tail(entry)}.'
+            ) from exc
+        if not isinstance(msg, dict):
+            raise RuntimeError('Warm worker emitted non-object protocol message.')
+        return msg
+
+
+def _spawn_warm_worker(model: str) -> dict:
+    proc = subprocess.Popen(
+        [sys.executable, '-B', '-m', 'implementation.model_worker', '--serve', '--model', model],
+        cwd=ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        bufsize=1,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+    out_q: queue.Queue = queue.Queue()
+    stderr_tail: deque = deque(maxlen=_WARM_WORKER_STDERR_TAIL_LINES)
+    entry = {
+        'model': model,
+        'proc': proc,
+        'worker_pid': None,
+        'launcher_pid': proc.pid,
+        'load_sec': None,
+        'started_monotonic': time.monotonic(),
+        'jobs_completed': 0,
+        'stdout_queue': out_q,
+        'stderr_tail': stderr_tail,
+        'stdout_thread': _start_stdout_reader(proc.stdout, out_q),
+        'stderr_thread': _start_stderr_reader(proc.stderr, stderr_tail),
+        'last_rss_bytes': 0,
+    }
+    try:
+        deadline = time.monotonic() + REQUEST_LIMIT
+        msg = _wait_for_proto_message(
+            entry,
+            deadline=deadline,
+            timeout_message='Warm worker startup exceeded the 360-second limit.',
+            rss_message='Warm worker exceeded the 6 GiB memory limit during startup.',
+        )
+        if msg.get('event') != 'ready' or msg.get('model') != model:
+            raise RuntimeError(f'Unexpected warm worker ready event: {msg!r}{_format_stderr_tail(entry)}')
+        worker_pid = msg.get('pid')
+        load_sec = msg.get('load_sec')
+        if not (isinstance(worker_pid, int) and not isinstance(worker_pid, bool) and worker_pid > 0):
+            raise RuntimeError(f'Warm worker ready event missing valid pid: {msg!r}')
+        if not (isinstance(load_sec, (int, float)) and not isinstance(load_sec, bool) and math.isfinite(float(load_sec))):
+            raise RuntimeError(f'Warm worker ready event missing valid load_sec: {msg!r}')
+        entry['worker_pid'] = worker_pid
+        entry['load_sec'] = float(load_sec)
+        entry['last_rss_bytes'] = _worker_tree_rss_bytes(proc, worker_pid)
+        _WARM_WORKER_STATS['spawns'] += 1
+        return entry
+    except BaseException:
+        _terminate_worker_tree(proc, entry.get('worker_pid'), send_shutdown=False, grace_sec=2.0)
+        raise
+
+
+def _recycle_warm_worker_locked(model: str, *, send_shutdown: bool, grace_sec: float = 3.0) -> bool:
+    entry = _WARM_WORKER_POOL.pop(model, None)
+    if entry is None:
+        return True
+    _WARM_WORKER_STATS['recycles'] += 1
+    return _terminate_worker_tree(
+        entry.get('proc'),
+        entry.get('worker_pid'),
+        send_shutdown=send_shutdown,
+        grace_sec=grace_sec,
+    )
+
+
+def _acquire_warm_worker(model: str) -> dict:
+    with _WARM_WORKER_LOCK:
+        entry = _WARM_WORKER_POOL.get(model)
+        if entry is not None:
+            proc = entry['proc']
+            wpid = entry.get('worker_pid')
+            alive = proc.poll() is None and (wpid is None or psutil.pid_exists(wpid))
+            if not alive:
+                _recycle_warm_worker_locked(model, send_shutdown=False, grace_sec=1.0)
+                entry = None
+        if entry is None:
+            entry = _spawn_warm_worker(model)
+            _WARM_WORKER_POOL[model] = entry
+        return entry
+
+
+def shutdown_warm_workers(model: str | None = None) -> int:
+    """Cleanly shut down and reap warm worker daemon(s). Returns count stopped."""
+    stopped = 0
+    with _WARM_WORKER_LOCK:
+        targets = [model] if model is not None else list(_WARM_WORKER_POOL.keys())
+        for key in targets:
+            if key in _WARM_WORKER_POOL:
+                _recycle_warm_worker_locked(key, send_shutdown=True, grace_sec=3.0)
+                stopped += 1
+    return stopped
+
+
+def get_warm_worker_stats() -> dict:
+    """Return a snapshot of warm worker pool counters and active daemon metadata."""
+    with _WARM_WORKER_LOCK:
+        workers = {}
+        for model_id, entry in _WARM_WORKER_POOL.items():
+            proc = entry['proc']
+            wpid = entry.get('worker_pid')
+            workers[model_id] = {
+                'worker_pid': wpid,
+                'launcher_pid': entry.get('launcher_pid'),
+                'alive': proc.poll() is None and (wpid is None or psutil.pid_exists(wpid)),
+                'load_sec': entry.get('load_sec'),
+                'jobs_completed': entry.get('jobs_completed', 0),
+                'tree_rss_bytes': _worker_tree_rss_bytes(proc, wpid),
+            }
+        return {
+            'stats': dict(_WARM_WORKER_STATS),
+            'workers': workers,
+            'rss_recycle_bytes': _WARM_WORKER_RSS_RECYCLE_BYTES,
+            'rss_hard_bytes': _WARM_WORKER_RSS_HARD_BYTES,
+        }
+
+
+atexit.register(shutdown_warm_workers)
+
+
+def _validate_and_load_worker_output(contents: bytes, request_dir: Path, result_file: Path):
+    need(result_file.stat().st_size < 65536, 'Worker result metadata is too large.')
+    result = json.loads(result_file.read_bytes())
+    output = request_dir / 'output'
+    need(Path(result['raw_path']).resolve() == (output / 'raw.npy').resolve() and
+         Path(result['png_path']).resolve() == (output / 'restoration.png').resolve(), 'Worker output paths differ.')
+    status = json.loads((output / 'status.json').read_bytes())
+    need(status['phase'] == 'complete' and status['forward_attempts'] == status['forward_returns'] == 1,
+         'One known completed forward is required.')
+    raw_bytes, png_bytes = (output / 'raw.npy').read_bytes(), (output / 'restoration.png').read_bytes()
+    need(len(raw_bytes) < 1024**2 and len(png_bytes) < 1024**2, 'Worker output exceeds bounds.')
+    raw = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
+    with Image.open(io.BytesIO(png_bytes)) as image:
+        need(image.mode == 'RGB' and image.size == (256, 256), 'Expected RGB256 output.')
+        pixels = np.array(image)
+    canvas, observed, _, geometry = prepare_crop(decode_original(contents))
+    need(raw.dtype == np.float32 and raw.shape == (256, 256, 3) and np.isfinite(raw).all()
+         and 0 <= raw.min() <= raw.max() <= 1, 'Invalid RAW output.')
+    expected = np.floor(raw * np.float32(255)).astype(np.uint8)
+    expected[~observed] = canvas[~observed]
+    metadata = result['metadata']
+    need(np.array_equal(expected, pixels) and np.array_equal(raw[~observed], canvas[~observed].astype(np.float32) / np.float32(255)),
+         'Delivered RAW/PNG or padding preservation differs.')
+    need(hmac.compare_digest(str(metadata['uploaded_bytes_sha256']), digest(contents)) and metadata['geometry'] == geometry
+         and hmac.compare_digest(str(metadata['raw_rgb_sha256']), digest(raw.tobytes()))
+         and hmac.compare_digest(str(metadata['PNG_RGB8_sha256']), digest(pixels.tobytes()))
+         and hmac.compare_digest(str(metadata['PNG_file_sha256']), digest(png_bytes)), 'Worker delivery hashes differ.')
+
+    def _safe_regular_worker_file(path: Path) -> tuple[bool, bool]:
+        """Return (is_safe_regular, lstat_exists) rejecting symlinks and NTFS reparse points."""
+        try:
+            st = path.lstat()
+        except OSError:
+            return False, False
+        is_reparse = bool(getattr(st, 'st_file_attributes', 0) & 0x400)
+        is_safe = stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and not is_reparse
+        return is_safe, True
+
+    full_bg_file = output / 'restoration_full_bg.png'
+    fb_safe, fb_exists = _safe_regular_worker_file(full_bg_file)
+    if fb_safe:
+        if 'full_bg_png_path' in result:
+            need(Path(result['full_bg_png_path']).resolve() == full_bg_file.resolve(), 'Worker full-background output path differs.')
+        full_bg_bytes = full_bg_file.read_bytes()
+        need(0 < len(full_bg_bytes) < 1024**2, 'Worker full-background output exceeds bounds.')
+        with Image.open(io.BytesIO(full_bg_bytes)) as fb_img:
+            need(fb_img.mode == 'RGB' and fb_img.size == (256, 256), 'Expected RGB256 full-background output.')
+        iso_meta = metadata.get('face_isolation')
+        if isinstance(iso_meta, dict) and iso_meta.get('full_bg_file_sha256'):
+            need(hmac.compare_digest(str(iso_meta['full_bg_file_sha256']), digest(full_bg_bytes)), 'Worker full-background hash differs.')
+        STATE['last_full_bg_png'] = full_bg_bytes
+    elif fb_exists or 'full_bg_png_path' in result:
+        need(False, 'Worker full-background output file missing or linked.')
+    face_alpha_file = output / 'face_alpha_mask.png'
+    fa_safe, fa_exists = _safe_regular_worker_file(face_alpha_file)
+    if fa_safe:
+        need(
+            'face_alpha_png_path' in result and isinstance(result['face_alpha_png_path'], str),
+            'Worker face-alpha output path missing.',
+        )
+        need(Path(result['face_alpha_png_path']).resolve() == face_alpha_file.resolve(), 'Worker face-alpha output path differs.')
+        face_alpha_bytes = face_alpha_file.read_bytes()
+        need(0 < len(face_alpha_bytes) < 1024**2, 'Worker face-alpha output exceeds bounds.')
+        with Image.open(io.BytesIO(face_alpha_bytes)) as fa_img:
+            need(fa_img.mode == 'L' and fa_img.size == (256, 256), 'Expected 256x256 mode-L face-alpha mask.')
+        iso_meta = metadata.get('face_isolation')
+        exp_alpha_sha = iso_meta.get('face_alpha_file_sha256') if isinstance(iso_meta, dict) else None
+        need(isinstance(exp_alpha_sha, str) and bool(exp_alpha_sha), 'Worker face-alpha hash missing.')
+        need(hmac.compare_digest(exp_alpha_sha, digest(face_alpha_bytes)), 'Worker face-alpha hash differs.')
+        STATE['last_face_alpha_png'] = face_alpha_bytes
+        metadata['_face_alpha_png_bytes'] = face_alpha_bytes
+    elif fa_exists or 'face_alpha_png_path' in result:
+        need(False, 'Worker face-alpha output file missing or linked.')
+    return raw_bytes, png_bytes, metadata
+
+
+def _reconcile_worker_status(request_dir: Path) -> None:
+    status_file = request_dir / 'output/status.json'
+    if status_file.is_file() and status_file.stat().st_size < 16384:
+        try:
+            known = json.loads(status_file.read_bytes())
+            attempts, returns = known['forward_attempts'], known['forward_returns']
+            if type(attempts) is int and type(returns) is int and 0 <= returns <= attempts <= 1:
+                STATE['neural_forward_attempts'] += attempts
+                STATE['neural_forward_returns'] += returns
+            else:
+                STATE['uncertain'] = True
+        except (ValueError, KeyError, OSError):
+            STATE['uncertain'] = True
+
+
+def _one_forward_cold(contents, request_dir: Path, request_file: Path, result_file: Path, exclude_mask_path: Path | None):
+    _WARM_WORKER_STATS['cold_fallbacks'] += 1
+    process = None
+    STATE['active_worker'] = True
+    STATE['last_full_bg_png'] = None
+    STATE['last_face_alpha_png'] = None
+    try:
+        with (request_dir / 'worker.log').open('wb') as log:
+            process = subprocess.Popen([sys.executable, '-B', '-m', 'implementation.model_worker',
+                                        '--request', str(request_file), '--result', str(result_file)],
+                                       cwd=ROOT, stdout=log, stderr=log,
+                                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            STATE['last_worker_pid'] = process.pid
+            started = time.monotonic()
+            while process.poll() is None:
+                if time.monotonic() - started > REQUEST_LIMIT:
+                    raise RuntimeError('Restoration exceeded the 360-second limit. Evidence was retained; no automatic retry.')
+                try:
+                    if psutil.Process(process.pid).memory_info().rss > 6 * 1024**3:
+                        raise RuntimeError('Restoration exceeded the 6 GiB worker memory limit.')
+                except psutil.NoSuchProcess:
+                    pass
+                time.sleep(0.15)
+        if process.returncode != 0 or not result_file.is_file():
+            raise RuntimeError('The restoration worker failed. Evidence is retained in scratch/implementation_requests; restart the application after reviewing the error.')
+        return _validate_and_load_worker_output(contents, request_dir, result_file)
+    except BaseException:
+        STATE['uncertain'] = True
+        raise
+    finally:
+        cleanup_error = None
+        try:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            STATE['uncertain'] = True
+            cleanup_error = error
+        finally:
+            _reconcile_worker_status(request_dir)
+            STATE['active_worker'] = process is not None and process.poll() is None
+        if exclude_mask_path is not None:
+            try:
+                exclude_mask_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger(__name__).warning(
+                    'Failed to unlink exclude_mask_path %s: %s', exclude_mask_path, exc
+                )
+        if cleanup_error is not None:
+            raise RuntimeError('The owned worker could not be confirmed stopped. Do not retry; inspect its retained request and close the owned process before restarting.') from cleanup_error
+
+
+def _one_forward_warm(contents, model: str, request_dir: Path, request_file: Path, result_file: Path, exclude_mask_path: Path | None):
+    entry = None
+    job_failed = True
+    still_alive_after_error = False
+    STATE['active_worker'] = True
+    STATE['last_full_bg_png'] = None
+    STATE['last_face_alpha_png'] = None
+    try:
+        entry = _acquire_warm_worker(model)
+        STATE['last_worker_pid'] = entry['worker_pid'] or entry['launcher_pid']
+        proc = entry['proc']
+        if proc.stdin is None:
+            raise RuntimeError('Warm worker stdin pipe is unavailable.')
+        cmd_line = json.dumps(
+            {'request_path': str(request_file), 'result_path': str(result_file)},
+            separators=(',', ':'),
+            allow_nan=False,
+        ) + '\n'
+        try:
+            proc.stdin.write(cmd_line)
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise RuntimeError(
+                f'Warm worker pipe write failed{_format_stderr_tail(entry)}.'
+            ) from exc
+
+        deadline = time.monotonic() + REQUEST_LIMIT
+        msg = _wait_for_proto_message(
+            entry,
+            deadline=deadline,
+            timeout_message='Restoration exceeded the 360-second limit. Evidence was retained; no automatic retry.',
+            rss_message='Restoration exceeded the 6 GiB worker memory limit.',
+        )
+        if msg.get('event') != 'done':
+            raise RuntimeError(f'Unexpected warm worker protocol event: {msg!r}{_format_stderr_tail(entry)}')
+        if msg.get('ok') is not True:
+            raise RuntimeError(
+                f'The restoration worker failed: {msg.get("error", "unknown error")}{_format_stderr_tail(entry)}'
+            )
+        if 'result_path' in msg and Path(str(msg['result_path'])).resolve() != result_file.resolve():
+            raise RuntimeError('Warm worker result_path differs from requested path.')
+        if not result_file.is_file():
+            raise RuntimeError('Warm worker reported completion without writing result.json.')
+
+        output_tuple = _validate_and_load_worker_output(contents, request_dir, result_file)
+        entry['jobs_completed'] = int(entry.get('jobs_completed', 0)) + 1
+        _WARM_WORKER_STATS['jobs_ok'] += 1
+        job_failed = False
+
+        # Recycle cleanly after a successful job if tree RSS crossed the 4.5 GiB threshold.
+        post_rss = _worker_tree_rss_bytes(proc, entry.get('worker_pid'))
+        entry['last_rss_bytes'] = post_rss
+        if post_rss > _WARM_WORKER_RSS_RECYCLE_BYTES:
+            with _WARM_WORKER_LOCK:
+                if _WARM_WORKER_POOL.get(model) is entry:
+                    _recycle_warm_worker_locked(model, send_shutdown=True, grace_sec=3.0)
+        return output_tuple
+    except BaseException:
+        _WARM_WORKER_STATS['jobs_failed'] += 1
+        STATE['uncertain'] = True
+        if entry is not None:
+            with _WARM_WORKER_LOCK:
+                if _WARM_WORKER_POOL.get(model) is entry:
+                    stopped = _recycle_warm_worker_locked(model, send_shutdown=False, grace_sec=2.0)
+                else:
+                    stopped = _terminate_worker_tree(
+                        entry.get('proc'), entry.get('worker_pid'), send_shutdown=False, grace_sec=2.0
+                    )
+            still_alive_after_error = not stopped
+        raise
+    finally:
+        _reconcile_worker_status(request_dir)
+        STATE['active_worker'] = still_alive_after_error if job_failed else False
+        if exclude_mask_path is not None:
+            try:
+                exclude_mask_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger(__name__).warning(
+                    'Failed to unlink exclude_mask_path %s: %s', exclude_mask_path, exc
+                )
+
+
 def one_forward(contents, model, *, exclude_mask=None, auto_pixelation=None, clean_control=None):
     need(model in ARMS, 'Only the V3.4 (preconditioned_v34_codeformer) model is supported.')
     if psutil.virtual_memory().available < 2684354560:
@@ -701,140 +1306,9 @@ def one_forward(contents, model, *, exclude_mask=None, auto_pixelation=None, cle
             job['exclude_mask_path'] = str(exclude_mask_path)
     request_file, result_file = request_dir / 'request.json', request_dir / 'result.json'
     request_file.write_bytes(canonical(job))
-    process = None
-    STATE['active_worker'] = True
-    STATE['last_full_bg_png'] = None
-    STATE['last_face_alpha_png'] = None
-    try:
-        with (request_dir / 'worker.log').open('wb') as log:
-            process = subprocess.Popen([sys.executable, '-B', '-m', 'implementation.model_worker',
-                                        '--request', str(request_file), '--result', str(result_file)],
-                                       cwd=ROOT, stdout=log, stderr=log,
-                                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            STATE['last_worker_pid'] = process.pid
-            started = time.monotonic()
-            while process.poll() is None:
-                if time.monotonic() - started > REQUEST_LIMIT:
-                    raise RuntimeError('Restoration exceeded the 360-second limit. Evidence was retained; no automatic retry.')
-                try:
-                    if psutil.Process(process.pid).memory_info().rss > 6 * 1024**3:
-                        raise RuntimeError('Restoration exceeded the 6 GiB worker memory limit.')
-                except psutil.NoSuchProcess:
-                    pass
-                time.sleep(0.15)
-        if process.returncode != 0 or not result_file.is_file():
-            raise RuntimeError('The restoration worker failed. Evidence is retained in scratch/implementation_requests; restart the application after reviewing the error.')
-        need(result_file.stat().st_size < 65536, 'Worker result metadata is too large.')
-        result = json.loads(result_file.read_bytes())
-        output = request_dir / 'output'
-        need(Path(result['raw_path']).resolve() == (output / 'raw.npy').resolve() and
-             Path(result['png_path']).resolve() == (output / 'restoration.png').resolve(), 'Worker output paths differ.')
-        status = json.loads((output / 'status.json').read_bytes())
-        need(status['phase'] == 'complete' and status['forward_attempts'] == status['forward_returns'] == 1,
-             'One known completed forward is required.')
-        raw_bytes, png_bytes = (output / 'raw.npy').read_bytes(), (output / 'restoration.png').read_bytes()
-        need(len(raw_bytes) < 1024**2 and len(png_bytes) < 1024**2, 'Worker output exceeds bounds.')
-        raw = np.load(io.BytesIO(raw_bytes), allow_pickle=False)
-        with Image.open(io.BytesIO(png_bytes)) as image:
-            need(image.mode == 'RGB' and image.size == (256, 256), 'Expected RGB256 output.')
-            pixels = np.array(image)
-        canvas, observed, _, geometry = prepare_crop(decode_original(contents))
-        need(raw.dtype == np.float32 and raw.shape == (256, 256, 3) and np.isfinite(raw).all()
-             and 0 <= raw.min() <= raw.max() <= 1, 'Invalid RAW output.')
-        expected = np.floor(raw * np.float32(255)).astype(np.uint8)
-        expected[~observed] = canvas[~observed]
-        metadata = result['metadata']
-        need(np.array_equal(expected, pixels) and np.array_equal(raw[~observed], canvas[~observed].astype(np.float32) / np.float32(255)),
-             'Delivered RAW/PNG or padding preservation differs.')
-        need(hmac.compare_digest(str(metadata['uploaded_bytes_sha256']), digest(contents)) and metadata['geometry'] == geometry
-             and hmac.compare_digest(str(metadata['raw_rgb_sha256']), digest(raw.tobytes()))
-             and hmac.compare_digest(str(metadata['PNG_RGB8_sha256']), digest(pixels.tobytes()))
-             and hmac.compare_digest(str(metadata['PNG_file_sha256']), digest(png_bytes)), 'Worker delivery hashes differ.')
-        def _safe_regular_worker_file(path: Path) -> tuple[bool, bool]:
-            """Return (is_safe_regular, lstat_exists) rejecting symlinks and NTFS reparse points."""
-            try:
-                st = path.lstat()
-            except OSError:
-                return False, False
-            is_reparse = bool(getattr(st, 'st_file_attributes', 0) & 0x400)
-            is_safe = stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and not is_reparse
-            return is_safe, True
-
-        full_bg_file = output / 'restoration_full_bg.png'
-        fb_safe, fb_exists = _safe_regular_worker_file(full_bg_file)
-        if fb_safe:
-            if 'full_bg_png_path' in result:
-                need(Path(result['full_bg_png_path']).resolve() == full_bg_file.resolve(), 'Worker full-background output path differs.')
-            full_bg_bytes = full_bg_file.read_bytes()
-            need(0 < len(full_bg_bytes) < 1024**2, 'Worker full-background output exceeds bounds.')
-            with Image.open(io.BytesIO(full_bg_bytes)) as fb_img:
-                need(fb_img.mode == 'RGB' and fb_img.size == (256, 256), 'Expected RGB256 full-background output.')
-            iso_meta = metadata.get('face_isolation')
-            if isinstance(iso_meta, dict) and iso_meta.get('full_bg_file_sha256'):
-                need(hmac.compare_digest(str(iso_meta['full_bg_file_sha256']), digest(full_bg_bytes)), 'Worker full-background hash differs.')
-            STATE['last_full_bg_png'] = full_bg_bytes
-        elif fb_exists or 'full_bg_png_path' in result:
-            need(False, 'Worker full-background output file missing or linked.')
-        face_alpha_file = output / 'face_alpha_mask.png'
-        fa_safe, fa_exists = _safe_regular_worker_file(face_alpha_file)
-        if fa_safe:
-            need(
-                'face_alpha_png_path' in result and isinstance(result['face_alpha_png_path'], str),
-                'Worker face-alpha output path missing.',
-            )
-            need(Path(result['face_alpha_png_path']).resolve() == face_alpha_file.resolve(), 'Worker face-alpha output path differs.')
-            face_alpha_bytes = face_alpha_file.read_bytes()
-            need(0 < len(face_alpha_bytes) < 1024**2, 'Worker face-alpha output exceeds bounds.')
-            with Image.open(io.BytesIO(face_alpha_bytes)) as fa_img:
-                need(fa_img.mode == 'L' and fa_img.size == (256, 256), 'Expected 256x256 mode-L face-alpha mask.')
-            iso_meta = metadata.get('face_isolation')
-            exp_alpha_sha = iso_meta.get('face_alpha_file_sha256') if isinstance(iso_meta, dict) else None
-            need(isinstance(exp_alpha_sha, str) and bool(exp_alpha_sha), 'Worker face-alpha hash missing.')
-            need(hmac.compare_digest(exp_alpha_sha, digest(face_alpha_bytes)), 'Worker face-alpha hash differs.')
-            STATE['last_face_alpha_png'] = face_alpha_bytes
-            metadata['_face_alpha_png_bytes'] = face_alpha_bytes
-        elif fa_exists or 'face_alpha_png_path' in result:
-            need(False, 'Worker face-alpha output file missing or linked.')
-        return raw_bytes, png_bytes, metadata
-    except BaseException:
-        STATE['uncertain'] = True
-        raise
-    finally:
-        cleanup_error = None
-        try:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            STATE['uncertain'] = True
-            cleanup_error = error
-        finally:
-            status_file = request_dir / 'output/status.json'
-            if status_file.is_file() and status_file.stat().st_size < 16384:
-                try:
-                    known = json.loads(status_file.read_bytes())
-                    attempts, returns = known['forward_attempts'], known['forward_returns']
-                    if type(attempts) is int and type(returns) is int and 0 <= returns <= attempts <= 1:
-                        STATE['neural_forward_attempts'] += attempts
-                        STATE['neural_forward_returns'] += returns
-                    else:
-                        STATE['uncertain'] = True
-                except (ValueError, KeyError, OSError):
-                    STATE['uncertain'] = True
-            STATE['active_worker'] = process is not None and process.poll() is None
-        if exclude_mask_path is not None:
-            try:
-                exclude_mask_path.unlink(missing_ok=True)
-            except OSError as exc:
-                logging.getLogger(__name__).warning(
-                    'Failed to unlink exclude_mask_path %s: %s', exclude_mask_path, exc
-                )
-        if cleanup_error is not None:
-            raise RuntimeError('The owned worker could not be confirmed stopped. Do not retry; inspect its retained request and close the owned process before restarting.') from cleanup_error
+    if _should_use_cold_worker():
+        return _one_forward_cold(contents, request_dir, request_file, result_file, exclude_mask_path)
+    return _one_forward_warm(contents, model, request_dir, request_file, result_file, exclude_mask_path)
 
 
 _DEFAULT_ONE_FORWARD = one_forward

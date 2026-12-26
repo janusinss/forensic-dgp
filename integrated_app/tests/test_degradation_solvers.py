@@ -1206,10 +1206,16 @@ class DegradationRoutesE2ETests(_E2ERouteTestBase):
         derived_loc = _decode_png_bytes(zip_loc['derived-native.png'])
         self.assertTrue(np.array_equal(derived_loc[~mb_mask], local_mb[~mb_mask]))
 
-        # Flat 8x8 privacy mosaic -> still takes Gaussian/pixelation privacy route (never macroblock_*)
+        # Flat 8x8 privacy mosaic -> adaptive_bspline_ddnm_v2 (Phase 3) or legacy Gaussian/pixelation route (never macroblock_*)
         flat_mosaic = _make_flat_mosaic(_make_clean_portrait(192, 192, seed=96), block=8)
         res_flat = self._restore_picture(png(flat_mosaic))
-        self.assertIn(res_flat['metadata']['automatic_preparation']['route'], ('picture_region_gaussian', 'face_gaussian'))
+        auto_flat = res_flat['metadata']['automatic_preparation']
+        route_flat = auto_flat['route']
+        self.assertIn(route_flat, ('adaptive_bspline_ddnm_v2', 'picture_region_gaussian', 'face_gaussian'))
+        if route_flat == 'adaptive_bspline_ddnm_v2':
+            self.assertIs(auto_flat.get('legacy_gaussian_skipped'), True)
+            self.assertTrue(math.isfinite(float(auto_flat['pixelation_grid_period_px'])))
+            self.assertGreater(float(auto_flat['pixelation_grid_period_px']), 0.0)
 
         # Clean LANCZOS portrait -> direct route
         clean = _make_clean_portrait(192, 192, seed=97)
@@ -1498,26 +1504,26 @@ class RealTestImagesE2ETests(_E2ERouteTestBase):
         self.assertGreater(float(np.any(derived[~mask] != orig[~mask], axis=1).mean()), 0.70)
 
     def test_wild4_routes_picture_region_gaussian_radius_3_5_uniform_crop(self):
-        body = self._restore_picture(self._read_fixture('wild4.png'), filename='wild4.png')
+        raw_bytes = self._read_fixture('wild4.png')
+        body = self._restore_picture(raw_bytes, filename='wild4.png')
         meta = body['metadata']
         auto = meta['automatic_preparation']
-        self.assertEqual(auto['route'], 'picture_region_gaussian')
-        self.assertTrue(auto['uniform_crop_smoothing'])
-        self.assertGreater(auto['crop_Gaussian_radius_native'], 2.5)
-        pic_pix = meta['picture_pixelation']
-        self.assertEqual(pic_pix['Gaussian_radius_at256'], 3.5)
+        self.assertEqual(auto['route'], 'adaptive_bspline_ddnm_v2')
+        self.assertIs(auto.get('legacy_gaussian_skipped'), True)
+        period = float(auto['pixelation_grid_period_px'])
+        conf = float(auto['pixelation_grid_confidence'])
+        self.assertTrue(math.isfinite(period) and period > 0.0)
+        self.assertTrue(math.isfinite(conf) and conf > 0.0)
+        self.assertFalse(auto.get('uniform_crop_smoothing', False))
+        self.assertFalse(meta.get('preparation_applied', False))
 
+        # Legacy Gaussian skipped: selected input stays bit-exact with uploaded wild4.png
+        self.assertEqual(meta['selected_input_sha256'], _sha256(raw_bytes))
         zip_entries = _decode_zip_from_data_url(body['bundle'])
-        mask = _decode_mask_bytes(zip_entries['full-image-pixelation-mask.png'])
-        full_smoothed = _decode_png_bytes(zip_entries['full-image-smoothed.png'])
-        orig = _decode_png_bytes(zip_entries['original-native.png'])
-        derived = _decode_png_bytes(zip_entries['derived-native.png'])
-        self.assertTrue(mask.any())
-        self.assertTrue(np.array_equal(full_smoothed[~mask], orig[~mask]))
-        from implementation.automatic_preparation import apply_uniform_crop_gaussian
-        expected_uniform = apply_uniform_crop_gaussian(orig, auto['crop_Gaussian_radius_native'])
-        np.testing.assert_array_equal(derived, expected_uniform)
-        self.assertGreater(float(np.any(derived[~mask] != orig[~mask], axis=1).mean()), 0.70)
+        self.assertIn('original-native.png', zip_entries)
+        np.testing.assert_array_equal(_decode_png_bytes(zip_entries['original-native.png']), _decode_png_bytes(raw_bytes))
+        if 'derived-native.png' in zip_entries:
+            np.testing.assert_array_equal(_decode_png_bytes(zip_entries['derived-native.png']), _decode_png_bytes(raw_bytes))
 
     def test_wild1_wild2_and_synthetic_data_6_routes(self):
         expected = (
@@ -1577,7 +1583,7 @@ class RealTestImagesE2ETests(_E2ERouteTestBase):
         """Verify Step 5 winners route #7, #9, #10 cleanly."""
         self._run_synthetic_step5_checks((
             ('synthetic_data_7.png', 'compound_artifact_preparation', ('macroblock_hevc',), {'picture_region_gaussian'}),
-            ('synthetic_data_9.png', 'noise_denoise', ('noise_denoise',), set()),
+            ('synthetic_data_9.png', 'compound_artifact_preparation', ('noise_denoise', 'dark_socket_lift'), set()),
             ('synthetic_data_10.png', 'compound_artifact_preparation', ('haze_dehaze', 'macroblock_fbcnn'), set()),
         ))
 

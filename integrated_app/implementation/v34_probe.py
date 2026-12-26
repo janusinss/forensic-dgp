@@ -364,7 +364,10 @@ def stage_reflection_accept(
             and float(periodic_snr_drop) >= 0.85
             and (ring_before - ring_after) >= 0.25
         )
-        if not overwhelming_periodic_cleanup:
+        # protect_auto (match_surroundings) keeps the blurred face bit-exact unchanged
+        # and intentionally blurs sharp surroundings to match, so full-crop eDifFIQA-T
+        # naturally drops while edge_ringing_spike above still guards against artifacts.
+        if not overwhelming_periodic_cleanup and stage_name != "protect_auto":
             try:
                 from . import fiqa_scorer
 

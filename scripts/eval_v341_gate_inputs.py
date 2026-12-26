@@ -683,37 +683,124 @@ def _count_dev_syn_paired_flips(
     return {"flips": int(flips), "total": int(total), "eval_v3_reported_flips": int(eval_v3_flips)}
 
 
+def _embed_native_cases_by_ref(
+    cases: Sequence[Dict[str, Any]],
+    img_map: Mapping[str, Any],
+    arcface_model: Any,
+    device: str,
+) -> Dict[str, Dict[str, Any]]:
+    """Compute valid ArcFace embeddings grouped by reference_id -> case_id."""
+    from collections import defaultdict
+    import numpy as np
+    import torch
+
+    out: Dict[str, Dict[str, Any]] = defaultdict(dict)
+    with torch.no_grad():
+        for case in cases:
+            cid = case["id"]
+            arr = img_map.get(cid)
+            if arr is None:
+                continue
+            t = torch.from_numpy(np.asarray(arr, dtype=np.float32).transpose(2, 0, 1).copy() / 255.0)[None].to(device)
+            emb, valid = arcface_model.embed(t)
+            if valid.any():
+                out[str(case["reference_id"])][str(cid)] = emb[0].detach().cpu().numpy().astype(np.float32)
+    return dict(out)
+
+
+def _save_native_embeddings_cache(
+    path: Path,
+    embs_by_ref: Mapping[str, Mapping[str, Any]],
+    baseline_npz_sha256: str,
+) -> None:
+    """Persist DEV-Native baseline ArcFace embeddings without pickle for --skip-dev-baseline parity."""
+    import numpy as np
+
+    rows: List[Tuple[str, str, Any]] = []
+    for ref_id in sorted(embs_by_ref.keys()):
+        case_map = embs_by_ref[ref_id]
+        for cid in sorted(case_map.keys()):
+            emb = np.asarray(case_map[cid], dtype=np.float32).reshape(-1)
+            if emb.size > 0 and np.isfinite(emb).all():
+                rows.append((str(ref_id), str(cid), emb))
+
+    if rows:
+        ref_ids = np.asarray([r for r, _, _ in rows], dtype=str)
+        case_ids = np.asarray([c for _, c, _ in rows], dtype=str)
+        embeddings = np.stack([e for _, _, e in rows], axis=0).astype(np.float32)
+    else:
+        ref_ids = np.empty((0,), dtype="<U1")
+        case_ids = np.empty((0,), dtype="<U1")
+        embeddings = np.empty((0, 0), dtype=np.float32)
+
+    sha_arr = np.asarray([str(baseline_npz_sha256)], dtype=str)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        np.savez(
+            f,
+            ref_ids=ref_ids,
+            case_ids=case_ids,
+            embeddings=embeddings,
+            baseline_npz_sha256=sha_arr,
+        )
+
+
+def _load_native_embeddings_cache(path: Path, expected_baseline_npz_sha256: str) -> Dict[str, Dict[str, Any]]:
+    """Load and validate cached DEV-Native baseline ArcFace embeddings (allow_pickle=False)."""
+    from collections import defaultdict
+    import numpy as np
+
+    required_keys = {"ref_ids", "case_ids", "embeddings", "baseline_npz_sha256"}
+    with np.load(path, allow_pickle=False) as data:
+        missing = required_keys - set(data.files)
+        if missing:
+            raise ValueError(f"DEV-Native baseline embeddings cache {path} missing keys: {sorted(missing)}")
+        sha_arr = data["baseline_npz_sha256"]
+        actual_sha = str(sha_arr.reshape(-1)[0]) if sha_arr.size >= 1 else ""
+        if actual_sha != expected_baseline_npz_sha256:
+            raise ValueError(
+                f"DEV-Native baseline embeddings cache {path} SHA-256 mismatch: "
+                f"cached={actual_sha!r}, expected={expected_baseline_npz_sha256!r}. "
+                "Re-run without --skip-dev-baseline to regenerate baseline cache."
+            )
+        ref_ids = data["ref_ids"]
+        case_ids = data["case_ids"]
+        embeddings = data["embeddings"]
+
+    if embeddings.ndim != 2 or not np.issubdtype(embeddings.dtype, np.floating) or not np.isfinite(embeddings).all():
+        raise ValueError(f"DEV-Native baseline embeddings cache {path} contains invalid or non-finite embeddings.")
+    if ref_ids.ndim != 1 or case_ids.ndim != 1 or len(ref_ids) != len(case_ids) or len(ref_ids) != embeddings.shape[0]:
+        raise ValueError(f"DEV-Native baseline embeddings cache {path} has mismatched array lengths.")
+
+    out: Dict[str, Dict[str, Any]] = defaultdict(dict)
+    for i in range(len(case_ids)):
+        out[str(ref_ids[i])][str(case_ids[i])] = np.asarray(embeddings[i], dtype=np.float32)
+    return dict(out)
+
+
 def _count_native_same_id_flips(
     cases: Sequence[Dict[str, Any]],
     cand_imgs: Mapping[str, Any],
     base_imgs: Mapping[str, Any],
     arcface_model: Any,
     device: str,
+    *,
+    base_embs: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compare baseline vs candidate same-ID pair cosines on DEV-Native-CCTV."""
-    from collections import defaultdict
     import numpy as np
-    import torch
 
-    if arcface_model is None or not base_imgs:
+    if arcface_model is None or (base_embs is None and not base_imgs):
         return {"flips": 0, "total": 0}
 
-    def _embed_by_ref(img_map: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-        out: Dict[str, Dict[str, Any]] = defaultdict(dict)
-        with torch.no_grad():
-            for case in cases:
-                cid = case["id"]
-                arr = img_map.get(cid)
-                if arr is None:
-                    continue
-                t = torch.from_numpy(np.asarray(arr, dtype=np.float32).transpose(2, 0, 1).copy() / 255.0)[None].to(device)
-                emb, valid = arcface_model.embed(t)
-                if valid.any():
-                    out[case["reference_id"]][cid] = emb[0].detach().cpu().numpy()
-        return out
-
-    b_embs = _embed_by_ref(base_imgs)
-    c_embs = _embed_by_ref(cand_imgs)
+    b_embs = (
+        base_embs
+        if base_embs is not None
+        else _embed_native_cases_by_ref(cases, base_imgs, arcface_model, device)
+    )
+    if not b_embs:
+        return {"flips": 0, "total": 0}
+    c_embs = _embed_native_cases_by_ref(cases, cand_imgs, arcface_model, device)
     flips = 0
     total = 0
     for ref_id, b_map in b_embs.items():
@@ -810,6 +897,7 @@ def _run_dry_run_schema_check(args: argparse.Namespace, out_dir: Path) -> int:
             "dev_syn_baseline_json": None if args.only_pixelation_benchmark else str(out_dir / "dev_syn_baseline.json"),
             "dev_native_candidate_json": None if args.only_pixelation_benchmark else str(out_dir / "dev_native_candidate.json"),
             "dev_native_baseline_json": None if args.only_pixelation_benchmark else str(out_dir / "dev_native_baseline.json"),
+            "dev_native_baseline_embeddings_npz": None if args.only_pixelation_benchmark else str(out_dir / "dev_native_baseline_embeddings.npz"),
             "identity_flip_json": None if args.only_pixelation_benchmark else str(out_dir / "identity_flip_guardrail.json"),
             "contact_sheets_dir": str(contact_dir) if contact_dir else None,
         },
@@ -1038,8 +1126,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     ds_base_path = args.out_dir / "dev_syn_baseline.json"
     dn_base_path = args.out_dir / "dev_native_baseline.json"
+    dn_base_emb_path = args.out_dir / "dev_native_baseline_embeddings.npz"
     dn_base_imgs: Dict[str, Any] = {}
-    if not (args.skip_dev_baseline and ds_base_path.is_file() and dn_base_path.is_file()):
+    dn_base_embs: Optional[Dict[str, Dict[str, Any]]] = None
+    skip_baseline = bool(args.skip_dev_baseline and ds_base_path.is_file() and dn_base_path.is_file())
+    if skip_baseline:
+        if arcface_model is not None:
+            if not dn_base_emb_path.is_file():
+                raise ValueError(
+                    f"--skip-dev-baseline requires cached DEV-Native baseline ArcFace embeddings at "
+                    f"{dn_base_emb_path} to compute identity_flip_guardrail.json fail-closed. "
+                    "Re-run without --skip-dev-baseline to generate the baseline JSONs and embedding cache."
+                )
+            base_sha = _sha256_file(args.baseline_npz)
+            dn_base_embs = _load_native_embeddings_cache(dn_base_emb_path, base_sha)
+            print(f"[EVAL V3.4.1] Loaded cached DEV-Native baseline embeddings from {dn_base_emb_path}")
+    else:
         base_model = _load_v34_model(args.codeformer_path, args.baseline_npz, device)
         base_runner = make_v3_runner(base_model)
         print(f"[EVAL V3.4.1] Evaluating baseline on DEV-Syn ({len(dev_syn_cases)} cases)...")
@@ -1065,12 +1167,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         _inject_fiqa_ediffiqa_t(dn_base, dev_native_cases, dn_base_imgs)
         _write_json(dn_base_path, dn_base)
+        if arcface_model is not None:
+            base_sha = _sha256_file(args.baseline_npz)
+            dn_base_embs = _embed_native_cases_by_ref(dev_native_cases, dn_base_imgs, arcface_model, device)
+            _save_native_embeddings_cache(dn_base_emb_path, dn_base_embs, base_sha)
+            print(f"[EVAL V3.4.1] Wrote {dn_base_emb_path}")
         del base_model
 
     ev3_ds_flips = int(ds_cand.get("png_floor", {}).get("overall", {}).get("catastrophic_id_flips") or 0)
     ds_flip_stats = _count_dev_syn_paired_flips(dev_syn_cases, ds_cand_imgs, arcface_model, device, ev3_ds_flips)
     pix_flip_stats = pix_cand.get("identity_flip_stats", {"flips": 0, "total": 0})
-    nat_flip_stats = _count_native_same_id_flips(dev_native_cases, dn_cand_imgs, dn_base_imgs, arcface_model, device)
+    nat_flip_stats = _count_native_same_id_flips(
+        dev_native_cases,
+        dn_cand_imgs,
+        dn_base_imgs,
+        arcface_model,
+        device,
+        base_embs=dn_base_embs,
+    )
 
     total_flips = int(ds_flip_stats["flips"]) + int(pix_flip_stats["flips"]) + int(nat_flip_stats["flips"])
     total_pairs = int(ds_flip_stats["total"]) + int(pix_flip_stats["total"]) + int(nat_flip_stats["total"])

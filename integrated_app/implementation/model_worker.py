@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import gc
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import stat
+import sys
 import time
 
 from .runtime import MAX_IMAGE_BYTES, decode_crop, delivered_views, load_frozen_cpu_restorer, model_contract, need, prepare_crop
@@ -1291,7 +1294,46 @@ def _load_exclude_mask(path_str: str):
     return arr > 0
 
 
-def run_request(request):
+def _configure_torch_threads(torch_mod) -> int:
+    """Configure Torch CPU thread count from env, clamped to [1, 4]."""
+    threads_raw = os.environ.get("DGP_TORCH_THREADS") or os.environ.get("OMP_NUM_THREADS")
+    torch_threads = 4
+    if threads_raw is not None:
+        try:
+            torch_threads = max(1, min(4, int(str(threads_raw).strip())))
+        except (TypeError, ValueError):
+            torch_threads = 4
+    torch_mod.set_num_threads(torch_threads)
+    return torch_threads
+
+
+def _write_result_atomic(result_path: Path, result: dict) -> None:
+    """Atomically persist result JSON using a temporary file and os.replace."""
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = result_path.with_name(result_path.name + ".tmp")
+    try:
+        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+            json.dump(result, stream, sort_keys=True, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, result_path)
+    except Exception:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _emit_proto(proto_out, payload: dict) -> None:
+    """Write one flushed NDJSON protocol line to the preserved stdout stream."""
+    proto_out.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    proto_out.flush()
+
+
+def run_request(request, *, warm_net=None):
     """Execute {input_path, model, output_dir, ...}; return RAW/PNG paths and metadata."""
     need(type(request) is dict, "Expected request dict.")
     req_keys = set(request)
@@ -1317,6 +1359,10 @@ def run_request(request):
     if "clean_control" in request and request["clean_control"] is not None:
         need(type(request["clean_control"]) is bool, "clean_control must be a bool or null.")
     contract = model_contract(request["model"])
+    if warm_net is not None:
+        provenance = getattr(warm_net, "provenance", None)
+        if isinstance(provenance, dict) and provenance.get("model") is not None:
+            need(provenance["model"] == request["model"], "Warm worker model mismatch.")
     output = Path(request["output_dir"]).absolute()
     output.mkdir(parents=True, exist_ok=True)
     need(output.is_dir() and not output.is_symlink(), "Ordinary output directory required.")
@@ -1324,14 +1370,14 @@ def run_request(request):
     counters = {"forward_attempts": 0, "forward_returns": 0}
     _write_status(output, phase, counters)
     try:
-        return _execute_request(request, contract, output, counters)
+        return _execute_request(request, contract, output, counters, warm_net=warm_net)
     except Exception as exc:
         status = json.loads((output / "status.json").read_text(encoding="utf-8"))
         _write_status(output, status["phase"], counters, error=exc)
         raise
 
 
-def _execute_request(request, contract, output, counters):
+def _execute_request(request, contract, output, counters, *, warm_net=None):
     source = Path(request["input_path"]).absolute()
     info = source.lstat()
     need(stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
@@ -1361,14 +1407,8 @@ def _execute_request(request, contract, output, counters):
         prepare_pixelation_bspline,
     )
 
-    _threads_raw = os.environ.get("DGP_TORCH_THREADS") or os.environ.get("OMP_NUM_THREADS")
-    _torch_threads = 4
-    if _threads_raw is not None:
-        try:
-            _torch_threads = max(1, min(4, int(str(_threads_raw).strip())))
-        except (TypeError, ValueError):
-            _torch_threads = 4
-    torch.set_num_threads(_torch_threads)
+    if warm_net is None:
+        _configure_torch_threads(torch)
     started = time.monotonic()
 
     def _call_restore_canvas(net_obj, c_in, obs_in, *, verify_weights=False, auto_pix=False, clean_ctrl=None):
@@ -1395,8 +1435,10 @@ def _execute_request(request, contract, output, counters):
     png_512_path = None
 
     if clean_control is True:
-        net = load_frozen_cpu_restorer(request["model"])
+        net = warm_net if warm_net is not None else load_frozen_cpu_restorer(request["model"])
         with torch.no_grad():
+            if warm_net is not None:
+                warm_net._validate_fast_invariants()
             counters["forward_attempts"] = 1
             _write_status(output, "forward_entered", counters)
             raw_full_bg = _call_restore_canvas(
@@ -1408,6 +1450,8 @@ def _execute_request(request, contract, output, counters):
                 clean_ctrl=True,
             )
             counters["forward_returns"] = 1
+            if warm_net is not None:
+                warm_net._validate_fast_invariants()
             _write_status(output, "forward_returned", counters)
         raw_full_bg = np.clip(raw_full_bg.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
         if not observed.all():
@@ -1477,13 +1521,15 @@ def _execute_request(request, contract, output, counters):
             v34_probe_info,
         )
 
-        net = load_frozen_cpu_restorer(request["model"])
+        net = warm_net if warm_net is not None else load_frozen_cpu_restorer(request["model"])
         with torch.no_grad():
+            if warm_net is not None:
+                warm_net._validate_fast_invariants()
             counters["forward_attempts"] = 1
             _write_status(output, "forward_entered", counters)
-            # Single-shot isolated worker: load_frozen_cpu_restorer() just completed full 859-tensor
-            # canonical SHA-256 validate_invariants() above; explicitly opt out of redundant re-hashing
-            # while still enforcing _validate_fast_invariants() pre- and post-forward.
+            # Cold isolated worker: load_frozen_cpu_restorer() completed full 859-tensor
+            # canonical SHA-256 validate_invariants(). Warm daemon worker: startup completed
+            # full validate_invariants() and we enforce _validate_fast_invariants() pre/post.
             # Run with auto_pixelation=False here so B-spline/DDNM never double-process.
             raw_aligned = _call_restore_canvas(
                 net,
@@ -1494,6 +1540,8 @@ def _execute_request(request, contract, output, counters):
                 clean_ctrl=clean_control,
             )
             counters["forward_returns"] = 1
+            if warm_net is not None:
+                warm_net._validate_fast_invariants()
             _write_status(output, "forward_returned", counters)
 
         in_aligned = None
@@ -1730,20 +1778,115 @@ def _execute_request(request, contract, output, counters):
     return out_payload
 
 
+def _serve_loop(served_model: str) -> int:
+    """Run persistent NDJSON worker daemon serving a single frozen model instance."""
+    proto_out = sys.stdout
+    pid = os.getpid()
+    with contextlib.redirect_stdout(sys.stderr):
+        model_contract(served_model)
+        import torch
+
+        _configure_torch_threads(torch)
+        load_started = time.monotonic()
+        net = load_frozen_cpu_restorer(served_model)
+        load_sec = time.monotonic() - load_started
+        _emit_proto(
+            proto_out,
+            {"event": "ready", "pid": pid, "model": served_model, "load_sec": round(load_sec, 4)},
+        )
+
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            job_started = time.monotonic()
+            try:
+                cmd_msg = json.loads(line)
+                need(isinstance(cmd_msg, dict), "Expected JSON object command.")
+                if "cmd" in cmd_msg:
+                    need(cmd_msg == {"cmd": "shutdown"}, "Unsupported daemon command.")
+                    _emit_proto(proto_out, {"event": "shutdown", "ok": True, "pid": pid})
+                    return 0
+                need(
+                    set(cmd_msg) == {"request_path", "result_path"},
+                    "Expected request_path and result_path keys.",
+                )
+                req_path_raw = cmd_msg["request_path"]
+                res_path_raw = cmd_msg["result_path"]
+                need(
+                    isinstance(req_path_raw, str) and bool(req_path_raw)
+                    and isinstance(res_path_raw, str) and bool(res_path_raw),
+                    "request_path and result_path must be non-empty strings.",
+                )
+                req_path = Path(req_path_raw)
+                res_path = Path(res_path_raw)
+                req_info = req_path.lstat()
+                need(
+                    stat.S_ISREG(req_info.st_mode)
+                    and not stat.S_ISLNK(req_info.st_mode)
+                    and not getattr(req_info, "st_file_attributes", 0) & 1024
+                    and 0 < req_info.st_size <= 16384,
+                    "Bounded ordinary request JSON required.",
+                )
+                request = json.loads(req_path.read_text(encoding="utf-8"))
+                need(isinstance(request, dict), "Expected request dict.")
+                need(
+                    request.get("model") == served_model,
+                    f"Model mismatch: daemon serves {served_model!r}, got {request.get('model')!r}.",
+                )
+                result = run_request(request, warm_net=net)
+                _write_result_atomic(res_path, result)
+                elapsed = time.monotonic() - job_started
+                _emit_proto(
+                    proto_out,
+                    {
+                        "event": "done",
+                        "ok": True,
+                        "elapsed_sec": round(elapsed, 4),
+                        "pid": pid,
+                        "result_path": str(res_path),
+                    },
+                )
+            except Exception as exc:
+                elapsed = time.monotonic() - job_started
+                _emit_proto(
+                    proto_out,
+                    {
+                        "event": "done",
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "elapsed_sec": round(elapsed, 4),
+                        "pid": pid,
+                    },
+                )
+            finally:
+                if hasattr(net, "last_y_512"):
+                    net.last_y_512 = None
+                gc.collect()
+    return 0
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="One frozen CPU restoration request.")
-    parser.add_argument("--request", required=True, type=Path)
-    parser.add_argument("--result", required=True, type=Path)
+    parser = argparse.ArgumentParser(description="Frozen CPU restoration worker (single-shot or persistent daemon).")
+    parser.add_argument("--request", type=Path)
+    parser.add_argument("--result", type=Path)
+    parser.add_argument("--serve", action="store_true")
+    parser.add_argument("--model", type=str)
     args = parser.parse_args(argv)
+    if args.serve:
+        if args.request is not None or args.result is not None:
+            parser.error("--serve is mutually exclusive with --request and --result.")
+        if not args.model:
+            parser.error("--serve requires --model.")
+        return _serve_loop(args.model)
+    if args.model is not None:
+        parser.error("--model is only valid with --serve.")
+    if args.request is None or args.result is None:
+        parser.error("Single-shot mode requires both --request and --result.")
     need(0 < args.request.stat().st_size <= 16384, "Bounded request JSON required.")
     request = json.loads(args.request.read_text(encoding="utf-8"))
     result = run_request(request)
-    args.result.parent.mkdir(parents=True, exist_ok=True)
-    temporary = args.result.with_name(args.result.name + ".tmp")
-    with temporary.open("x", encoding="utf-8", newline="\n") as stream:
-        json.dump(result, stream, sort_keys=True, indent=2)
-        stream.write("\n")
-    os.replace(temporary, args.result)
+    _write_result_atomic(args.result, result)
     return 0
 
 
