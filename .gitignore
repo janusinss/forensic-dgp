@@ -196,3 +196,9 @@ verify_cookie*.txt
 
 # Downloaded impeccable engine binaries are never committed (launcher fetches and verifies them)
 **/impeccable/scripts/bin/
+
+# Local AGY skills, instructions, and workflow artifacts
+/taste/*/source.*
+
+# Local AGY skills, instructions, and workflow artifacts
+/references/
