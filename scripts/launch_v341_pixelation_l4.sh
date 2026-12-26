@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# V3.4.1 Pixelation-Aware Preconditioner Training & Promotion Gate Launcher (L4 VM)
+# V3.4.1 Pixelation-Aware Preconditioner Training & Promotion Gate Launcher (L4/T4 VM)
 # Warm-starts from production v34_precond_modules.npz with frozen codeformer.pth.
 # Never promotes unverified checkpoints; final step runs fail-closed gate_v341_candidate.py.
+
+SKIP_EVAL=0
+for arg in "$@"; do
+  case "${arg}" in
+    --skip-eval) SKIP_EVAL=1 ;;
+    *)
+      echo "[PREFLIGHT FAIL] Unknown argument: ${arg} (supported: --skip-eval)" >&2
+      exit 1
+      ;;
+  esac
+done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
@@ -13,6 +24,11 @@ DATA_DIR="${DATA_DIR:-dataset/ffhq512}"
 MANIFESTS_DIR="${MANIFESTS_DIR:-manifests}"
 DEV_MANIFEST="${DEV_MANIFEST:-outputs/codeformer_restoration_v3_eval/dev_syn_240/manifest.json}"
 NATIVE_CCTV_DIR="${NATIVE_CCTV_DIR:-}"
+QMUL_JSON="${QMUL_JSON:-}"
+QMUL_CROPS_DIR="${QMUL_CROPS_DIR:-}"
+CHOKEPOINT_JSON="${CHOKEPOINT_JSON:-}"
+CHOKEPOINT_CROPS_DIR="${CHOKEPOINT_CROPS_DIR:-}"
+COHORT_MANIFEST="${COHORT_MANIFEST:-outputs/pixelation_ablation_v1/cohort_manifest.json}"
 
 CODEFORMER_PATH="${CODEFORMER_PATH:-integrated_app/models/implementation/codeformer.pth}"
 WARM_INIT_NPZ="${WARM_INIT_NPZ:-integrated_app/models/implementation/v34_precond_modules.npz}"
@@ -22,6 +38,10 @@ ARCFACE_ONNX="${ARCFACE_ONNX:-${HOME}/.insightface/models/buffalo_l/w600k_r50.on
 OUT_ROOT="${OUT_ROOT:-outputs/codeformer_restoration_v341_pixelation}"
 S2_OUT="${OUT_ROOT}/stage2v4_pix"
 SOUP_OUT="${OUT_ROOT}/soup_v341"
+CONTACT_SHEETS_DIR="${CONTACT_SHEETS_DIR:-${OUT_ROOT}/contact_sheets}"
+AUTO_EVAL_GATE_INPUTS="${AUTO_EVAL_GATE_INPUTS:-1}"
+EVAL_DEVICE="${EVAL_DEVICE:-cuda}"
+USE_BF16="${USE_BF16:-auto}"
 
 BATCH_SIZE="${BATCH_SIZE:-16}"
 GRAD_ACCUM="${GRAD_ACCUM:-2}"
@@ -106,6 +126,27 @@ if [[ -f "${S2_OUT}/latest.pt" ]]; then
   RESUME_ARGS+=(--resume "${S2_OUT}/latest.pt")
 fi
 
+BF16_ARGS=()
+case "${USE_BF16}" in
+  1|true|TRUE)
+    BF16_ARGS+=(--bf16)
+    ;;
+  0|false|FALSE)
+    ;;
+  auto|AUTO)
+    if "${PYTHON_BIN}" -c "import sys, torch; sys.exit(0 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else 1)" >/dev/null 2>&1; then
+      BF16_ARGS+=(--bf16)
+      echo "[PREFLIGHT OK] BF16 supported; enabling --bf16"
+    else
+      echo "[PREFLIGHT OK] BF16 unsupported (e.g. T4 or CPU); omitting --bf16"
+    fi
+    ;;
+  *)
+    echo "[PREFLIGHT FAIL] Invalid USE_BF16=${USE_BF16} (expected auto|1|0)" >&2
+    exit 1
+    ;;
+esac
+
 echo "=== Stage 2v4 (V3.4.1 Pixelation-Aware Fine-Tuning, frozen CodeFormer) ==="
 "${PYTHON_BIN}" -m research.codeformer_restoration_v3.train_v3 \
   --stage 2v4 \
@@ -131,7 +172,7 @@ echo "=== Stage 2v4 (V3.4.1 Pixelation-Aware Fine-Tuning, frozen CodeFormer) ===
   --mid-npz-every "${MID_NPZ_EVERY}" \
   --num-workers "${NUM_WORKERS}" \
   --seed "${SEED}" \
-  --bf16 \
+  "${BF16_ARGS[@]}" \
   --grad-checkpoint \
   "${EXTRA_NATIVE_ARGS[@]}" \
   "${RESUME_ARGS[@]}"
@@ -165,11 +206,44 @@ if [[ ! -f "${CANDIDATE_NPZ}" ]]; then
   exit 1
 fi
 
+ALL_GATE_JSONS_EXIST=0
+if [[ -f "${PIX_CAND_JSON}" && -f "${DEV_SYN_CAND_JSON}" && -f "${DEV_SYN_BASE_JSON}" && -f "${DEV_NATIVE_CAND_JSON}" && -f "${DEV_NATIVE_BASE_JSON}" && -f "${IDENTITY_FLIP_JSON}" ]]; then
+  ALL_GATE_JSONS_EXIST=1
+fi
+
+if [[ "${SKIP_EVAL}" -eq 1 || "${AUTO_EVAL_GATE_INPUTS}" == "0" ]]; then
+  echo "[EVAL SKIP] Skipping scripts/eval_v341_gate_inputs.py (SKIP_EVAL=${SKIP_EVAL}, AUTO_EVAL_GATE_INPUTS=${AUTO_EVAL_GATE_INPUTS})"
+elif [[ "${ALL_GATE_JSONS_EXIST}" -eq 1 ]]; then
+  echo "[EVAL SKIP] All 6 gate input JSONs already exist under ${OUT_ROOT}"
+else
+  echo "=== Generating Gate Input JSONs (eval_v341_gate_inputs.py) ==="
+  EXTRA_EVAL_ARGS=()
+  if [[ -n "${QMUL_JSON}" ]]; then EXTRA_EVAL_ARGS+=(--qmul-json "${QMUL_JSON}"); fi
+  if [[ -n "${QMUL_CROPS_DIR}" ]]; then EXTRA_EVAL_ARGS+=(--qmul-crops-dir "${QMUL_CROPS_DIR}"); fi
+  if [[ -n "${CHOKEPOINT_JSON}" ]]; then EXTRA_EVAL_ARGS+=(--chokepoint-json "${CHOKEPOINT_JSON}"); fi
+  if [[ -n "${CHOKEPOINT_CROPS_DIR}" ]]; then EXTRA_EVAL_ARGS+=(--chokepoint-crops-dir "${CHOKEPOINT_CROPS_DIR}"); fi
+
+  "${PYTHON_BIN}" scripts/eval_v341_gate_inputs.py \
+    --candidate-npz "${CANDIDATE_NPZ}" \
+    --baseline-npz "${WARM_INIT_NPZ}" \
+    --codeformer-path "${CODEFORMER_PATH}" \
+    --cohort-manifest "${COHORT_MANIFEST}" \
+    --ablation-v2-receipt "${PIX_BASE_JSON}" \
+    --dev-syn-manifest "${DEV_MANIFEST}" \
+    --perceptual-dir "${PERCEPTUAL_DIR}" \
+    --arcface-onnx "${ARCFACE_ONNX}" \
+    --out-dir "${OUT_ROOT}" \
+    --contact-sheets-dir "${CONTACT_SHEETS_DIR}" \
+    --save-contact-sheets \
+    --device "${EVAL_DEVICE}" \
+    "${EXTRA_EVAL_ARGS[@]}"
+fi
+
 echo "=== Fail-Closed Promotion Gate ==="
 "${PYTHON_BIN}" scripts/gate_v341_candidate.py \
   --candidate-npz "${CANDIDATE_NPZ}" \
   --baseline-npz "${WARM_INIT_NPZ}" \
-  --cohort-manifest outputs/pixelation_ablation_v1/cohort_manifest.json \
+  --cohort-manifest "${COHORT_MANIFEST}" \
   --pixelation-candidate-json "${PIX_CAND_JSON}" \
   --pixelation-baseline-json "${PIX_BASE_JSON}" \
   --dev-syn-json "${DEV_SYN_CAND_JSON}" \

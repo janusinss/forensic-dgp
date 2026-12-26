@@ -1248,7 +1248,13 @@ def _write_status(output, phase, counters, error=None):
 
 
 _REQUIRED_REQUEST_KEYS = frozenset({"input_path", "model", "output_dir"})
-_OPTIONAL_REQUEST_KEYS = frozenset({"exclude_mask_path", "deliver_512", "full_context_feather"})
+_OPTIONAL_REQUEST_KEYS = frozenset({
+    "exclude_mask_path",
+    "deliver_512",
+    "full_context_feather",
+    "auto_pixelation",
+    "clean_control",
+})
 _ALLOWED_REQUEST_KEYS = _REQUIRED_REQUEST_KEYS | _OPTIONAL_REQUEST_KEYS
 
 
@@ -1306,6 +1312,10 @@ def run_request(request):
         need(type(request["deliver_512"]) is bool, "deliver_512 must be a bool.")
     if "full_context_feather" in request:
         need(type(request["full_context_feather"]) is bool, "full_context_feather must be a bool.")
+    if "auto_pixelation" in request:
+        need(type(request["auto_pixelation"]) is bool, "auto_pixelation must be a bool.")
+    if "clean_control" in request and request["clean_control"] is not None:
+        need(type(request["clean_control"]) is bool, "clean_control must be a bool or null.")
     contract = model_contract(request["model"])
     output = Path(request["output_dir"]).absolute()
     output.mkdir(parents=True, exist_ok=True)
@@ -1332,222 +1342,372 @@ def _execute_request(request, contract, output, counters):
         exclude_mask = _load_exclude_mask(request["exclude_mask_path"])
     deliver_512 = bool(request.get("deliver_512", False))
     full_context_feather = bool(request.get("full_context_feather", True))
+    auto_pixelation = request.get("auto_pixelation", True)
+    clean_control = request.get("clean_control", None)
 
     contents = source.read_bytes()
     rgb = decode_crop(contents)
     canvas, observed, _, geometry = prepare_crop(rgb)
 
+    import inspect as _inspect
     import cv2
     import numpy as np
     import torch
     from PIL import Image
+    from .runtime import (
+        apply_adaptive_ddnm_projection,
+        detect_pixelation_jpeg_blockiness,
+        estimate_pixelation_grid,
+        prepare_pixelation_bspline,
+    )
 
-    torch.set_num_threads(4)
+    _threads_raw = os.environ.get("DGP_TORCH_THREADS") or os.environ.get("OMP_NUM_THREADS")
+    _torch_threads = 4
+    if _threads_raw is not None:
+        try:
+            _torch_threads = max(1, min(4, int(str(_threads_raw).strip())))
+        except (TypeError, ValueError):
+            _torch_threads = 4
+    torch.set_num_threads(_torch_threads)
     started = time.monotonic()
 
-    aligned_canvas, aligned_obs, align_mat, pts106_aligned, align_info = _prepare_ffhq_alignment(canvas, observed)
-    # Probe the native unwarped RGB (never the Sim(2)-warped canvas, whose cubic interpolation inflates blur).
-    v34_probe_info = _probe_v34_safe(rgb)
-    pre_v34_canvas, glare_damp_info = _damp_specular_glare_pre_v34(
-        aligned_canvas,
-        aligned_obs,
-        pts106_aligned,
-        v34_probe_info,
-    )
-
-    net = load_frozen_cpu_restorer(request["model"])
-    with torch.no_grad():
-        counters["forward_attempts"] = 1
-        _write_status(output, "forward_entered", counters)
-        # Single-shot isolated worker: load_frozen_cpu_restorer() just completed full 859-tensor
-        # canonical SHA-256 validate_invariants() above; explicitly opt out of redundant re-hashing
-        # while still enforcing _validate_fast_invariants() pre- and post-forward.
-        if hasattr(net, "_validate_fast_invariants"):
-            raw_aligned = net.restore_canvas(pre_v34_canvas, observed=aligned_obs, verify_weights=False)
-        else:
-            raw_aligned = net.restore_canvas(pre_v34_canvas, observed=aligned_obs)
-        counters["forward_returns"] = 1
-        _write_status(output, "forward_returned", counters)
+    def _call_restore_canvas(net_obj, c_in, obs_in, *, verify_weights=False, auto_pix=False, clean_ctrl=None):
+        sig_params = _inspect.signature(net_obj.restore_canvas).parameters
+        accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        kw = {}
+        if accepts_var_kw or "verify_weights" in sig_params:
+            kw["verify_weights"] = verify_weights
+        if accepts_var_kw or "auto_pixelation" in sig_params:
+            kw["auto_pixelation"] = auto_pix
+        if accepts_var_kw or "clean_control" in sig_params:
+            kw["clean_control"] = clean_ctrl
+        return net_obj.restore_canvas(c_in, observed=obs_in, **kw)
 
     canvas_f = canvas.astype(np.float32) / np.float32(255.0)
-    in_aligned = None
-    if align_mat is not None:
-        raw_unwarped = cv2.warpAffine(
-            raw_aligned,
-            align_mat,
-            (256, 256),
-            flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_REFLECT_101,
-        )
-        raw_unwarped = np.clip(raw_unwarped, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
-        # Smooth distance-feathered interior ramp (>= 16 px inside aligned_obs & frame border)
-        # eliminates hard rotated rectangular box seams across hair/background on inverse warp.
-        obs_pad = np.pad(aligned_obs.astype(np.uint8), 1, mode="constant", constant_values=0)
-        dist_in = cv2.distanceTransform(obs_pad, cv2.DIST_L2, 5)[1:-1, 1:-1]
-        feather_px = np.float32(16.0)
-        t_feath = np.clip((dist_in - np.float32(1.0)) / feather_px, np.float32(0.0), np.float32(1.0))
-        aligned_feather = (t_feath * t_feath * (np.float32(3.0) - np.float32(2.0) * t_feath)).astype(np.float32)
-        in_aligned = cv2.warpAffine(
-            aligned_feather,
-            align_mat,
-            (256, 256),
-            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0.0,
-        )
-        in_aligned = np.clip(in_aligned, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
-        in_aligned_3 = in_aligned[..., None]
-        raw_full_bg = np.clip(
-            in_aligned_3 * raw_unwarped + (np.float32(1.0) - in_aligned_3) * canvas_f,
-            np.float32(0.0),
-            np.float32(1.0),
-        ).astype(np.float32, copy=False)
-    else:
-        raw_unwarped = raw_aligned
-        raw_full_bg = raw_unwarped
-
-    pts106_native = pts106_aligned
-    if align_mat is not None and pts106_aligned is not None:
-        inv_mat = cv2.invertAffineTransform(align_mat.astype(np.float32))
-        pts_h = np.hstack([pts106_aligned.astype(np.float32), np.ones((pts106_aligned.shape[0], 1), dtype=np.float32)])
-        pts106_native = (pts_h @ inv_mat.T).astype(np.float32)
-
-    restored_native_u8 = np.clip(np.rint(raw_full_bg * np.float32(255.0)), 0, 255).astype(np.uint8)
-    face_keep, p_soft, seg_native, _px_native, isolation_info = _compute_visible_face_components(
-        restored_native_u8,
-        observed,
-        pts106_native,
-        str(align_info.get("source", "none")),
-    )
-
+    px_telemetry = {
+        "pixelation_grid_period_px": None,
+        "pixelation_grid_confidence": 0.0,
+        "pixelation_prefilter": "none",
+        "pixelation_ddnm_sigma": 0.0,
+    }
     full_bg_path = None
     face_alpha_path = None
-    visibility_info = {"applied": False, "reason": "no_face_isolation"}
-    if face_keep is not None and p_soft is not None:
-        # Never let exclude_mask create a hard step discontinuity inside restoration_full_bg.png
-        # or collapse isolated visible face below 2,500 px.
-        alpha_full_bg = _build_guided_alpha_matte(
-            raw_full_bg,
-            face_keep,
-            p_soft,
+    png_512_path = None
+
+    if clean_control is True:
+        net = load_frozen_cpu_restorer(request["model"])
+        with torch.no_grad():
+            counters["forward_attempts"] = 1
+            _write_status(output, "forward_entered", counters)
+            raw_full_bg = _call_restore_canvas(
+                net,
+                canvas,
+                observed,
+                verify_weights=False,
+                auto_pix=True,
+                clean_ctrl=True,
+            )
+            counters["forward_returns"] = 1
+            _write_status(output, "forward_returned", counters)
+        raw_full_bg = np.clip(raw_full_bg.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
+        if not observed.all():
+            raw_full_bg = raw_full_bg.copy()
+            raw_full_bg[~observed] = canvas_f[~observed]
+        px_telemetry["pixelation_prefilter"] = "clean_noop"
+        align_info = {"applied": False, "source": "clean_control_fast_path"}
+        glare_damp_info = {"applied": False, "reason": "clean_control_fast_path"}
+        visibility_info = {"applied": False, "reason": "clean_control_fast_path"}
+        isolation_info = {
+            "applied": False,
+            "reason": "clean_control_fast_path",
+            "full_context_feather": full_context_feather,
+        }
+        raw_isolated = raw_full_bg.copy()
+        raw, pixels = delivered_views(raw_isolated, canvas, observed)
+        full_bg_path = output / "restoration_full_bg.png"
+        with full_bg_path.open("xb") as stream:
+            Image.fromarray(pixels).save(stream, format="PNG")
+        isolation_info["full_bg_file_sha256"] = hashlib.sha256(full_bg_path.read_bytes()).hexdigest()
+    else:
+        grid_info = None
+        jpeg_detected = False
+        align_input_canvas = canvas
+        if auto_pixelation:
+            grid_info = estimate_pixelation_grid(canvas, observed=observed)
+            px_conf = float(grid_info.get("confidence", 0.0))
+            px_telemetry["pixelation_grid_confidence"] = round(px_conf, 6) if math.isfinite(px_conf) else 0.0
+            if grid_info.get("suspected"):
+                high_conf = bool(grid_info.get("high_confidence", False))
+                if high_conf:
+                    jpeg_detected = bool(
+                        detect_pixelation_jpeg_blockiness(canvas, grid_info).get("jpeg_detected", False)
+                    )
+                align_input_canvas, prep_meta = prepare_pixelation_bspline(
+                    canvas,
+                    pixelation_detected=True,
+                    clean_control=False,
+                    grid_params=grid_info,
+                    jpeg_detected=jpeg_detected,
+                )
+                _canvas_std = float(canvas[observed].std(axis=0).max())
+                _prep_std = float(align_input_canvas[observed].std(axis=0).max())
+                if _canvas_std >= 2.0 and (_prep_std < 1.0 or _prep_std < 0.08 * _canvas_std):
+                    # Fail-closed guard: periodic 1-px impulse lattices collapse to flat under inner-core pooling.
+                    grid_info = None
+                    align_input_canvas = canvas
+                    jpeg_detected = False
+                    px_telemetry["pixelation_prefilter"] = "none"
+                    px_telemetry["pixelation_grid_period_px"] = None
+                    px_telemetry["pixelation_ddnm_sigma"] = 0.0
+                else:
+                    p_eff = grid_info.get("period_eff")
+                    if isinstance(p_eff, (int, float)) and math.isfinite(float(p_eff)) and float(p_eff) > 0.0:
+                        px_telemetry["pixelation_grid_period_px"] = round(float(p_eff), 4)
+                    px_telemetry["pixelation_prefilter"] = str(prep_meta.get("prefilter", "none"))
+
+        aligned_canvas, aligned_obs, align_mat, pts106_aligned, align_info = _prepare_ffhq_alignment(
+            align_input_canvas, observed
+        )
+        # Probe the native unwarped RGB (never the Sim(2)-warped canvas, whose cubic interpolation inflates blur).
+        v34_probe_info = _probe_v34_safe(rgb)
+        pre_v34_canvas, glare_damp_info = _damp_specular_glare_pre_v34(
+            aligned_canvas,
+            aligned_obs,
+            pts106_aligned,
+            v34_probe_info,
+        )
+
+        net = load_frozen_cpu_restorer(request["model"])
+        with torch.no_grad():
+            counters["forward_attempts"] = 1
+            _write_status(output, "forward_entered", counters)
+            # Single-shot isolated worker: load_frozen_cpu_restorer() just completed full 859-tensor
+            # canonical SHA-256 validate_invariants() above; explicitly opt out of redundant re-hashing
+            # while still enforcing _validate_fast_invariants() pre- and post-forward.
+            # Run with auto_pixelation=False here so B-spline/DDNM never double-process.
+            raw_aligned = _call_restore_canvas(
+                net,
+                pre_v34_canvas,
+                aligned_obs,
+                verify_weights=False,
+                auto_pix=False,
+                clean_ctrl=clean_control,
+            )
+            counters["forward_returns"] = 1
+            _write_status(output, "forward_returned", counters)
+
+        in_aligned = None
+        if align_mat is not None:
+            raw_unwarped = cv2.warpAffine(
+                raw_aligned,
+                align_mat,
+                (256, 256),
+                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_REFLECT_101,
+            )
+            raw_unwarped = np.clip(raw_unwarped, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+            # Smooth distance-feathered interior ramp (>= 16 px inside aligned_obs & frame border)
+            # eliminates hard rotated rectangular box seams across hair/background on inverse warp.
+            obs_pad = np.pad(aligned_obs.astype(np.uint8), 1, mode="constant", constant_values=0)
+            dist_in = cv2.distanceTransform(obs_pad, cv2.DIST_L2, 5)[1:-1, 1:-1]
+            feather_px = np.float32(16.0)
+            t_feath = np.clip((dist_in - np.float32(1.0)) / feather_px, np.float32(0.0), np.float32(1.0))
+            aligned_feather = (t_feath * t_feath * (np.float32(3.0) - np.float32(2.0) * t_feath)).astype(np.float32)
+            in_aligned = cv2.warpAffine(
+                aligned_feather,
+                align_mat,
+                (256, 256),
+                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+            in_aligned = np.clip(in_aligned, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+            in_aligned_3 = in_aligned[..., None]
+            raw_full_bg = np.clip(
+                in_aligned_3 * raw_unwarped + (np.float32(1.0) - in_aligned_3) * canvas_f,
+                np.float32(0.0),
+                np.float32(1.0),
+            ).astype(np.float32, copy=False)
+        else:
+            raw_unwarped = raw_aligned
+            raw_full_bg = raw_unwarped
+
+        if (
+            auto_pixelation
+            and grid_info is not None
+            and grid_info.get("suspected")
+            and grid_info.get("high_confidence")
+        ):
+            raw_full_bg, ddnm_sigma_used = apply_adaptive_ddnm_projection(
+                raw_full_bg,
+                canvas,
+                grid_info,
+                sigma=None,
+                jpeg_detected=jpeg_detected,
+                bilateral_guard=True,
+            )
+            raw_full_bg = np.clip(raw_full_bg.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
+            if not observed.all():
+                raw_full_bg = raw_full_bg.copy()
+                raw_full_bg[~observed] = canvas_f[~observed]
+            if exclude_mask is not None:
+                raw_full_bg = raw_full_bg.copy()
+                raw_full_bg[exclude_mask] = canvas_f[exclude_mask]
+            if math.isfinite(float(ddnm_sigma_used)):
+                px_telemetry["pixelation_ddnm_sigma"] = round(float(ddnm_sigma_used), 4)
+
+        pts106_native = pts106_aligned
+        if align_mat is not None and pts106_aligned is not None:
+            inv_mat = cv2.invertAffineTransform(align_mat.astype(np.float32))
+            pts_h = np.hstack([pts106_aligned.astype(np.float32), np.ones((pts106_aligned.shape[0], 1), dtype=np.float32)])
+            pts106_native = (pts_h @ inv_mat.T).astype(np.float32)
+
+        restored_native_u8 = np.clip(np.rint(raw_full_bg * np.float32(255.0)), 0, 255).astype(np.uint8)
+        face_keep, p_soft, seg_native, _px_native, isolation_info = _compute_visible_face_components(
+            restored_native_u8,
             observed,
-            seg=seg_native,
-            exclude_mask=None,
+            pts106_native,
+            str(align_info.get("source", "none")),
         )
-        effective_iso_exclude = (
-            exclude_mask
-            if (exclude_mask is not None and int((face_keep & ~exclude_mask & observed).sum()) >= 2500)
-            else None
-        )
-        alpha = (
-            _build_guided_alpha_matte(
+
+        visibility_info = {"applied": False, "reason": "no_face_isolation"}
+        if face_keep is not None and p_soft is not None:
+            # Never let exclude_mask create a hard step discontinuity inside restoration_full_bg.png
+            # or collapse isolated visible face below 2,500 px.
+            alpha_full_bg = _build_guided_alpha_matte(
                 raw_full_bg,
                 face_keep,
                 p_soft,
                 observed,
                 seg=seg_native,
-                exclude_mask=effective_iso_exclude,
+                exclude_mask=None,
             )
-            if effective_iso_exclude is not None
-            else alpha_full_bg
-        )
-        raw_full_bg_enh, visibility_info = _enhance_visible_face_post_v34(
-            raw_full_bg,
-            alpha_full_bg,
-            seg_native,
-            v34_probe_info,
-            getattr(net, "last_telemetry", None),
-        )
-        alpha_3 = alpha[..., None]
-        neutral = np.float32(_NEUTRAL_GRAY_FLOAT)
-        raw_isolated = np.clip(
-            alpha_3 * raw_full_bg_enh + (np.float32(1.0) - alpha_3) * neutral,
-            np.float32(0.0),
-            np.float32(1.0),
-        ).astype(np.float32, copy=False)
-
-        if full_context_feather:
-            dist_out = cv2.distanceTransform((~face_keep).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
-            t_ctx = np.clip((np.float32(20.0) - dist_out) / np.float32(16.0), np.float32(0.0), np.float32(1.0))
-            w_ctx = (np.float32(0.5) - np.float32(0.5) * np.cos(np.float32(math.pi) * t_ctx)).astype(np.float32)
-            w_ctx_3 = w_ctx[..., None]
-            raw_full_bg_clean = np.clip(
-                w_ctx_3 * raw_full_bg_enh + (np.float32(1.0) - w_ctx_3) * canvas_f,
+            effective_iso_exclude = (
+                exclude_mask
+                if (exclude_mask is not None and int((face_keep & ~exclude_mask & observed).sum()) >= 2500)
+                else None
+            )
+            alpha = (
+                _build_guided_alpha_matte(
+                    raw_full_bg,
+                    face_keep,
+                    p_soft,
+                    observed,
+                    seg=seg_native,
+                    exclude_mask=effective_iso_exclude,
+                )
+                if effective_iso_exclude is not None
+                else alpha_full_bg
+            )
+            raw_full_bg_enh, visibility_info = _enhance_visible_face_post_v34(
+                raw_full_bg,
+                alpha_full_bg,
+                seg_native,
+                v34_probe_info,
+                getattr(net, "last_telemetry", None),
+            )
+            alpha_3 = alpha[..., None]
+            neutral = np.float32(_NEUTRAL_GRAY_FLOAT)
+            raw_isolated = np.clip(
+                alpha_3 * raw_full_bg_enh + (np.float32(1.0) - alpha_3) * neutral,
                 np.float32(0.0),
                 np.float32(1.0),
             ).astype(np.float32, copy=False)
-        else:
-            raw_full_bg_clean = raw_full_bg_enh
 
-        _, pixels_full_bg = delivered_views(raw_full_bg_clean, canvas, observed, rounding="rint")
-        face_inner = (cv2.erode(face_keep.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & observed
-        face_eval_support = face_inner if int(face_inner.sum()) >= 400 else (face_keep & observed)
-        if bool(face_eval_support.any()):
-            gray_face = cv2.cvtColor(pixels_full_bg, cv2.COLOR_RGB2GRAY).astype(np.float32)
-            face_bv = float(cv2.Laplacian(gray_face, cv2.CV_32F)[face_eval_support].var())
-            if math.isfinite(face_bv):
-                isolation_info["face_blur_variance"] = round(face_bv, 2)
-        full_bg_path = output / "restoration_full_bg.png"
-        with full_bg_path.open("xb") as stream:
-            Image.fromarray(pixels_full_bg).save(stream, format="PNG")
-        isolation_info["full_bg_file_sha256"] = hashlib.sha256(full_bg_path.read_bytes()).hexdigest()
-        isolation_info["full_context_feather"] = full_context_feather
-        if exclude_mask is not None:
-            isolation_info["exclude_mask_pixels"] = int(exclude_mask.sum())
-
-        alpha_u8 = np.clip(np.rint(alpha * np.float32(255.0)), 0, 255).astype(np.uint8)
-        face_alpha_path = output / "face_alpha_mask.png"
-        with face_alpha_path.open("xb") as stream:
-            Image.fromarray(alpha_u8, mode="L").save(stream, format="PNG")
-        isolation_info["face_alpha_file_sha256"] = hashlib.sha256(face_alpha_path.read_bytes()).hexdigest()
-        isolation_info["guided_matte"] = {"r": 4, "eps": 1e-3, "smoothstep": [0.22, 0.85]}
-        raw, pixels = delivered_views(raw_isolated, canvas, observed)
-    else:
-        raw, pixels = delivered_views(raw_full_bg, canvas, observed)
-
-    png_512_path = None
-    if deliver_512:
-        y_512 = getattr(net, "last_y_512", None)
-        if isinstance(y_512, np.ndarray) and y_512.shape == (512, 512, 3) and bool(np.isfinite(y_512).all()):
-            y_512_f = np.clip(y_512.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
-            canvas_512 = cv2.resize(canvas, (512, 512), interpolation=cv2.INTER_CUBIC)
-            canvas_512_f = canvas_512.astype(np.float32) / np.float32(255.0)
-            obs_512 = cv2.resize(observed.astype(np.uint8), (512, 512), interpolation=cv2.INTER_NEAREST) > 0
-            if align_mat is not None:
-                mat_512 = align_mat.astype(np.float32).copy()
-                mat_512[:, 2] *= np.float32(2.0)
-                y_512_unwarped = cv2.warpAffine(
-                    y_512_f,
-                    mat_512,
-                    (512, 512),
-                    flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-                    borderMode=cv2.BORDER_REFLECT_101,
-                )
-                y_512_unwarped = np.clip(y_512_unwarped, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
-                in_512 = cv2.resize(in_aligned, (512, 512), interpolation=cv2.INTER_LINEAR)[..., None]
-                y_512_f = np.clip(
-                    in_512 * y_512_unwarped + (np.float32(1.0) - in_512) * canvas_512_f,
+            if full_context_feather:
+                dist_out = cv2.distanceTransform((~face_keep).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+                t_ctx = np.clip((np.float32(20.0) - dist_out) / np.float32(16.0), np.float32(0.0), np.float32(1.0))
+                w_ctx = (np.float32(0.5) - np.float32(0.5) * np.cos(np.float32(math.pi) * t_ctx)).astype(np.float32)
+                w_ctx_3 = w_ctx[..., None]
+                raw_full_bg_clean = np.clip(
+                    w_ctx_3 * raw_full_bg_enh + (np.float32(1.0) - w_ctx_3) * canvas_f,
                     np.float32(0.0),
                     np.float32(1.0),
                 ).astype(np.float32, copy=False)
-            pixels_512 = np.clip(np.rint(y_512_f * np.float32(255.0)), 0, 255).astype(np.uint8)
-            pixels_512[~obs_512] = canvas_512[~obs_512]
-            png_512_path = output / "restoration_512.png"
-            with png_512_path.open("xb") as stream:
-                Image.fromarray(pixels_512).save(stream, format="PNG")
+            else:
+                raw_full_bg_clean = raw_full_bg_enh
+
+            _, pixels_full_bg = delivered_views(raw_full_bg_clean, canvas, observed, rounding="rint")
+            face_inner = (cv2.erode(face_keep.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & observed
+            face_eval_support = face_inner if int(face_inner.sum()) >= 400 else (face_keep & observed)
+            if bool(face_eval_support.any()):
+                gray_face = cv2.cvtColor(pixels_full_bg, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                face_bv = float(cv2.Laplacian(gray_face, cv2.CV_32F)[face_eval_support].var())
+                if math.isfinite(face_bv):
+                    isolation_info["face_blur_variance"] = round(face_bv, 2)
+            full_bg_path = output / "restoration_full_bg.png"
+            with full_bg_path.open("xb") as stream:
+                Image.fromarray(pixels_full_bg).save(stream, format="PNG")
+            isolation_info["full_bg_file_sha256"] = hashlib.sha256(full_bg_path.read_bytes()).hexdigest()
+            isolation_info["full_context_feather"] = full_context_feather
+            if exclude_mask is not None:
+                isolation_info["exclude_mask_pixels"] = int(exclude_mask.sum())
+
+            alpha_u8 = np.clip(np.rint(alpha * np.float32(255.0)), 0, 255).astype(np.uint8)
+            face_alpha_path = output / "face_alpha_mask.png"
+            with face_alpha_path.open("xb") as stream:
+                Image.fromarray(alpha_u8, mode="L").save(stream, format="PNG")
+            isolation_info["face_alpha_file_sha256"] = hashlib.sha256(face_alpha_path.read_bytes()).hexdigest()
+            isolation_info["guided_matte"] = {"r": 4, "eps": 1e-3, "smoothstep": [0.22, 0.85]}
+            if exclude_mask is not None:
+                raw_isolated = raw_isolated.copy()
+                raw_isolated[exclude_mask] = canvas_f[exclude_mask]
+            if not observed.all():
+                raw_isolated = raw_isolated.copy()
+                raw_isolated[~observed] = canvas_f[~observed]
+            raw, pixels = delivered_views(raw_isolated, canvas, observed)
+        else:
+            if exclude_mask is not None:
+                raw_full_bg = raw_full_bg.copy()
+                raw_full_bg[exclude_mask] = canvas_f[exclude_mask]
+            if not observed.all():
+                raw_full_bg = raw_full_bg.copy()
+                raw_full_bg[~observed] = canvas_f[~observed]
+            raw, pixels = delivered_views(raw_full_bg, canvas, observed)
+
+        if deliver_512:
+            y_512 = getattr(net, "last_y_512", None)
+            if isinstance(y_512, np.ndarray) and y_512.shape == (512, 512, 3) and bool(np.isfinite(y_512).all()):
+                y_512_f = np.clip(y_512.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
+                canvas_512 = cv2.resize(canvas, (512, 512), interpolation=cv2.INTER_CUBIC)
+                canvas_512_f = canvas_512.astype(np.float32) / np.float32(255.0)
+                obs_512 = cv2.resize(observed.astype(np.uint8), (512, 512), interpolation=cv2.INTER_NEAREST) > 0
+                if align_mat is not None:
+                    mat_512 = align_mat.astype(np.float32).copy()
+                    mat_512[:, 2] *= np.float32(2.0)
+                    y_512_unwarped = cv2.warpAffine(
+                        y_512_f,
+                        mat_512,
+                        (512, 512),
+                        flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                        borderMode=cv2.BORDER_REFLECT_101,
+                    )
+                    y_512_unwarped = np.clip(y_512_unwarped, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+                    in_512 = cv2.resize(in_aligned, (512, 512), interpolation=cv2.INTER_LINEAR)[..., None]
+                    y_512_f = np.clip(
+                        in_512 * y_512_unwarped + (np.float32(1.0) - in_512) * canvas_512_f,
+                        np.float32(0.0),
+                        np.float32(1.0),
+                    ).astype(np.float32, copy=False)
+                pixels_512 = np.clip(np.rint(y_512_f * np.float32(255.0)), 0, 255).astype(np.uint8)
+                pixels_512[~obs_512] = canvas_512[~obs_512]
+                png_512_path = output / "restoration_512.png"
+                with png_512_path.open("xb") as stream:
+                    Image.fromarray(pixels_512).save(stream, format="PNG")
 
     raw_path, png_path = output / "raw.npy", output / "restoration.png"
     with raw_path.open("xb") as stream:
         np.save(stream, raw, allow_pickle=False)
     with png_path.open("xb") as stream:
         Image.fromarray(pixels).save(stream, format="PNG")
+    base_telemetry = dict(getattr(net, "last_telemetry", None) or {})
     metadata = {
-        **contract, **net.last_telemetry, "geometry": geometry, "device": "cpu", "precision": "float32",
+        **contract, **base_telemetry, **px_telemetry, "geometry": geometry, "device": "cpu", "precision": "float32",
         "uploaded_bytes_sha256": hashlib.sha256(contents).hexdigest(),
         "raw_rgb_sha256": hashlib.sha256(raw.tobytes()).hexdigest(),
         "PNG_RGB8_sha256": hashlib.sha256(pixels.tobytes()).hexdigest(),
         "PNG_file_sha256": hashlib.sha256(png_path.read_bytes()).hexdigest(),
-        "forward_sites": list(net.last_forward_sites), "base_calls": net.last_base_calls,
+        "forward_sites": list(getattr(net, "last_forward_sites", ())), "base_calls": getattr(net, "last_base_calls", 0),
         "ffhq_alignment": align_info,
         "face_isolation": isolation_info,
         "glare_damping": glare_damp_info,

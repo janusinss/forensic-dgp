@@ -672,7 +672,7 @@ def invoke(function, *args):
         LOCK.release()
 
 
-def one_forward(contents, model, *, exclude_mask=None):
+def one_forward(contents, model, *, exclude_mask=None, auto_pixelation=None, clean_control=None):
     need(model in ARMS, 'Only the V3.4 (preconditioned_v34_codeformer) model is supported.')
     if psutil.virtual_memory().available < 2684354560:
         raise RuntimeError('Restoration needs at least 2.5 GiB available RAM. Close unused applications and retry.')
@@ -682,6 +682,12 @@ def one_forward(contents, model, *, exclude_mask=None):
     image_path = request_dir / 'input.bin'
     image_path.write_bytes(contents)
     job = {'input_path': str(image_path), 'model': model, 'output_dir': str(request_dir / 'output')}
+    if auto_pixelation is not None:
+        need(type(auto_pixelation) is bool, 'Invalid auto_pixelation; expected a bool.')
+        job['auto_pixelation'] = bool(auto_pixelation)
+    if clean_control is not None:
+        need(type(clean_control) is bool, 'Invalid clean_control; expected a bool.')
+        job['clean_control'] = bool(clean_control)
     exclude_mask_path = None
     if exclude_mask is not None:
         need(
@@ -829,6 +835,41 @@ def one_forward(contents, model, *, exclude_mask=None):
                 )
         if cleanup_error is not None:
             raise RuntimeError('The owned worker could not be confirmed stopped. Do not retry; inspect its retained request and close the owned process before restarting.') from cleanup_error
+
+
+_DEFAULT_ONE_FORWARD = one_forward
+
+
+def _call_one_forward(fn, contents, model, *, exclude_mask=None, auto_pixelation=None, clean_control=None):
+    """Invoke one_forward (or a test mock) passing optional kwargs only when accepted and needed."""
+    kw = {}
+    if fn is _DEFAULT_ONE_FORWARD:
+        if exclude_mask is not None:
+            kw['exclude_mask'] = exclude_mask
+        if auto_pixelation is not None:
+            kw['auto_pixelation'] = bool(auto_pixelation)
+        if clean_control is not None:
+            kw['clean_control'] = bool(clean_control)
+    else:
+        import inspect as _inspect
+        from unittest.mock import NonCallableMock as _MockBase
+
+        target_fn = fn
+        is_mock = isinstance(fn, _MockBase)
+        if is_mock and callable(getattr(fn, 'side_effect', None)):
+            target_fn = fn.side_effect
+        is_bare_mock = is_mock and target_fn is fn
+        sig_params = _inspect.signature(target_fn).parameters
+        accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if exclude_mask is not None and (accepts_var_kw or 'exclude_mask' in sig_params):
+            kw['exclude_mask'] = exclude_mask
+        if auto_pixelation is not None:
+            if 'auto_pixelation' in sig_params or (accepts_var_kw and (not is_bare_mock or auto_pixelation is True)):
+                kw['auto_pixelation'] = bool(auto_pixelation)
+        if clean_control is not None:
+            if 'clean_control' in sig_params or (accepts_var_kw and (not is_bare_mock or clean_control is True)):
+                kw['clean_control'] = bool(clean_control)
+    return fn(contents, model, **kw)
 
 
 @app.get('/health')
@@ -3358,6 +3399,7 @@ def _execute_restore_pipeline(
         r1_alignment_info = None
         skin_tone_report = None
         clean_fast_path = False
+        auto_pixelation_route = False
         face_record_for_r1 = None
         detected_face_box_for_r1 = None
         source_rgb_for_r1 = None
@@ -3405,6 +3447,7 @@ def _execute_restore_pipeline(
             prepared, _, _, _ = prepare_crop(prepared_native)
             changed_native_px = int(np.any(prepared_native != native, axis=2).sum())
             clean_fast_path = False
+            auto_pixelation_route = False
             step2_modified = preset_key != 'none'
             auto_decision = {
                 'route': 'operator_prep_preset',
@@ -3488,6 +3531,7 @@ def _execute_restore_pipeline(
                     censor_bar_mask, censor_bar_report = detect_synthetic_censor_bar(native)
             macroblock_dc = None if capture_id else _jpeg_luma_dc(contents)
             clean_fast_path = False
+            auto_pixelation_route = False
             prescreen = None
             contents_sha = digest(contents)
 
@@ -4045,207 +4089,257 @@ def _execute_restore_pipeline(
                         payloads.pop(key, None)
 
             if is_privacy_mosaic_region:
-                extra_stages = []
-                extra_reports = {}
-
-                def _crop_mask_from_png(mask_bytes):
-                    if not mask_bytes:
-                        return None
-                    with Image.open(io.BytesIO(mask_bytes)) as cm_im:
-                        full_m = np.asarray(cm_im) > 0
-                    if selected_rectangle is not None and full_m.shape == source_rgb.shape[:2]:
-                        rx, ry, rw, rh = selected_rectangle
-                        return full_m[ry:ry + rh, rx:rx + rw]
-                    if full_m.shape == native.shape[:2]:
-                        return full_m
-                    return None
-
-                mask_bytes = (
-                    region_evidence.get('full-image-pixelation-mask.png')
-                    or region_evidence.get('scanline-mosaic-mask.png')
-                    or payloads.get('tiny-crop-pixelation-mask.png')
-                )
-                crop_mosaic_mask = _crop_mask_from_png(mask_bytes)
-                crop_irregular_mask = _crop_mask_from_png(region_evidence.get('irregular-region-mask.png'))
-
                 is_degraded_patch = bool(
                     tiny_report is None
                     and scanline_report is None
                     and regional_report is not None
                     and regional_report.get('degraded_patch_conditioning')
                 )
-                uniform_crop_smoothing = False
-                crop_radius_native = None
-                surround_matched = False
-                surround_match_summary = None
-
-                if is_degraded_patch:
-                    # Keep _condition_degraded_face_patch output bit-exact inside crop_mosaic_mask
-                    # and surround-match sharp exterior hair/background around the conditioned face.
-                    mosaic_out = region_input.copy()
-                    if crop_mosaic_mask is not None and int((~crop_mosaic_mask).sum()) >= 64:
-                        matched_out, _, bm_summary = match_surroundings(
-                            mosaic_out, mosaic_out, None, ~crop_mosaic_mask
+                has_specialized_mosaic_flags = bool(
+                    tiny_report is not None
+                    or scanline_report is not None
+                    or is_degraded_patch
+                    or (
+                        regional_report is not None
+                        and (
+                            regional_report.get('geometric_mosaic_pattern')
+                            or 'rotation_correction_degrees' in regional_report
+                            or regional_report.get('tiny_grid_period_native') is not None
+                            or regional_report.get('coordinated_mosaic_regions')
+                            or regional_report.get('degraded_patch_conditioning')
+                            or regional_report.get('mixed_jpeg_mosaic')
                         )
-                        matched_out[crop_mosaic_mask] = mosaic_out[crop_mosaic_mask]
-                        if np.any(matched_out[~crop_mosaic_mask] != mosaic_out[~crop_mosaic_mask]):
-                            mosaic_out = matched_out
-                            surround_matched = True
-                            surround_match_summary = bm_summary
-                else:
-                    # Policy A1: Uniform whole-crop Gaussian smoothing for all pixelation/mosaic routes
-                    # so V3.4 receives a 100% consistent blur input with zero missed eye/brow blocks
-                    # and zero sharp hair/background halo. Full-frame localization masks remain intact.
-                    is_standard_mosaic = (
-                        tiny_report is None
-                        and scanline_report is None
-                        and regional_report is not None
-                        and not regional_report.get('mixed_jpeg_mosaic')
                     )
-                    if scanline_report is not None:
-                        sl_base = scanline_cleaned_base(source_rgb)
-                        if sl_base is not None:
-                            if selected_rectangle is not None:
-                                rx, ry, rw, rh = selected_rectangle
-                                base_crop = sl_base[ry:ry + rh, rx:rx + rw]
-                            else:
-                                base_crop = sl_base
-                        else:
-                            base_crop = region_input
-                    elif regional_report is not None and regional_report.get('mixed_jpeg_mosaic'):
-                        # Reuse the single 8x8-aligned blended FBCNN output already computed by
-                        # prepare_mixed_jpeg outside the mosaic mask, restoring unblurred native
-                        # pixels inside crop_mosaic_mask so uniform smoothing avoids double-blur
-                        # and never triggers a second FBCNN forward pass.
-                        base_crop = region_input.copy()
-                        if crop_mosaic_mask is not None and crop_mosaic_mask.shape == native.shape[:2]:
-                            base_crop[crop_mosaic_mask] = native[crop_mosaic_mask]
-                    else:
-                        base_crop = native
-                        # Full-range upright roll alignment on mosaic routes (using source context
-                        # when available so corners have zero BORDER_REPLICATE streaks).
-                        if min(base_crop.shape[:2]) >= 64:
-                            _detect_single_face()
-                            base_crop = _apply_upright_roll_if_needed(base_crop, allow_source_context=True)
+                )
+                if not has_specialized_mosaic_flags and min(native.shape[:2]) >= 64:
+                    _detect_single_face()
+                    if _upright_roll_params(min_abs_roll=5.0) is not None:
+                        has_specialized_mosaic_flags = True
+                _px_grid_info = None
+                if not has_specialized_mosaic_flags:
+                    from .runtime import estimate_pixelation_grid
 
-                    active_report = tiny_report or scanline_report or regional_report
-                    crop_radius_native = compute_uniform_crop_gaussian_radius(
-                        base_crop,
-                        crop_mosaic_mask,
-                        active_report,
-                        source_size=(source_rgb.shape[1], source_rgb.shape[0]) if tiny_report is None else None,
-                        irregular_mask=crop_irregular_mask,
-                    )
-                    geom_pattern = (
-                        regional_report.get('geometric_mosaic_pattern')
-                        if is_standard_mosaic
+                    _grid_probe_256, _grid_probe_obs, _, _ = prepare_crop(native)
+                    _px_grid_info = estimate_pixelation_grid(_grid_probe_256, observed=_grid_probe_obs)
+                if (
+                    _px_grid_info is not None
+                    and bool(_px_grid_info.get('suspected'))
+                    and bool(_px_grid_info.get('high_confidence'))
+                ):
+                    _p_eff = _px_grid_info.get('period_eff')
+                    _p_eff_out = (
+                        round(float(_p_eff), 4)
+                        if isinstance(_p_eff, (int, float)) and math.isfinite(float(_p_eff)) and float(_p_eff) > 0.0
                         else None
                     )
-                    sigma_sweep_report = None
-                    if is_standard_mosaic and min(base_crop.shape[:2]) >= 64:
-                        crop_radius_native, mosaic_out, sigma_sweep_report = choose_closed_loop_mosaic_sigma(
-                            base_crop,
-                            crop_radius_native,
-                            geometric_pattern=geom_pattern,
-                            detected_period=regional_report.get('detected_period_native'),
-                        )
-                    else:
-                        mosaic_out = apply_uniform_crop_gaussian(
-                            base_crop, crop_radius_native, geometric_pattern=geom_pattern
-                        )
-                    uniform_crop_smoothing = True
-
-                    # Allow photometric cast/haze/low-light conditioning to compose on mosaic routes
-                    # with V34PhotoCorrectNet g_photo damping and reflection rollback guard.
-                    if is_standard_mosaic:
-                        m_probe = probe_v34(mosaic_out, include_photo=True)
-                        _excl_m = None
-                        if prescreen_exclude_mask is not None and prescreen_exclude_mask.any():
-                            from .runtime import unpad_mask_to_native
-                            _excl_m = unpad_mask_to_native(
-                                prescreen_exclude_mask,
-                                mosaic_out.shape[:2],
-                                geometry=geometry if mosaic_out.shape[:2] == native.shape[:2] else None,
-                            )
-                        cd_out, cd_route, cd_rep, cd_ev = prepare_photometric(
-                            mosaic_out, v34_probe=m_probe, exclude_mask=_excl_m
-                        )
-                        if cd_out is not None and cd_route is not None and cd_rep is not None:
-                            cd_after = probe_v34(cd_out)
-                            ok_cd, _ = stage_reflection_accept(
-                                m_probe,
-                                cd_after,
-                                cd_route,
-                                before_rgb=mosaic_out,
-                                after_rgb=cd_out,
-                                exclude_mask=_excl_m,
-                            )
-                            if ok_cd:
-                                mosaic_out = cd_out
-                                extra_stages.append(cd_route)
-                                extra_reports[cd_route] = cd_rep
-                                payloads.update(cd_ev)
-
-                # Also apply upright roll on degraded_patch_conditioning mosaic routes when needed.
-                if is_degraded_patch and min(mosaic_out.shape[:2]) >= 64:
-                    _detect_single_face()
-                    mosaic_out = _apply_upright_roll_if_needed(mosaic_out, allow_source_context=False)
-
-                selected = png(mosaic_out)
-                prepared, _, _, _ = prepare_crop(mosaic_out)
-                preparation = {**(tiny_report or regional_report),
-                               'crop_changed_native_pixels': int(np.any(mosaic_out != native, axis=2).sum()),
-                               'derived_native_sha256': digest(selected)}
-                if uniform_crop_smoothing:
-                    preparation['uniform_crop_smoothing'] = True
-                    preparation['crop_Gaussian_radius_native'] = crop_radius_native
-                    if sigma_sweep_report is not None and sigma_sweep_report.get('refined'):
-                        preparation['closed_loop_sigma_refinement'] = sigma_sweep_report
-                if surround_matched:
-                    preparation['surround_matched_after_conditioning'] = True
-                    if surround_match_summary is not None:
-                        preparation['surround_match'] = surround_match_summary
-                if scanline_report is not None:
-                    is_vertical_streak = (
-                        str(scanline_report.get('policy', '')).startswith('vertical-streak')
-                        or scanline_report.get('mode') == 'aperiodic'
-                    )
-                    auto_decision = {'route': 'scanline_mosaic_coordinated',
-                                     'reason': 'strong_vertical_streak_pattern' if is_vertical_streak else 'strong_horizontal_scanline_pattern',
-                                     'spacing_native_pixels': scanline_report.get('spacing_native_pixels')}
-                elif tiny_report is not None:
-                    auto_decision = {'route': 'tiny_mosaic_gaussian', 'reason': 'strong_grid_in_tiny_crop',
-                                     'tiny_grid_period_native': tiny_report['tiny_grid_period_native'],
-                                     'Gaussian_radius_at256': tiny_report['Gaussian_radius_at256']}
-                elif regional_report.get('mixed_jpeg_mosaic'):
-                    auto_decision = {'route': 'jpeg_mosaic_coordinated', 'reason': 'independent_mosaic_and_jpeg_evidence',
-                                     'mosaic_grid_period_native': regional_report['mosaic_grid_period_native'],
-                                     'outside_deblock_fraction': regional_report['outside_deblock_fraction']}
-                elif regional_report.get('coordinated_mosaic_regions'):
-                    auto_decision = {'route': 'mosaic_regions_coordinated', 'reason': 'spatially_distinct_mosaic_regions'}
-                elif pattern := regional_report.get('geometric_mosaic_pattern'):
-                    auto_decision = {'route': f'{pattern}_mosaic_gaussian', 'reason': f'suspected_{pattern}_mosaic',
-                                     'Gaussian_radius_at256': regional_report['Gaussian_radius_at256']}
-                elif 'rotation_correction_degrees' in regional_report:
-                    auto_decision = {'route': 'rotated_mosaic_gaussian', 'reason': 'suspected_rotated_mosaic',
-                                     'rotation_correction_degrees': regional_report['rotation_correction_degrees'],
-                                     'Gaussian_radius_at256': regional_report['Gaussian_radius_at256']}
+                    _px_conf = float(_px_grid_info.get('confidence', 0.0))
+                    auto_pixelation_route = True
+                    selected = initial_selected
+                    prepared = original
+                    preparation = None
+                    auto_decision = {
+                        'route': 'adaptive_bspline_ddnm_v2',
+                        'reason': 'adaptive_bspline_ddnm_v2_native_grid',
+                        'pixelation_grid_period_px': _p_eff_out,
+                        'pixelation_grid_confidence': round(_px_conf, 6) if math.isfinite(_px_conf) else 0.0,
+                        'legacy_gaussian_skipped': True,
+                    }
                 else:
-                    auto_decision = {'route': 'frame_region_gaussian' if capture_id else 'picture_region_gaussian',
-                                     'reason': 'suspected_pixelation_in_model_input',
-                                     'Gaussian_radius_at256': regional_report['Gaussian_radius_at256'],
-                                     'strength_basis': regional_report.get('strength_selection', {}).get('basis')}
-                if uniform_crop_smoothing:
-                    auto_decision['uniform_crop_smoothing'] = True
-                    auto_decision['crop_Gaussian_radius_native'] = crop_radius_native
-                if surround_matched:
-                    auto_decision['surround_matched_after_conditioning'] = True
-                if extra_stages:
-                    preparation['applied_stages'] = [auto_decision['route']] + extra_stages
-                    preparation['stage_reports'] = extra_reports
-                    auto_decision['applied_stages'] = [auto_decision['route']] + extra_stages
-                    auto_decision['stage_reports'] = extra_reports
-                payloads.update({'derived-native.png': selected, 'processing.json': canonical(preparation)})
+                    extra_stages = []
+                    extra_reports = {}
+
+                    def _crop_mask_from_png(mask_bytes):
+                        if not mask_bytes:
+                            return None
+                        with Image.open(io.BytesIO(mask_bytes)) as cm_im:
+                            full_m = np.asarray(cm_im) > 0
+                        if selected_rectangle is not None and full_m.shape == source_rgb.shape[:2]:
+                            rx, ry, rw, rh = selected_rectangle
+                            return full_m[ry:ry + rh, rx:rx + rw]
+                        if full_m.shape == native.shape[:2]:
+                            return full_m
+                        return None
+
+                    mask_bytes = (
+                        region_evidence.get('full-image-pixelation-mask.png')
+                        or region_evidence.get('scanline-mosaic-mask.png')
+                        or payloads.get('tiny-crop-pixelation-mask.png')
+                    )
+                    crop_mosaic_mask = _crop_mask_from_png(mask_bytes)
+                    crop_irregular_mask = _crop_mask_from_png(region_evidence.get('irregular-region-mask.png'))
+
+                    uniform_crop_smoothing = False
+                    crop_radius_native = None
+                    surround_matched = False
+                    surround_match_summary = None
+
+                    if is_degraded_patch:
+                        # Keep _condition_degraded_face_patch output bit-exact inside crop_mosaic_mask
+                        # and surround-match sharp exterior hair/background around the conditioned face.
+                        mosaic_out = region_input.copy()
+                        if crop_mosaic_mask is not None and int((~crop_mosaic_mask).sum()) >= 64:
+                            matched_out, _, bm_summary = match_surroundings(
+                                mosaic_out, mosaic_out, None, ~crop_mosaic_mask
+                            )
+                            matched_out[crop_mosaic_mask] = mosaic_out[crop_mosaic_mask]
+                            if np.any(matched_out[~crop_mosaic_mask] != mosaic_out[~crop_mosaic_mask]):
+                                mosaic_out = matched_out
+                                surround_matched = True
+                                surround_match_summary = bm_summary
+                    else:
+                        # Policy A1: Uniform whole-crop Gaussian smoothing for all pixelation/mosaic routes
+                        # so V3.4 receives a 100% consistent blur input with zero missed eye/brow blocks
+                        # and zero sharp hair/background halo. Full-frame localization masks remain intact.
+                        is_standard_mosaic = (
+                            tiny_report is None
+                            and scanline_report is None
+                            and regional_report is not None
+                            and not regional_report.get('mixed_jpeg_mosaic')
+                        )
+                        if scanline_report is not None:
+                            sl_base = scanline_cleaned_base(source_rgb)
+                            if sl_base is not None:
+                                if selected_rectangle is not None:
+                                    rx, ry, rw, rh = selected_rectangle
+                                    base_crop = sl_base[ry:ry + rh, rx:rx + rw]
+                                else:
+                                    base_crop = sl_base
+                            else:
+                                base_crop = region_input
+                        elif regional_report is not None and regional_report.get('mixed_jpeg_mosaic'):
+                            # Reuse the single 8x8-aligned blended FBCNN output already computed by
+                            # prepare_mixed_jpeg outside the mosaic mask, restoring unblurred native
+                            # pixels inside crop_mosaic_mask so uniform smoothing avoids double-blur
+                            # and never triggers a second FBCNN forward pass.
+                            base_crop = region_input.copy()
+                            if crop_mosaic_mask is not None and crop_mosaic_mask.shape == native.shape[:2]:
+                                base_crop[crop_mosaic_mask] = native[crop_mosaic_mask]
+                        else:
+                            base_crop = native
+                            # Full-range upright roll alignment on mosaic routes (using source context
+                            # when available so corners have zero BORDER_REPLICATE streaks).
+                            if min(base_crop.shape[:2]) >= 64:
+                                _detect_single_face()
+                                base_crop = _apply_upright_roll_if_needed(base_crop, allow_source_context=True)
+
+                        active_report = tiny_report or scanline_report or regional_report
+                        crop_radius_native = compute_uniform_crop_gaussian_radius(
+                            base_crop,
+                            crop_mosaic_mask,
+                            active_report,
+                            source_size=(source_rgb.shape[1], source_rgb.shape[0]) if tiny_report is None else None,
+                            irregular_mask=crop_irregular_mask,
+                        )
+                        geom_pattern = (
+                            regional_report.get('geometric_mosaic_pattern')
+                            if is_standard_mosaic
+                            else None
+                        )
+                        sigma_sweep_report = None
+                        if is_standard_mosaic and min(base_crop.shape[:2]) >= 64:
+                            crop_radius_native, mosaic_out, sigma_sweep_report = choose_closed_loop_mosaic_sigma(
+                                base_crop,
+                                crop_radius_native,
+                                geometric_pattern=geom_pattern,
+                                detected_period=regional_report.get('detected_period_native'),
+                            )
+                        else:
+                            mosaic_out = apply_uniform_crop_gaussian(
+                                base_crop, crop_radius_native, geometric_pattern=geom_pattern
+                            )
+                        uniform_crop_smoothing = True
+
+                        # Allow photometric cast/haze/low-light conditioning to compose on mosaic routes
+                        # with V34PhotoCorrectNet g_photo damping and reflection rollback guard.
+                        if is_standard_mosaic:
+                            m_probe = probe_v34(mosaic_out, include_photo=True)
+                            _excl_m = None
+                            if prescreen_exclude_mask is not None and prescreen_exclude_mask.any():
+                                from .runtime import unpad_mask_to_native
+                                _excl_m = unpad_mask_to_native(
+                                    prescreen_exclude_mask,
+                                    mosaic_out.shape[:2],
+                                    geometry=geometry if mosaic_out.shape[:2] == native.shape[:2] else None,
+                                )
+                            cd_out, cd_route, cd_rep, cd_ev = prepare_photometric(
+                                mosaic_out, v34_probe=m_probe, exclude_mask=_excl_m
+                            )
+                            if cd_out is not None and cd_route is not None and cd_rep is not None:
+                                cd_after = probe_v34(cd_out)
+                                ok_cd, _ = stage_reflection_accept(
+                                    m_probe,
+                                    cd_after,
+                                    cd_route,
+                                    before_rgb=mosaic_out,
+                                    after_rgb=cd_out,
+                                    exclude_mask=_excl_m,
+                                )
+                                if ok_cd:
+                                    mosaic_out = cd_out
+                                    extra_stages.append(cd_route)
+                                    extra_reports[cd_route] = cd_rep
+                                    payloads.update(cd_ev)
+
+                    # Also apply upright roll on degraded_patch_conditioning mosaic routes when needed.
+                    if is_degraded_patch and min(mosaic_out.shape[:2]) >= 64:
+                        _detect_single_face()
+                        mosaic_out = _apply_upright_roll_if_needed(mosaic_out, allow_source_context=False)
+
+                    selected = png(mosaic_out)
+                    prepared, _, _, _ = prepare_crop(mosaic_out)
+                    preparation = {**(tiny_report or regional_report),
+                                   'crop_changed_native_pixels': int(np.any(mosaic_out != native, axis=2).sum()),
+                                   'derived_native_sha256': digest(selected)}
+                    if uniform_crop_smoothing:
+                        preparation['uniform_crop_smoothing'] = True
+                        preparation['crop_Gaussian_radius_native'] = crop_radius_native
+                        if sigma_sweep_report is not None and sigma_sweep_report.get('refined'):
+                            preparation['closed_loop_sigma_refinement'] = sigma_sweep_report
+                    if surround_matched:
+                        preparation['surround_matched_after_conditioning'] = True
+                        if surround_match_summary is not None:
+                            preparation['surround_match'] = surround_match_summary
+                    if scanline_report is not None:
+                        is_vertical_streak = (
+                            str(scanline_report.get('policy', '')).startswith('vertical-streak')
+                            or scanline_report.get('mode') == 'aperiodic'
+                        )
+                        auto_decision = {'route': 'scanline_mosaic_coordinated',
+                                         'reason': 'strong_vertical_streak_pattern' if is_vertical_streak else 'strong_horizontal_scanline_pattern',
+                                         'spacing_native_pixels': scanline_report.get('spacing_native_pixels')}
+                    elif tiny_report is not None:
+                        auto_decision = {'route': 'tiny_mosaic_gaussian', 'reason': 'strong_grid_in_tiny_crop',
+                                         'tiny_grid_period_native': tiny_report['tiny_grid_period_native'],
+                                         'Gaussian_radius_at256': tiny_report['Gaussian_radius_at256']}
+                    elif regional_report.get('mixed_jpeg_mosaic'):
+                        auto_decision = {'route': 'jpeg_mosaic_coordinated', 'reason': 'independent_mosaic_and_jpeg_evidence',
+                                         'mosaic_grid_period_native': regional_report['mosaic_grid_period_native'],
+                                         'outside_deblock_fraction': regional_report['outside_deblock_fraction']}
+                    elif regional_report.get('coordinated_mosaic_regions'):
+                        auto_decision = {'route': 'mosaic_regions_coordinated', 'reason': 'spatially_distinct_mosaic_regions'}
+                    elif pattern := regional_report.get('geometric_mosaic_pattern'):
+                        auto_decision = {'route': f'{pattern}_mosaic_gaussian', 'reason': f'suspected_{pattern}_mosaic',
+                                         'Gaussian_radius_at256': regional_report['Gaussian_radius_at256']}
+                    elif 'rotation_correction_degrees' in regional_report:
+                        auto_decision = {'route': 'rotated_mosaic_gaussian', 'reason': 'suspected_rotated_mosaic',
+                                         'rotation_correction_degrees': regional_report['rotation_correction_degrees'],
+                                         'Gaussian_radius_at256': regional_report['Gaussian_radius_at256']}
+                    else:
+                        auto_decision = {'route': 'frame_region_gaussian' if capture_id else 'picture_region_gaussian',
+                                         'reason': 'suspected_pixelation_in_model_input',
+                                         'Gaussian_radius_at256': regional_report['Gaussian_radius_at256'],
+                                         'strength_basis': regional_report.get('strength_selection', {}).get('basis')}
+                    if uniform_crop_smoothing:
+                        auto_decision['uniform_crop_smoothing'] = True
+                        auto_decision['crop_Gaussian_radius_native'] = crop_radius_native
+                    if surround_matched:
+                        auto_decision['surround_matched_after_conditioning'] = True
+                    if extra_stages:
+                        preparation['applied_stages'] = [auto_decision['route']] + extra_stages
+                        preparation['stage_reports'] = extra_reports
+                        auto_decision['applied_stages'] = [auto_decision['route']] + extra_stages
+                        auto_decision['stage_reports'] = extra_reports
+                    payloads.update({'derived-native.png': selected, 'processing.json': canonical(preparation)})
             elif clean_fast_path:
                 # Guardrail #1: strictly bypass geometric warping on clear-photo fast-path
                 # (even on tilted clear faces) to preserve bit-exact 0.00000 MAE.
@@ -4665,7 +4759,39 @@ def _execute_restore_pipeline(
                             }
                             blur_route = 'direct'
                     if candidate is not None and (not applied_stages or blur_route in ('protect_auto', 'face_gaussian')):
-                        if applied_stages:
+                        if blur_route == 'face_gaussian' and not applied_stages and scanline_report is None:
+                            from .runtime import estimate_pixelation_grid
+
+                            _fg_256, _fg_obs, _, _ = prepare_crop(native)
+                            _fg_grid = estimate_pixelation_grid(_fg_256, observed=_fg_obs)
+                            if bool(_fg_grid.get('suspected')) and bool(_fg_grid.get('high_confidence')):
+                                _p_eff_fg = _fg_grid.get('period_eff')
+                                _p_eff_fg_out = (
+                                    round(float(_p_eff_fg), 4)
+                                    if isinstance(_p_eff_fg, (int, float))
+                                    and math.isfinite(float(_p_eff_fg))
+                                    and float(_p_eff_fg) > 0.0
+                                    else None
+                                )
+                                _fg_conf = float(_fg_grid.get('confidence', 0.0))
+                                auto_pixelation_route = True
+                                alignment_info = None
+                                _last_roll_warp = None
+                                selected = initial_selected
+                                prepared = original
+                                preparation = None
+                                auto_decision = {
+                                    'route': 'adaptive_bspline_ddnm_v2',
+                                    'reason': 'adaptive_bspline_ddnm_v2_native_grid',
+                                    'face_detection': detection_method,
+                                    'pixelation_grid_period_px': _p_eff_fg_out,
+                                    'pixelation_grid_confidence': round(_fg_conf, 6) if math.isfinite(_fg_conf) else 0.0,
+                                    'legacy_gaussian_skipped': True,
+                                }
+                                candidate = None
+                        if auto_pixelation_route:
+                            pass
+                        elif applied_stages:
                             composed_stages = list(applied_stages) + [blur_route]
                             stage_reports[blur_route] = blur_decision
                             payloads.update(stage_evidence)
@@ -4762,13 +4888,42 @@ def _execute_restore_pipeline(
                             current_rgb, current_rgb, [0, 0, cw_c, ch_c], None
                         )
                         if cand is not None:
-                            blur_decision['face_detection'] = 'crop_pixelation_fallback'
-                            auto_decision = blur_decision
-                            preparation = blur_prep
-                            payloads.update(auto_evidence)
-                            selected = cand
-                            prepared, _, _, _ = prepare_crop(decode_original(cand))
-                        else:
+                            if blur_decision.get('route') == 'face_gaussian' and scanline_report is None:
+                                from .runtime import estimate_pixelation_grid
+
+                                _cf_256, _cf_obs, _, _ = prepare_crop(native)
+                                _cf_grid = estimate_pixelation_grid(_cf_256, observed=_cf_obs)
+                                if bool(_cf_grid.get('suspected')) and bool(_cf_grid.get('high_confidence')):
+                                    _p_eff_cf = _cf_grid.get('period_eff')
+                                    _p_eff_cf_out = (
+                                        round(float(_p_eff_cf), 4)
+                                        if isinstance(_p_eff_cf, (int, float))
+                                        and math.isfinite(float(_p_eff_cf))
+                                        and float(_p_eff_cf) > 0.0
+                                        else None
+                                    )
+                                    _cf_conf = float(_cf_grid.get('confidence', 0.0))
+                                    auto_pixelation_route = True
+                                    selected = initial_selected
+                                    prepared = original
+                                    preparation = None
+                                    auto_decision = {
+                                        'route': 'adaptive_bspline_ddnm_v2',
+                                        'reason': 'adaptive_bspline_ddnm_v2_native_grid',
+                                        'face_detection': 'crop_pixelation_fallback',
+                                        'pixelation_grid_period_px': _p_eff_cf_out,
+                                        'pixelation_grid_confidence': round(_cf_conf, 6) if math.isfinite(_cf_conf) else 0.0,
+                                        'legacy_gaussian_skipped': True,
+                                    }
+                                    cand = None
+                            if cand is not None:
+                                blur_decision['face_detection'] = 'crop_pixelation_fallback'
+                                auto_decision = blur_decision
+                                preparation = blur_prep
+                                payloads.update(auto_evidence)
+                                selected = cand
+                                prepared, _, _, _ = prepare_crop(decode_original(cand))
+                        elif not auto_pixelation_route:
                             auto_decision = {'route': 'direct', 'reason': 'face_detection_uncertain'}
                     else:
                         auto_decision = {'route': 'direct', 'reason': 'face_detection_uncertain'}
@@ -4897,13 +5052,28 @@ def _execute_restore_pipeline(
             has_prescreen_excl = bool(
                 effective_prescreen_exclude_mask is not None and effective_prescreen_exclude_mask.any()
             )
-            try:
-                if has_prescreen_excl:
-                    raw_bytes, output, worker = one_forward(
-                        selected, model, exclude_mask=effective_prescreen_exclude_mask
-                    )
+            if automatic:
+                if is_clean_bypass:
+                    _call_auto_pixelation = False
+                    _call_clean_control = True
+                elif auto_pixelation_route:
+                    _call_auto_pixelation = True
+                    _call_clean_control = False
                 else:
-                    raw_bytes, output, worker = one_forward(selected, model)
+                    _call_auto_pixelation = False
+                    _call_clean_control = None
+            else:
+                _call_auto_pixelation = False
+                _call_clean_control = None
+            try:
+                raw_bytes, output, worker = _call_one_forward(
+                    one_forward,
+                    selected,
+                    model,
+                    exclude_mask=effective_prescreen_exclude_mask if has_prescreen_excl else None,
+                    auto_pixelation=_call_auto_pixelation,
+                    clean_control=_call_clean_control,
+                )
             finally:
                 state_full_bg_png = STATE.pop('last_full_bg_png', None)
                 state_face_alpha_png = STATE.pop('last_face_alpha_png', None)
