@@ -102,6 +102,16 @@ def redact_secrets(text: str, secrets: Sequence[str] = ()) -> str:
     return out
 
 
+def _extract_push_error(resp: Any) -> Optional[str]:
+    """Return a non-empty error description if a Kaggle kernel push response failed."""
+    if not isinstance(resp, dict):
+        return None
+    err_text = str(resp.get("error") or "").strip() or str(resp.get("errorNullable") or "").strip()
+    if bool(resp.get("hasError")) or err_text:
+        return err_text or "Kaggle kernel push failed (hasError=true)"
+    return None
+
+
 class KaggleApiError(RuntimeError):
     """Raised when a Kaggle REST API request fails (with secrets redacted)."""
 
@@ -533,6 +543,10 @@ class KaggleRestClient:
                 pass
         out["kernelUrl"] = kernel_url
         out["attachedDatasets"] = unique_refs
+        push_err = _extract_push_error(out)
+        if push_err is not None:
+            safe_err = redact_secrets(push_err, self._secrets)
+            raise KaggleApiError(400, safe_err, f"{KAGGLE_API_BASE}/kernels/push")
         print(f"[Kaggle] kernel pushed: {kernel_url}", flush=True)
         return out
 
@@ -1249,13 +1263,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"dataset_upload": res}, indent=2), flush=True)
 
     if args.push_kernel:
-        res = client.push_kernel(
-            username,
-            args.kernel_slug,
-            [dataset_ref, *extra_datasets],
-            notebook_path,
-            machine_shape=args.machine_shape,
-        )
+        try:
+            res = client.push_kernel(
+                username,
+                args.kernel_slug,
+                [dataset_ref, *extra_datasets],
+                notebook_path,
+                machine_shape=args.machine_shape,
+            )
+        except KaggleApiError as exc:
+            print(
+                json.dumps(
+                    {
+                        "kernel_push_error": {
+                            "status": exc.status,
+                            "error": redact_secrets(exc.body, client._secrets),
+                            "url": exc.url,
+                        }
+                    },
+                    indent=2,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        push_err = _extract_push_error(res)
+        if push_err is not None:
+            print(
+                json.dumps(
+                    {
+                        "kernel_push_error": {
+                            "error": redact_secrets(push_err, client._secrets),
+                        }
+                    },
+                    indent=2,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
         print(json.dumps({"kernel_push": res}, indent=2), flush=True)
 
     if args.poll:

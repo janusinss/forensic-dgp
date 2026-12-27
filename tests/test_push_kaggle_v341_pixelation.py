@@ -868,6 +868,138 @@ class TestZipSlipProtectionAndPushKernel(unittest.TestCase):
             self.assertEqual(payload["kernelType"], "notebook")
             self.assertIn(f"testuser/{launcher.DEFAULT_DATASET_SLUG}", payload["datasetDataSources"])
 
+    def test_push_kernel_cli_exits_nonzero_and_skips_poll_on_has_error_true(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            nb_path = root / "train_v341.ipynb"
+            _write_valid_minimal_notebook(nb_path)
+            raw_secret_key = "legacy_non_kgat_secret_token_987654"
+            kaggle_json = root / "kaggle.json"
+            kaggle_json.write_text(
+                json.dumps({"username": "testuser", "key": raw_secret_key}),
+                encoding="utf-8",
+            )
+
+            cases = [
+                (
+                    "has_error_true_with_message",
+                    {
+                        "hasError": True,
+                        "error": f"Maximum batch GPU session count of 2 reached. ({raw_secret_key})",
+                        "versionNumber": 0,
+                    },
+                    "Maximum batch GPU session count of 2 reached.",
+                ),
+                (
+                    "whitespace_error_masks_error_nullable",
+                    {
+                        "hasError": False,
+                        "error": "   ",
+                        "errorNullable": f"quota exceeded ({raw_secret_key})",
+                        "versionNumber": 0,
+                    },
+                    "quota exceeded",
+                ),
+                (
+                    "has_error_true_with_empty_error",
+                    {
+                        "hasError": True,
+                        "error": "",
+                        "errorNullable": None,
+                        "versionNumber": 0,
+                    },
+                    "Kaggle kernel push failed (hasError=true)",
+                ),
+            ]
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("KAGGLE_USERNAME", "KAGGLE_KEY")}
+
+            for case_name, resp_obj, expected_msg in cases:
+                with self.subTest(case=case_name):
+                    captured_urls: list[str] = []
+
+                    def fake_urlopen(req: urllib.request.Request, timeout: int = 60, _obj=resp_obj) -> mock.MagicMock:
+                        captured_urls.append(req.full_url)
+                        return _make_fake_http_response(json.dumps(_obj).encode("utf-8"))
+
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, clean_env, clear=True),
+                        mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),
+                        contextlib.redirect_stdout(stdout_buf),
+                        contextlib.redirect_stderr(stderr_buf),
+                    ):
+                        rc = launcher.main(
+                            [
+                                "--push-kernel",
+                                "--poll",
+                                "--download-output",
+                                "--machine-shape",
+                                "NvidiaTeslaP100",
+                                "--kaggle-json",
+                                str(kaggle_json),
+                                "--notebook",
+                                str(nb_path),
+                                "--output-dir",
+                                str(root / "out"),
+                            ]
+                        )
+
+                    self.assertNotEqual(rc, 0)
+                    self.assertEqual(len(captured_urls), 1)
+                    self.assertTrue(captured_urls[0].endswith("/kernels/push"))
+                    self.assertEqual(stdout_buf.getvalue().strip(), "")
+                    self.assertIn(expected_msg, stderr_buf.getvalue())
+                    self.assertNotIn(raw_secret_key, stderr_buf.getvalue())
+                    self.assertNotIn(raw_secret_key, stdout_buf.getvalue())
+
+            # Direct client.push_kernel() raises KaggleApiError with raw secret redacted
+            client = launcher.KaggleRestClient("testuser", raw_secret_key)
+            with mock.patch.object(
+                urllib.request,
+                "urlopen",
+                return_value=_make_fake_http_response(
+                    json.dumps({"hasError": False, "error": "  ", "errorNullable": f"bad push {raw_secret_key}"}).encode("utf-8")
+                ),
+            ):
+                with self.assertRaises(launcher.KaggleApiError) as ctx:
+                    client.push_kernel("testuser", "test-kernel", ["testuser/ds"], nb_path)
+            self.assertIn("bad push", str(ctx.exception))
+            self.assertNotIn(raw_secret_key, str(ctx.exception))
+
+            # Defensive main() guard when push_kernel returns an error dict directly (no stdout leak, no poll)
+            stdout_def = io.StringIO()
+            stderr_def = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(
+                    launcher.KaggleRestClient,
+                    "push_kernel",
+                    return_value={"hasError": True, "error": "  ", "errorNullable": f"defensive fail {raw_secret_key}"},
+                ),
+                mock.patch.object(
+                    launcher.KaggleRestClient,
+                    "poll_kernel",
+                    side_effect=AssertionError("poll_kernel must not run after push error"),
+                ),
+                contextlib.redirect_stdout(stdout_def),
+                contextlib.redirect_stderr(stderr_def),
+            ):
+                rc_def = launcher.main(
+                    [
+                        "--push-kernel",
+                        "--poll",
+                        "--kaggle-json",
+                        str(kaggle_json),
+                        "--notebook",
+                        str(nb_path),
+                    ]
+                )
+            self.assertNotEqual(rc_def, 0)
+            self.assertEqual(stdout_def.getvalue().strip(), "")
+            self.assertIn("defensive fail", stderr_def.getvalue())
+            self.assertNotIn(raw_secret_key, stderr_def.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
