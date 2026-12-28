@@ -261,6 +261,27 @@ def numpy_state_sha(state):
     return digest.hexdigest()
 
 
+def is_implicit_clean_noop_metrics(
+    p_clean_val: float,
+    max_deg_val: float,
+    g_pre_val: float = 1.0,
+    w_pred_val: float = 0.0,
+) -> bool:
+    """Return True when V3.4 telemetry indicates a clean, no-op input canvas."""
+    vals = (p_clean_val, max_deg_val, g_pre_val, w_pred_val)
+    if not all(math.isfinite(float(v)) for v in vals):
+        return False
+    return bool(
+        (float(p_clean_val) >= 0.82 and float(max_deg_val) <= 0.20)
+        or (
+            float(p_clean_val) >= 0.20
+            and float(max_deg_val) <= 0.12
+            and float(g_pre_val) <= 0.02
+            and float(w_pred_val) >= 0.975
+        )
+    )
+
+
 def model_contract(model="v3"):
     need(model == "v3", "Only the V3.4 (preconditioned_v34_codeformer) model is supported.")
     assets = {
@@ -525,12 +546,14 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                     elif clean_control is None:
                         deg_preds = out.get("deg_preds") or {}
                         p_clean_val = float(out["p_clean"].detach().cpu().item()) if "p_clean" in out else 0.0
+                        g_pre_val = float(telemetry["g_pre"])
+                        w_pred_val = float(telemetry["w_pred"])
                         max_deg_val = max(
                             float(deg_preds[k].detach().cpu().item())
                             for k in ("exposure", "blur", "noise", "codec_lr")
                             if k in deg_preds
                         ) if deg_preds else 1.0
-                        if p_clean_val >= 0.82 and max_deg_val <= 0.20:
+                        if is_implicit_clean_noop_metrics(p_clean_val, max_deg_val, g_pre_val, w_pred_val):
                             result_f32 = canvas.astype(np.float32) / np.float32(255.0)
                             pix_prefilter = "clean_noop"
                             pix_ddnm_sigma = 0.0
@@ -891,7 +914,7 @@ def _estimate_axis_grid(profile) -> dict:
 
     best_sc, best_p, best_b, best_cr = max(scored, key=lambda t: t[0])
     fundamental = [t for t in scored if t[0] >= max(1.75, best_sc * 0.72)]
-    for mult in (2, 3, 4):
+    for mult in (2, 3, 4, 5, 6):
         sub_p = best_p / mult
         if sub_p >= 2.5:
             sc_s, b_s, cr_s = _score_axis_period_phase(prof64, sub_p, baseline, phase_step=0.1)
@@ -960,6 +983,61 @@ def _cell_average_project_fast(img, grid_params):
     return np.repeat(np.repeat(cell_means, y_lens, axis=0), x_lens, axis=1)
 
 
+def _intra_cell_grad_ratio(gray, px: float, py: float, phi_x: float, phi_y: float) -> float:
+    """Ratio of mean 1px gradient strictly inside eroded cell cores vs cell boundaries."""
+    import numpy as np
+
+    sh, sw = gray.shape[:2]
+    if sh < 8 or sw < 8 or px < 2.5 or py < 2.5:
+        return 0.0
+    y_starts, y_lens = _cell_partition_arrays(sh, py, phi_y)
+    x_starts, x_lens = _cell_partition_arrays(sw, px, phi_x)
+    if y_starts.size < 2 or x_starts.size < 2:
+        return 0.0
+
+    y_bnd = np.zeros(sh - 1, dtype=bool)
+    y_bnd[y_starts[1:] - 1] = True
+    x_bnd = np.zeros(sw - 1, dtype=bool)
+    x_bnd[x_starts[1:] - 1] = True
+
+    y_px_core = np.zeros(sh, dtype=bool)
+    y_diff_core = np.zeros(sh - 1, dtype=bool)
+    for s0, ln in zip(y_starts.tolist(), y_lens.tolist()):
+        if ln >= 3:
+            y_px_core[s0 + 1 : s0 + ln - 1] = True
+        if ln >= 4:
+            y_diff_core[s0 + 1 : s0 + ln - 2] = True
+
+    x_px_core = np.zeros(sw, dtype=bool)
+    x_diff_core = np.zeros(sw - 1, dtype=bool)
+    for s0, ln in zip(x_starts.tolist(), x_lens.tolist()):
+        if ln >= 3:
+            x_px_core[s0 + 1 : s0 + ln - 1] = True
+        if ln >= 4:
+            x_diff_core[s0 + 1 : s0 + ln - 2] = True
+
+    if not (y_px_core.any() and x_px_core.any() and (y_diff_core.any() or x_diff_core.any())):
+        return 0.0
+
+    dy = np.abs(np.diff(gray, axis=0))
+    dx = np.abs(np.diff(gray, axis=1))
+    bnd_vals = []
+    if y_bnd.any():
+        bnd_vals.append(float(dy[y_bnd][:, x_px_core].mean()))
+    if x_bnd.any():
+        bnd_vals.append(float(dx[y_px_core][:, x_bnd].mean()))
+    int_vals = []
+    if y_diff_core.any():
+        int_vals.append(float(dy[y_diff_core][:, x_px_core].mean()))
+    if x_diff_core.any():
+        int_vals.append(float(dx[y_px_core][:, x_diff_core].mean()))
+    if not bnd_vals or not int_vals:
+        return 0.0
+    boundary_grad = sum(bnd_vals) / len(bnd_vals)
+    intra_grad = sum(int_vals) / len(int_vals)
+    return float(intra_grad / max(boundary_grad, 1e-4))
+
+
 def estimate_pixelation_grid(rgb, *, observed=None):
     """Blind two-axis mosaic grid estimator gated by automatic_preparation.pixelation_signal."""
     import numpy as np
@@ -1024,26 +1102,48 @@ def estimate_pixelation_grid(rgb, *, observed=None):
     px, py = ax["period"], ay["period"]
     sx, sy = ax["score"], ay["score"]
 
+    prof_x64 = prof_x.astype(np.float64, copy=False)
+    prof_y64 = prof_y.astype(np.float64, copy=False)
+    px_base = max(0.35, float(prof_x.mean()))
+    py_base = max(0.35, float(prof_y.mean()))
+
     if px >= 2.5 and py >= 2.5 and max(px, py) > 1.7 * min(px, py):
         ratio = max(px, py) / min(px, py)
         m_int = round(ratio)
-        if m_int in (2, 3, 4) and abs(ratio - m_int) <= 0.08:
+        if m_int in (2, 3, 4, 5, 6) and abs(ratio - m_int) <= 0.08:
             if px > py:
                 sub_p = py
-                sc_s, b_s, cr_s = _score_axis_period_phase(
-                    prof_x.astype(np.float64, copy=False), sub_p, max(0.35, float(prof_x.mean())), phase_step=0.05
-                )
+                sc_s, b_s, cr_s = _score_axis_period_phase(prof_x64, sub_p, px_base, phase_step=0.05)
                 if sc_s >= max(1.75, sx * 0.65):
                     px, sx = float(sub_p), float(sc_s)
                     ax = {"period": px, "phi": float((b_s + 1.0) % sub_p), "score": sx, "contrast_ratio": float(cr_s)}
             else:
                 sub_p = px
-                sc_s, b_s, cr_s = _score_axis_period_phase(
-                    prof_y.astype(np.float64, copy=False), sub_p, max(0.35, float(prof_y.mean())), phase_step=0.05
-                )
+                sc_s, b_s, cr_s = _score_axis_period_phase(prof_y64, sub_p, py_base, phase_step=0.05)
                 if sc_s >= max(1.75, sy * 0.65):
                     py, sy = float(sub_p), float(sc_s)
                     ay = {"period": py, "phi": float((b_s + 1.0) % sub_p), "score": sy, "contrast_ratio": float(cr_s)}
+
+    sig_p_raw = sig.get("period_native")
+    sig_p = (
+        float(sig_p_raw)
+        if isinstance(sig_p_raw, (int, float))
+        and not isinstance(sig_p_raw, bool)
+        and math.isfinite(float(sig_p_raw))
+        else 0.0
+    )
+    if sig_p >= 2.5 and px > 0.0 and py > 0.0 and 0.5 * (px + py) > 1.5 * sig_p:
+        sc_nx, b_nx, cr_nx = _score_axis_period_phase(prof_x64, sig_p, px_base, phase_step=0.05)
+        sc_ny, b_ny, cr_ny = _score_axis_period_phase(prof_y64, sig_p, py_base, phase_step=0.05)
+        if (
+            sc_nx >= max(1.75, sx * 0.65)
+            and sc_ny >= max(1.75, sy * 0.65)
+            and min(cr_nx, cr_ny) >= 1.25
+        ):
+            px, sx = sig_p, float(sc_nx)
+            py, sy = sig_p, float(sc_ny)
+            ax = {"period": px, "phi": float((b_nx + 1.0) % sig_p), "score": sx, "contrast_ratio": float(cr_nx)}
+            ay = {"period": py, "phi": float((b_ny + 1.0) % sig_p), "score": sy, "contrast_ratio": float(cr_ny)}
 
     conf = min(sx, sy)
     raw_high_conf = (
@@ -1054,6 +1154,44 @@ def estimate_pixelation_grid(rgb, *, observed=None):
     )
     if raw_high_conf and conf < 2.2 and min(ax["contrast_ratio"], ay["contrast_ratio"]) < 1.30:
         raw_high_conf = False
+
+    if raw_high_conf and 0.5 * (px + py) > 10.0:
+        intra_grad_ratio = _intra_cell_grad_ratio(gray, px, py, ax["phi"], ay["phi"])
+        eff_p = 0.5 * (px + py)
+        max_allowed_igr = 0.26 if eff_p >= 15.0 else 0.40
+        if intra_grad_ratio >= max_allowed_igr:
+            sub_pairs: list[tuple[float, float]] = []
+            for mult in (2, 3, 4, 5, 6):
+                spx, spy = px / mult, py / mult
+                if 2.5 <= min(spx, spy) and 0.5 * (spx + spy) <= 10.0:
+                    sub_pairs.append((float(spx), float(spy)))
+            if 2.5 <= sig_p <= 10.0:
+                sub_pairs.append((sig_p, sig_p))
+            best_sub = None
+            for spx, spy in sub_pairs:
+                if max(spx, spy) > 1.8 * min(spx, spy):
+                    continue
+                sc_sx, b_sx, cr_sx = _score_axis_period_phase(prof_x64, spx, px_base, phase_step=0.05)
+                sc_sy, b_sy, cr_sy = _score_axis_period_phase(prof_y64, spy, py_base, phase_step=0.05)
+                strong_sub = (min(sc_sx, sc_sy) >= 1.65 and min(cr_sx, cr_sy) >= 1.30) or (
+                    min(sc_sx, sc_sy) >= 1.45 and min(cr_sx, cr_sy) >= 1.50
+                )
+                if not strong_sub:
+                    continue
+                sphi_x = float((b_sx + 1.0) % spx)
+                sphi_y = float((b_sy + 1.0) % spy)
+                sub_ratio = _intra_cell_grad_ratio(gray, spx, spy, sphi_x, sphi_y)
+                if sub_ratio < 0.58:
+                    rank = min(sc_sx, sc_sy) * (1.0 - min(sub_ratio, 0.99))
+                    if best_sub is None or rank > best_sub[0]:
+                        best_sub = (rank, spx, spy, sc_sx, sc_sy, sphi_x, sphi_y, cr_sx, cr_sy)
+            if best_sub is not None:
+                _, px, py, sx, sy, sphi_x, sphi_y, cr_sx, cr_sy = best_sub
+                ax = {"period": px, "phi": sphi_x, "score": float(sx), "contrast_ratio": float(cr_sx)}
+                ay = {"period": py, "phi": sphi_y, "score": float(sy), "contrast_ratio": float(cr_sy)}
+                conf = min(sx, sy)
+            else:
+                raw_high_conf = False
 
     phi_x = float((ax["phi"] + off_x) % px) if px > 0.0 else 0.0
     phi_y = float((ay["phi"] + off_y) % py) if py > 0.0 else 0.0

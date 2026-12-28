@@ -557,7 +557,7 @@ def detect_low_light_glare(
     src = _validate_rgb(rgb)
     tiny_dark_v34 = (
         isinstance(v34_probe, dict)
-        and float(v34_probe.get("exposure", 0.0)) >= 0.50
+        and float(v34_probe.get("exposure", 0.0)) >= 0.47
         and float(v34_probe.get("p_clean", 0.0)) < 0.20
     )
     min_allowed_side = 24 if tiny_dark_v34 else 48

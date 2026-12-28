@@ -387,6 +387,13 @@ def _detect_eyewear_and_glare(
     )
     if glare_cand.any():
         l_grad = np.hypot(cv2.Sobel(lab[..., 0], cv2.CV_32F, 1, 0), cv2.Sobel(lab[..., 0], cv2.CV_32F, 0, 1))
+        near_g6 = np.zeros((256, 256), dtype=bool)
+        eye_seg_45 = np.zeros((256, 256), dtype=bool)
+        if seg is not None and px is not None and both_eyes_visible:
+            seg_g6 = seg == 6
+            if seg_g6.any():
+                near_g6 = cv2.dilate(seg_g6.astype(np.uint8), _ELLIPSE_7PX) > 0
+            eye_seg_45 = np.isin(seg, (4, 5))
         n_g, lbl_g, st_g, cen_g = cv2.connectedComponentsWithStats(glare_cand.astype(np.uint8), connectivity=8)
         for idx in range(1, n_g):
             x, y, w, h, area = (int(st_g[idx, k]) for k in range(5))
@@ -396,6 +403,13 @@ def _detect_eyewear_and_glare(
             comp = lbl_g == idx
             if bface is not None and (int(bface.sum()) < 1200 or int((comp & bface).sum()) < 20):
                 continue
+            if seg is not None and px is not None and both_eyes_visible:
+                has_g6_core = float((seg[comp] == 6).mean()) >= 0.15
+                has_g6_prob = bprob is not None and bprob.shape[0] > 6 and float(bprob[6][comp].mean()) >= 0.20
+                touches_g6 = bool((comp & near_g6).any())
+                occludes_eye_core = int((comp & eye_seg_45).sum()) >= 12 and float(px[comp].mean()) < 0.65
+                if not (has_g6_core or has_g6_prob or touches_g6 or occludes_eye_core):
+                    continue
             comp_u8 = comp.astype(np.uint8)
             border = (cv2.dilate(comp_u8, _GLARE_BORDER) > 0) & (~comp) & eye_zone
             dark_border = bool(border.any()) and float((lab[..., 0][border] < 95.0).mean()) >= 0.10
@@ -1479,6 +1493,34 @@ def _build_symmetric_face_hull(
         and (int((sym_occ & (px < 0.45)).sum()) >= 1000)
     )
     half_face_asym = bool(lateral_ofiq_asym or eye_missing_asym)
+    if half_face_asym and pts106 is not None:
+        face_roi_106 = face_hull_from_106(pts106, dilate_px=0, forehead_lift=0.20) & observed
+        roi_area = int(face_roi_106.sum())
+        if roi_area > 0:
+            roi_px_mean = float(px[face_roi_106].mean())
+            roi_bface_frac = float((bface & face_roi_106).sum()) / float(roi_area)
+            roi_intact = roi_px_mean >= 0.55 and roi_bface_frac >= 0.70
+            sym_occ_area = int(sym_occ.sum())
+            sym_occ_roi_frac = (
+                float((sym_occ & face_roi_106).sum()) / float(sym_occ_area)
+                if sym_occ_area > 0
+                else 0.0
+            )
+            sym_occ_bg_frac = (
+                float((seg[sym_occ] == 0).mean())
+                if sym_occ_area > 0
+                else 1.0
+            )
+            roi_occ_side = face_roi_106 & occ_half
+            roi_occ_occluded = (
+                int(roi_occ_side.sum()) >= 200
+                and float(px[roi_occ_side].mean()) < 0.45
+            )
+            if roi_intact:
+                if (not roi_occ_occluded) or sym_occ_bg_frac >= 0.50:
+                    half_face_asym = False
+            elif sym_occ_roi_frac < 0.30:
+                half_face_asym = False
     if half_face_asym:
         exp_chunks: list[np.ndarray] = []
         if xs_v.size >= 300:
@@ -3797,12 +3839,91 @@ def detect_face_covering(
                         & (chroma_kn < 22.0)
                     )
                     final_mask |= (chin_fringe | aa_rim)
+            # Extend contiguous bright-white/cloth rim absorption by 1-2 px along cheek/nose-bridge boundary,
+            # strictly excluding strict_eye_cores and preserving enclosed upper eye-band openings.
+            lower_det_full = final_mask & (_YY >= 112) & _FACE_MARGIN_ELLIPSE
+            y_rim_min = max(eyes_y_min + 12, 112) if eyes_visible else 112
+            cheek_bridge_band = (_YY >= y_rim_min) & (_YY <= 228) & _FACE_MARGIN_ELLIPSE & observed
+            rim_ring = (
+                (cv2.dilate(lower_det_full.astype(np.uint8), _ELLIPSE_5PX) > 0)
+                & (~final_mask)
+                & cheek_bridge_band
+            )
+            if seg is not None:
+                rim_ring &= ~np.isin(seg, (0, 4, 5, 7, 8, 9, 17))
+            if strict_eye_cores.any():
+                rim_ring &= ~strict_eye_cores
+            if clear_eye_protect.any():
+                rim_ring &= ~clear_eye_protect
+            if clear_glasses_zone.any():
+                rim_ring &= ~clear_glasses_zone
+            if eyes_visible:
+                rim_ring &= ~(eyes_mask & (px >= 0.45)) if px is not None else (~eyes_mask)
+            rim_cand = rim_ring & (lab[..., 0] > (l_ref + 24.0)) & (chroma_kn < 20.0)
+            if px is not None:
+                rim_cand &= (px < 0.78)
+            if rim_cand.any():
+                enclosed_holes = _fill_mask_holes(final_mask) & (~final_mask)
+                if enclosed_holes.any():
+                    n_eh, lbl_eh, st_eh, cen_eh = cv2.connectedComponentsWithStats(
+                        enclosed_holes.astype(np.uint8), connectivity=8
+                    )
+                    for e_idx in range(1, n_eh):
+                        e_area = int(st_eh[e_idx, cv2.CC_STAT_AREA])
+                        e_top = int(st_eh[e_idx, cv2.CC_STAT_TOP])
+                        e_h = int(st_eh[e_idx, cv2.CC_STAT_HEIGHT])
+                        e_cy = float(cen_eh[e_idx][1])
+                        if e_area > 160 and (e_top + e_h) <= 145 and e_cy <= 130.0:
+                            rim_cand &= (lbl_eh != e_idx)
+            if rim_cand.any():
+                n_rc, lbl_rc, _, _ = cv2.connectedComponentsWithStats(
+                    (rim_cand | lower_det_full).astype(np.uint8), connectivity=8
+                )
+                white_rim = np.zeros((256, 256), dtype=bool)
+                for r_idx in range(1, n_rc):
+                    r_comp = lbl_rc == r_idx
+                    if (r_comp & lower_det).any():
+                        white_rim |= (r_comp & rim_cand)
+                if white_rim.any():
+                    final_mask |= white_rim
 
     final_mask &= observed
     if learned_v2 and 0 < int(final_mask.sum()) < 220:
         if float(probability[final_mask].mean()) < 0.72:
             final_mask[:] = False
     face_roi_ref = face_hull_from_106(pts106, dilate_px=0, forehead_lift=0.20) if pts106 is not None else None
+    if (
+        not is_full_canvas_override
+        and face_roi_ref is not None
+        and face_roi_ref.any()
+        and final_mask.any()
+    ):
+        eyewear_censor_exempt = (
+            clear_dilated | censor_tight | eye_mask | onnx_clear_eye | onnx_opaque_eye | censor_bar_mask
+        )
+        n_fc, lbl_fc, st_fc, _ = cv2.connectedComponentsWithStats(final_mask.astype(np.uint8), connectivity=8)
+        keep_fc = np.zeros((256, 256), dtype=bool)
+        for fc_idx in range(1, n_fc):
+            fc_area = int(st_fc[fc_idx, cv2.CC_STAT_AREA])
+            comp_fc = lbl_fc == fc_idx
+            if (
+                fc_area < 400
+                or (float((comp_fc & eyewear_censor_exempt).sum()) / float(fc_area)) >= 0.25
+            ):
+                keep_fc |= comp_fc
+                continue
+            roi_for_comp = face_roi_ref
+            if (
+                half_face_asym
+                and asym_paper_flood_saved.any()
+                and sym_hull_tight.any()
+                and (comp_fc & asym_paper_flood_saved).any()
+                and (seg is None or float((seg[comp_fc] == 0).mean()) < 0.45)
+            ):
+                roi_for_comp = face_roi_ref | sym_hull_tight
+            if (float((comp_fc & roi_for_comp).sum()) / float(fc_area)) >= 0.15:
+                keep_fc |= comp_fc
+        final_mask = keep_fc & observed
     final_mask, visibility_trimmed, visibility_report = _enforce_visibility(
         final_mask, observed, probability, px=px, seg=seg, rgb=rgb, face_roi=face_roi_ref
     )
