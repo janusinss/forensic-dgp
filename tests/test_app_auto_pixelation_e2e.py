@@ -73,7 +73,7 @@ EVAL_GATE_SCRIPT_PATH = REPO_ROOT / "scripts" / "eval_v341_gate_inputs.py"
 LAUNCH_L4_SCRIPT_PATH = REPO_ROOT / "scripts" / "launch_v341_pixelation_l4.sh"
 
 EXPECTED_CODEFORMER_SHA256 = "1009e537e0c2a07d4cabce6355f53cb66767cd4b4297ec7a4a64ca4b8a5684b7"
-EXPECTED_WARM_INIT_SHA256 = "65541ac31b50becafec3db34cca8936ab92c5958b0afd75244d85ecd0e0e88b1"
+EXPECTED_WARM_INIT_SHA256 = "1b8267cdeb1da7f4ee86dbf84a43f645981c643896a8db5c85303ed648586a55"
 
 
 def _apply_laptop_zero_lag_policy(*, configure_torch: bool = False) -> None:

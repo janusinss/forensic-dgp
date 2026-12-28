@@ -53,7 +53,7 @@ DEFAULT_EXTRA_DATASETS: Tuple[str, ...] = (
     "yazkarajih/scface",
 )
 EXPECTED_CODEFORMER_SHA256 = "1009e537e0c2a07d4cabce6355f53cb66767cd4b4297ec7a4a64ca4b8a5684b7"
-EXPECTED_V34_NPZ_SHA256 = "65541ac31b50becafec3db34cca8936ab92c5958b0afd75244d85ecd0e0e88b1"
+EXPECTED_V34_NPZ_SHA256 = "1b8267cdeb1da7f4ee86dbf84a43f645981c643896a8db5c85303ed648586a55"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "v341_kaggle_run"

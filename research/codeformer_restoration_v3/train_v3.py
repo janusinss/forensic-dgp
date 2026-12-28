@@ -83,10 +83,94 @@ def atomic_torch_save(payload: Any, path: Path) -> None:
     os.replace(tmp, path)
 
 
-def atomic_export_v3_npz(model: CodeFormerV3Restorer, path: Path) -> str:
+class _AutocastForwardWrapper(nn.Module):
+    """Re-enter CUDA autocast with explicit dtype inside each DataParallel replica thread.
+
+    PyTorch's parallel_apply only propagates autocast enabled state, not dtype, so
+    --bf16 --multi-gpu would otherwise silently run in FP16 without GradScaler.
+    """
+
+    def __init__(self, module: nn.Module, amp_dtype: Optional[torch.dtype] = None):
+        super().__init__()
+        self.module = module
+        self.amp_dtype = amp_dtype
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        if self.amp_dtype is not None and torch.cuda.is_available():
+            with torch.amp.autocast("cuda", dtype=self.amp_dtype):
+                return self.module(*args, **kwargs)
+        return self.module(*args, **kwargs)
+
+
+def _unwrap_model(model: nn.Module) -> CodeFormerV3Restorer:
+    """Return the underlying CodeFormerV3Restorer even if wrapped in DataParallel / AutocastForwardWrapper."""
+    while isinstance(model, (nn.DataParallel, nn.parallel.DistributedDataParallel, _AutocastForwardWrapper)):
+        model = model.module
+    return model  # type: ignore[return-value]
+
+
+def _cast_tensors_to_fp32(obj: Any) -> Any:
+    """Recursively cast floating-point tensors to FP32 while preserving autograd."""
+    if isinstance(obj, torch.Tensor):
+        return obj.float() if obj.is_floating_point() and obj.dtype != torch.float32 else obj
+    if isinstance(obj, dict):
+        return {k: _cast_tensors_to_fp32(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_cast_tensors_to_fp32(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_cast_tensors_to_fp32(v) for v in obj)
+    return obj
+
+
+def _forward_model(
+    model: nn.Module,
+    x_in_256: torch.Tensor,
+    obs_mask: torch.Tensor,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Dispatch forward through DataParallel, guarding tiny batches < device_count."""
+    if isinstance(model, nn.DataParallel):
+        n_dev = len(model.device_ids) if getattr(model, "device_ids", None) else torch.cuda.device_count()
+        if x_in_256.shape[0] < max(1, n_dev):
+            return model.module(x_in_256, obs_mask, **kwargs)
+    return model(x_in_256, obs_mask, **kwargs)
+
+
+def _backward_loss(
+    loss: torch.Tensor,
+    grad_accum: int,
+    scaler: Optional[torch.amp.GradScaler] = None,
+) -> None:
+    """Backward helper supporting optional FP16 GradScaler."""
+    scaled = loss / float(grad_accum)
+    if scaler is not None and scaler.is_enabled():
+        scaler.scale(scaled).backward()
+    else:
+        scaled.backward()
+
+
+def _parse_soup_alphas(raw: Optional[str]) -> Tuple[float, ...]:
+    """Parse comma-separated Pareto Soup alphas in [0, 1]; None returns default SOUP_ALPHAS."""
+    if raw is None or not str(raw).strip():
+        return SOUP_ALPHAS
+    vals: List[float] = []
+    for tok in str(raw).split(","):
+        tok_s = tok.strip()
+        if not tok_s:
+            continue
+        v = float(tok_s)
+        if not math.isfinite(v) or v < 0.0 or v > 1.0:
+            raise ValueError(f"--soup-alphas values must be finite and in [0, 1], got {tok_s!r}")
+        vals.append(v)
+    if not vals:
+        raise ValueError(f"--soup-alphas produced an empty grid from {raw!r}")
+    return tuple(vals)
+
+
+def atomic_export_v3_npz(model: nn.Module, path: Path) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.stem + ".tmp.npz")
-    sha = export_v3_npz(model, tmp)
+    sha = export_v3_npz(_unwrap_model(model), tmp)
     os.replace(tmp, path)
     return sha
 
@@ -106,18 +190,20 @@ def append_journal(journal_path: Path, record: Dict[str, Any]) -> None:
 class V3EMA:
     """FP32 Exponential Moving Average shadow copy of `model.v3` state dict."""
 
-    def __init__(self, model: CodeFormerV3Restorer, decay: float = 0.999):
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        raw = _unwrap_model(model)
         self.decay = float(decay)
         self.num_updates = 0
         self.shadow: Dict[str, torch.Tensor] = {
-            k: v.detach().clone().float() for k, v in model.v3.state_dict().items()
+            k: v.detach().clone().float() for k, v in raw.v3.state_dict().items()
         }
 
     @torch.no_grad()
-    def update(self, model: CodeFormerV3Restorer) -> None:
+    def update(self, model: nn.Module) -> None:
+        raw = _unwrap_model(model)
         self.num_updates += 1
         d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
-        for k, v in model.v3.state_dict().items():
+        for k, v in raw.v3.state_dict().items():
             src = v.detach().float()
             if k not in self.shadow:
                 self.shadow[k] = src.clone()
@@ -138,17 +224,18 @@ class V3EMA:
         self.num_updates = int(sd.get("num_updates", 0))
         self.shadow = {k: v.to(device=device, dtype=torch.float32).clone() for k, v in sd["shadow"].items()}
 
-    def copy_to(self, model: CodeFormerV3Restorer) -> Dict[str, torch.Tensor]:
+    def copy_to(self, model: nn.Module) -> Dict[str, torch.Tensor]:
         """Swap EMA weights into `model.v3` and return backup of original weights."""
-        backup = {k: v.detach().clone() for k, v in model.v3.state_dict().items()}
-        target_dev = next(model.v3.parameters()).device
+        raw = _unwrap_model(model)
+        backup = {k: v.detach().clone() for k, v in raw.v3.state_dict().items()}
+        target_dev = next(raw.v3.parameters()).device
         ema_sd = {k: v.to(device=target_dev, dtype=backup[k].dtype) for k, v in self.shadow.items()}
-        model.v3.load_state_dict(ema_sd, strict=True)
+        raw.v3.load_state_dict(ema_sd, strict=True)
         return backup
 
     @staticmethod
-    def restore(model: CodeFormerV3Restorer, backup: Mapping[str, torch.Tensor]) -> None:
-        model.v3.load_state_dict(backup, strict=True)
+    def restore(model: nn.Module, backup: Mapping[str, torch.Tensor]) -> None:
+        _unwrap_model(model).v3.load_state_dict(backup, strict=True)
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +330,7 @@ def build_optimizer_and_scheduler(
     max_steps: int,
     lr_override: Optional[float] = None,
     warmup_steps: int = 0,
+    lr_scale: float = 1.0,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
     use_ratio_cosine = False
     min_ratio = 0.1
@@ -388,6 +476,13 @@ def build_optimizer_and_scheduler(
         raise ValueError(f"No optimizer for stage={stage}")
 
     groups = _dedup_param_groups(groups)
+    lr_scale_f = float(lr_scale)
+    if not math.isfinite(lr_scale_f) or lr_scale_f <= 0.0:
+        raise ValueError(f"lr_scale must be finite and > 0, got {lr_scale}")
+    if lr_scale_f != 1.0:
+        for g in groups:
+            g["lr"] = float(g["lr"]) * lr_scale_f
+        lr_min = float(lr_min) * lr_scale_f
     opt = torch.optim.AdamW(groups, betas=(0.9, 0.99), weight_decay=1e-4)
     w_steps = max(0, int(warmup_steps))
     total_steps = max(1, int(max_steps))
@@ -488,9 +583,20 @@ def evaluate_stage1_exit_gates(
     }
 
 
-def _autocast_ctx(device: torch.device, bf16: bool):
-    if bf16 and device.type == "cuda":
-        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+def _autocast_ctx(device: torch.device, bf16: bool = False, fp16_amp: bool = False):
+    if bf16 and fp16_amp:
+        raise ValueError("Cannot enable both bf16 and fp16_amp simultaneously.")
+    if device.type == "cuda":
+        if bf16:
+            return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if fp16_amp:
+            return torch.amp.autocast("cuda", dtype=torch.float16)
+    return nullcontext()
+
+
+def _fp32_ctx(device: torch.device):
+    if device.type == "cuda":
+        return torch.amp.autocast("cuda", enabled=False)
     return nullcontext()
 
 
@@ -553,12 +659,14 @@ def _load_v3_weights_from_path(
 
 
 def train_step_stage1(
-    model: CodeFormerV3Restorer,
+    model: nn.Module,
     loss_fn: Stage1Loss,
     batch: Dict[str, Any],
     device: torch.device,
     bf16: bool = False,
     grad_accum: int = 1,
+    fp16_amp: bool = False,
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Dict[str, float]:
     x_in_256 = batch["x_in_256"].to(device, non_blocking=True)
     gt_256 = batch["gt_256"].to(device, non_blocking=True)
@@ -568,32 +676,37 @@ def train_step_stage1(
     deg_targets = batch["deg_targets"].to(device, non_blocking=True)
 
     with torch.no_grad():
-        with _autocast_ctx(device, bf16):
-            teacher = model.encode_gt_teacher(gt_512, observed_mask=obs_mask)
+        with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+            teacher = _unwrap_model(model).encode_gt_teacher(gt_512, observed_mask=obs_mask)
 
-    with _autocast_ctx(device, bf16):
-        outputs = model(x_in_256, obs_mask, stage1_only=True)
+    with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+        outputs = _forward_model(model, x_in_256, obs_mask, stage1_only=True)
 
-    loss, metrics = loss_fn(
-        outputs=outputs,
-        teacher=teacher,
-        x_in=x_in_256,
-        gt=gt_256,
-        observed_mask=obs_mask,
-        is_clear=is_clear,
-        target_deg=deg_targets,
-    )
-    (loss / float(grad_accum)).backward()
+    with _fp32_ctx(device):
+        outputs_fp32 = _cast_tensors_to_fp32(outputs)
+        teacher_fp32 = _cast_tensors_to_fp32(teacher)
+        loss, metrics = loss_fn(
+            outputs=outputs_fp32,
+            teacher=teacher_fp32,
+            x_in=x_in_256.float(),
+            gt=gt_256.float(),
+            observed_mask=obs_mask.float(),
+            is_clear=is_clear,
+            target_deg=deg_targets,
+        )
+    _backward_loss(loss, grad_accum, scaler=scaler)
     return metrics
 
 
 def train_step_stage2(
-    model: CodeFormerV3Restorer,
+    model: nn.Module,
     loss_fn: Stage2Loss,
     batch: Dict[str, Any],
     device: torch.device,
     bf16: bool = False,
     grad_accum: int = 1,
+    fp16_amp: bool = False,
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Dict[str, float]:
     x_in_256 = batch["x_in_256"].to(device, non_blocking=True)
     gt_256 = batch["gt_256"].to(device, non_blocking=True)
@@ -608,30 +721,33 @@ def train_step_stage2(
     teacher = None
     if needs_teacher:
         with torch.no_grad():
-            with _autocast_ctx(device, bf16):
-                teacher = model.encode_gt_teacher(gt_512, observed_mask=obs_mask)
+            with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+                teacher = _unwrap_model(model).encode_gt_teacher(gt_512, observed_mask=obs_mask)
 
-    with _autocast_ctx(device, bf16):
-        outputs = model(x_in_256, obs_mask, stage1_only=False)
+    with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+        outputs = _forward_model(model, x_in_256, obs_mask, stage1_only=False)
 
-    loss, metrics = loss_fn(
-        outputs=outputs,
-        gt_256=gt_256,
-        gt_512=gt_512,
-        x_in_512=x_in_256,
-        observed_mask=obs_mask,
-        is_clear=is_clear,
-        landmarks=landmarks,
-        teacher=teacher,
-        deg_targets=deg_targets,
-        blur_mask=blur_mask,
-    )
-    (loss / float(grad_accum)).backward()
+    with _fp32_ctx(device):
+        outputs_fp32 = _cast_tensors_to_fp32(outputs)
+        teacher_fp32 = _cast_tensors_to_fp32(teacher) if teacher is not None else None
+        loss, metrics = loss_fn(
+            outputs=outputs_fp32,
+            gt_256=gt_256.float(),
+            gt_512=gt_512.float(),
+            x_in_512=x_in_256.float(),
+            observed_mask=obs_mask.float(),
+            is_clear=is_clear,
+            landmarks=landmarks,
+            teacher=teacher_fp32,
+            deg_targets=deg_targets,
+            blur_mask=blur_mask,
+        )
+    _backward_loss(loss, grad_accum, scaler=scaler)
     return metrics
 
 
 def train_step_stage3(
-    model: CodeFormerV3Restorer,
+    model: nn.Module,
     loss_fn: Stage2Loss,
     gan_helper: Stage3GANHelper,
     opt_d: torch.optim.Optimizer,
@@ -642,6 +758,8 @@ def train_step_stage3(
     grad_accum: int = 1,
     do_d_step: bool = True,
     lambda_scale: float = 1.0,
+    fp16_amp: bool = False,
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Dict[str, float]:
     x_in_256 = batch["x_in_256"].to(device, non_blocking=True)
     gt_256 = batch["gt_256"].to(device, non_blocking=True)
@@ -656,26 +774,31 @@ def train_step_stage3(
     for p in gan_helper.discriminator.parameters():
         p.requires_grad = False
 
-    with _autocast_ctx(device, bf16):
-        outputs = model(x_in_256, obs_mask, stage1_only=False)
+    with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+        outputs = _forward_model(model, x_in_256, obs_mask, stage1_only=False)
 
-    g_rec_loss, metrics = loss_fn(
-        outputs=outputs,
-        gt_256=gt_256,
-        gt_512=gt_512,
-        x_in_512=None,
-        observed_mask=obs_mask,
-        is_clear=is_clear,
-        landmarks=landmarks,
-        teacher=None,
-        deg_targets=deg_targets,
-        blur_mask=blur_mask,
-    )
-    g_gan_loss = gan_helper.generator_gan_loss(
-        outputs["y_256"], gt_256, obs_mask, is_clear, lambda_scale=lambda_scale
-    )
-    g_total = g_rec_loss + g_gan_loss
-    (g_total / float(grad_accum)).backward()
+    with _fp32_ctx(device):
+        outputs_fp32 = _cast_tensors_to_fp32(outputs)
+        gt_256_f = gt_256.float()
+        gt_512_f = gt_512.float()
+        obs_mask_f = obs_mask.float()
+        g_rec_loss, metrics = loss_fn(
+            outputs=outputs_fp32,
+            gt_256=gt_256_f,
+            gt_512=gt_512_f,
+            x_in_512=None,
+            observed_mask=obs_mask_f,
+            is_clear=is_clear,
+            landmarks=landmarks,
+            teacher=None,
+            deg_targets=deg_targets,
+            blur_mask=blur_mask,
+        )
+        g_gan_loss = gan_helper.generator_gan_loss(
+            outputs_fp32["y_256"], gt_256_f, obs_mask_f, is_clear, lambda_scale=lambda_scale
+        )
+        g_total = g_rec_loss + g_gan_loss
+    _backward_loss(g_total, grad_accum, scaler=scaler)
     metrics["l_gan_g"] = float(g_gan_loss.detach().item())
     metrics["gan_lambda_eff"] = float(gan_helper.lambda_gan * float(lambda_scale))
     metrics["loss_total"] = float(g_total.detach().item())
@@ -684,30 +807,33 @@ def train_step_stage3(
     for p in gan_helper.discriminator.parameters():
         p.requires_grad = True
 
-    d_loss, d_metrics = gan_helper.discriminator_step_loss(
-        outputs["y_256"].detach(),
-        gt_256,
-        obs_mask,
-        is_clear,
-        step=step,
-    )
+    with _fp32_ctx(device):
+        d_loss, d_metrics = gan_helper.discriminator_step_loss(
+            outputs_fp32["y_256"].detach(),
+            gt_256_f,
+            obs_mask_f,
+            is_clear,
+            step=step,
+        )
     if d_loss is not None:
         (d_loss / float(grad_accum)).backward()
-        if do_d_step:
-            nn.utils.clip_grad_norm_(gan_helper.discriminator.parameters(), 1.0)
-            opt_d.step()
-            opt_d.zero_grad(set_to_none=True)
+    if do_d_step and any(p.grad is not None for p in gan_helper.discriminator.parameters()):
+        nn.utils.clip_grad_norm_(gan_helper.discriminator.parameters(), 1.0)
+        opt_d.step()
+        opt_d.zero_grad(set_to_none=True)
     metrics.update(d_metrics)
     return metrics
 
 
 def train_step_stage1_v34(
-    model: CodeFormerV3Restorer,
+    model: nn.Module,
     loss_fn: V34Stage1Loss,
     batch: Dict[str, Any],
     device: torch.device,
     bf16: bool = False,
     grad_accum: int = 1,
+    fp16_amp: bool = False,
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Dict[str, float]:
     x_in_256 = batch["x_in_256"].to(device, non_blocking=True)
     gt_256 = batch["gt_256"].to(device, non_blocking=True)
@@ -735,34 +861,41 @@ def train_step_stage1_v34(
     teacher = None
     if loss_fn.w_code > 0.0:
         with torch.no_grad():
-            with _autocast_ctx(device, bf16):
-                teacher = model.encode_gt_teacher(gt_512, observed_mask=obs_mask)
+            with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+                teacher = _unwrap_model(model).encode_gt_teacher(
+                    gt_512, observed_mask=obs_mask, return_enc_gt=False
+                )
 
-    with _autocast_ctx(device, bf16):
-        outputs = model(x_in_256, obs_mask, skip_decoder=True)
+    with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+        outputs = _forward_model(model, x_in_256, obs_mask, skip_decoder=True)
 
-    loss, metrics = loss_fn(
-        outputs=outputs,
-        teacher=teacher,
-        x_struct_clean=x_struct_clean,
-        x_photo_tgt=x_photo_tgt,
-        observed_mask=obs_mask,
-        is_clear=is_clear,
-        deg_targets=deg_targets,
-        regimes=regimes,
-        is_nn_pixelated=is_nn_pix,
-    )
-    (loss / float(grad_accum)).backward()
+    with _fp32_ctx(device):
+        outputs_fp32 = _cast_tensors_to_fp32(outputs)
+        teacher_fp32 = _cast_tensors_to_fp32(teacher) if teacher is not None else None
+        loss, metrics = loss_fn(
+            outputs=outputs_fp32,
+            teacher=teacher_fp32,
+            x_struct_clean=x_struct_clean.float(),
+            x_photo_tgt=x_photo_tgt.float(),
+            observed_mask=obs_mask.float(),
+            is_clear=is_clear,
+            deg_targets=deg_targets,
+            regimes=regimes,
+            is_nn_pixelated=is_nn_pix,
+        )
+    _backward_loss(loss, grad_accum, scaler=scaler)
     return metrics
 
 
 def train_step_stage2_v34(
-    model: CodeFormerV3Restorer,
+    model: nn.Module,
     loss_fn: V34Stage2Loss,
     batch: Dict[str, Any],
     device: torch.device,
     bf16: bool = False,
     grad_accum: int = 1,
+    fp16_amp: bool = False,
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Dict[str, float]:
     x_in_256 = batch["x_in_256"].to(device, non_blocking=True)
     gt_256 = batch["gt_256"].to(device, non_blocking=True)
@@ -804,27 +937,32 @@ def train_step_stage2_v34(
     teacher = None
     if loss_fn.w_code > 0.0:
         with torch.no_grad():
-            with _autocast_ctx(device, bf16):
-                teacher = model.encode_gt_teacher(gt_512, observed_mask=obs_mask)
+            with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+                teacher = _unwrap_model(model).encode_gt_teacher(
+                    gt_512, observed_mask=obs_mask, return_enc_gt=False
+                )
 
-    with _autocast_ctx(device, bf16):
-        outputs = model(x_in_256, obs_mask, skip_decoder=False)
+    with _autocast_ctx(device, bf16=bf16, fp16_amp=fp16_amp):
+        outputs = _forward_model(model, x_in_256, obs_mask, skip_decoder=False)
 
-    loss, metrics = loss_fn(
-        outputs=outputs,
-        gt_256=gt_256,
-        x_struct_clean=x_struct_clean,
-        observed_mask=obs_mask,
-        is_clear=is_clear,
-        landmarks=landmarks,
-        teacher=teacher,
-        deg_targets=deg_targets,
-        regimes=regimes,
-        is_nn_pixelated=is_nn_pix,
-        pixelation_periods=pix_periods,
-        is_pixelation_regime=is_pix_reg,
-    )
-    (loss / float(grad_accum)).backward()
+    with _fp32_ctx(device):
+        outputs_fp32 = _cast_tensors_to_fp32(outputs)
+        teacher_fp32 = _cast_tensors_to_fp32(teacher) if teacher is not None else None
+        loss, metrics = loss_fn(
+            outputs=outputs_fp32,
+            gt_256=gt_256.float(),
+            x_struct_clean=x_struct_clean.float(),
+            observed_mask=obs_mask.float(),
+            is_clear=is_clear,
+            landmarks=landmarks,
+            teacher=teacher_fp32,
+            deg_targets=deg_targets,
+            regimes=regimes,
+            is_nn_pixelated=is_nn_pix,
+            pixelation_periods=pix_periods,
+            is_pixelation_regime=is_pix_reg,
+        )
+    _backward_loss(loss, grad_accum, scaler=scaler)
     return metrics
 
 
@@ -1112,6 +1250,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Stage-3B/3C/3D linear lambda_gan warmup steps (default: 400 for 3d, 500 otherwise)",
     )
     p.add_argument("--bf16", action="store_true", help="Enable bf16 autocast on CUDA (FP32 fallback on CPU)")
+    p.add_argument(
+        "--fp16-amp",
+        action="store_true",
+        help="Enable FP16 autocast + GradScaler on CUDA with FP32 loss calculation (mutually exclusive with --bf16)",
+    )
+    p.add_argument(
+        "--multi-gpu",
+        action="store_true",
+        help="Wrap training forward in nn.DataParallel when >=2 CUDA GPUs are available",
+    )
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable activation checkpointing on frozen CF blocks")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--grad-accum", type=int, default=2)
@@ -1154,6 +1302,30 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--dev-manifest", type=Path, default=None)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--lr", type=float, default=None)
+    p.add_argument(
+        "--lr-scale",
+        type=float,
+        default=1.0,
+        help="Opt-in multiplier for base stage learning rates (default: 1.0 preserves legacy LRs)",
+    )
+    p.add_argument(
+        "--w-arcface",
+        type=float,
+        default=None,
+        help="Opt-in override for ArcFace identity loss weight (default: None preserves stage default)",
+    )
+    p.add_argument(
+        "--w-id-lock",
+        type=float,
+        default=None,
+        help="Opt-in override for w_id_lock in V34Stage2Loss (default: None preserves 1.50)",
+    )
+    p.add_argument(
+        "--soup-alphas",
+        type=str,
+        default=None,
+        help="Opt-in comma-separated alpha grid in [0,1] overriding default Pareto Soup alphas",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--no-lpips", action="store_true", help="Explicitly disable LPIPS perceptual loss")
@@ -1191,7 +1363,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     else:
         device = torch.device(args.device)
 
+    if args.bf16 and args.fp16_amp:
+        raise ValueError("Cannot enable both --bf16 and --fp16-amp simultaneously.")
+    if not math.isfinite(args.lr_scale) or args.lr_scale <= 0.0:
+        raise ValueError(f"--lr-scale must be finite and > 0, got {args.lr_scale}")
+    if args.w_arcface is not None and (not math.isfinite(args.w_arcface) or args.w_arcface < 0.0):
+        raise ValueError(f"--w-arcface must be finite and >= 0, got {args.w_arcface}")
+    if args.w_id_lock is not None and (not math.isfinite(args.w_id_lock) or args.w_id_lock < 0.0):
+        raise ValueError(f"--w-id-lock must be finite and >= 0, got {args.w_id_lock}")
+
     use_bf16 = bool(args.bf16 and device.type == "cuda")
+    use_fp16_amp = bool(args.fp16_amp and device.type == "cuda")
+    gpu_count = int(torch.cuda.device_count()) if device.type == "cuda" else 0
+    use_multi_gpu = bool(args.multi_gpu and device.type == "cuda" and gpu_count >= 2)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     journal_path = args.out_dir / "journal.jsonl"
 
@@ -1240,11 +1424,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.gan_warmup_steps is None:
         args.gan_warmup_steps = 400 if args.stage == "3d" else 500
 
-    model = CodeFormerV3Restorer(
+    base_model = CodeFormerV3Restorer(
         codeformer_weights_path=cf_path,
         grad_checkpoint=bool(args.grad_checkpoint),
         arch_variant=arch_variant,
     ).to(device)
+    model = base_model
 
     # Fail-fast LPIPS & ArcFace checks in perceptual stages & soup unless explicitly disabled
     lpips_model = None
@@ -1285,7 +1470,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if not s2_path or not s3_path or not args.dev_manifest:
             raise ValueError("--stage soup requires --soup-s2 (or --init-from), --soup-s3 (or --resume), and --dev-manifest")
         run_model_soup(
-            model=model,
+            model=base_model,
             s2_path=s2_path,
             s3_path=s3_path,
             dev_manifest=args.dev_manifest,
@@ -1293,6 +1478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             lpips_model=lpips_model,
             arcface_model=arcface_model,
             device=device,
+            alphas=_parse_soup_alphas(args.soup_alphas),
             native_cctv_cases=native_cctv_cases if native_cctv_cases else None,
         )
         return
@@ -1329,9 +1515,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     else:
         calibration = "v30"
 
-    configure_stage_trainability(model, args.stage)
+    configure_stage_trainability(base_model, args.stage)
     opt_g, sched_g = build_optimizer_and_scheduler(
-        model, args.stage, args.max_steps, lr_override=args.lr, warmup_steps=args.warmup_steps
+        base_model,
+        args.stage,
+        args.max_steps,
+        lr_override=args.lr,
+        warmup_steps=args.warmup_steps,
+        lr_scale=float(args.lr_scale),
     )
     if args.ema_decay is not None:
         ema_decay = float(args.ema_decay)
@@ -1342,7 +1533,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     else:
         # stages 1, 2, 3b, 3c, 3d
         ema_decay = 0.999
-    ema = V3EMA(model, decay=ema_decay)
+    ema = V3EMA(base_model, decay=ema_decay)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_amp)
+    amp_overflow_skips = 0
 
     disc: Optional[PatchGANDiscriminator] = None
     gan_helper: Optional[Stage3GANHelper] = None
@@ -1365,10 +1558,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     best_metric = -1e9
     if args.resume is not None and args.resume.is_file():
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        model.v3.load_state_dict(ckpt["v3_state_dict"], strict=True)
+        base_model.v3.load_state_dict(ckpt["v3_state_dict"], strict=True)
         opt_g.load_state_dict(ckpt["opt_g"])
         sched_g.load_state_dict(ckpt["sched_g"])
         ema.load_state_dict(ckpt["ema"], device=device)
+        if use_fp16_amp and "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        amp_overflow_skips = int(ckpt.get("amp_overflow_skips", 0))
         if disc is not None and "disc" in ckpt:
             disc.load_state_dict(ckpt["disc"], strict=True)
         if opt_d is not None and "opt_d" in ckpt:
@@ -1408,17 +1604,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     stage1_loss = Stage1Loss()
     v34_stage1_loss = V34Stage1Loss()
-    v34_stage2_loss = (
-        V34Stage2Loss(
-            lpips_model=lpips_model,
-            arcface_model=arcface_model,
-            device=device,
-            w_block_cons=float(args.w_block_cons),
-            w_anti_ring=float(args.w_anti_ring),
-        )
-        if args.stage == "2v4"
-        else None
-    )
+    v34_s2_kwargs: Dict[str, Any] = {
+        "lpips_model": lpips_model,
+        "arcface_model": arcface_model,
+        "device": device,
+        "w_block_cons": float(args.w_block_cons),
+        "w_anti_ring": float(args.w_anti_ring),
+    }
+    if args.w_arcface is not None:
+        v34_s2_kwargs["w_arcface"] = float(args.w_arcface)
+    if args.w_id_lock is not None:
+        v34_s2_kwargs["w_id_lock"] = float(args.w_id_lock)
+    v34_stage2_loss = V34Stage2Loss(**v34_s2_kwargs) if args.stage == "2v4" else None
     if args.stage == "2b":
         stage2_loss = Stage2Loss(
             lpips_model=lpips_model,
@@ -1580,6 +1777,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             device=device,
             w_arcface=0.45 if args.stage == "3" else 0.35,
         )
+    if args.w_arcface is not None:
+        stage2_loss.w_arcface = float(args.w_arcface)
 
     append_journal(
         journal_path,
@@ -1591,6 +1790,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "include_pixelation_regimes": bool(args.include_pixelation_regimes),
             "w_block_cons": float(args.w_block_cons),
             "w_anti_ring": float(args.w_anti_ring),
+            "w_arcface": float(v34_stage2_loss.w_arcface if v34_stage2_loss is not None else stage2_loss.w_arcface),
+            "w_id_lock": float(v34_stage2_loss.w_id_lock) if v34_stage2_loss is not None else None,
             "init_loaded": init_report["loaded"],
             "init_skipped": init_report["skipped"],
             "native_cctv_cases": len(native_cctv_cases),
@@ -1598,16 +1799,31 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "ema_decay": ema_decay,
             "device": str(device),
             "bf16": use_bf16,
+            "fp16_amp": use_fp16_amp,
+            "multi_gpu": use_multi_gpu,
+            "gpu_count": gpu_count,
+            "lr_scale": float(args.lr_scale),
+            "amp_overflow_skips": amp_overflow_skips,
             "start_step": start_step,
             "max_steps": args.max_steps,
             "batch_size": args.batch_size,
             "grad_accum": args.grad_accum,
             "dataset_size": len(dataset),
-            "trainable_params": model.trainable_parameter_count(),
+            "trainable_params": base_model.trainable_parameter_count(),
         },
     )
 
-    model.train()
+    base_model.train()
+    amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if use_fp16_amp else None)
+    if use_multi_gpu:
+        primary_idx = int(device.index) if device.index is not None else 0
+        dp_device_ids = [primary_idx] + [i for i in range(gpu_count) if i != primary_idx]
+        train_model: nn.Module = nn.DataParallel(
+            _AutocastForwardWrapper(base_model, amp_dtype=amp_dtype),
+            device_ids=dp_device_ids,
+        )
+    else:
+        train_model = base_model
     opt_g.zero_grad(set_to_none=True)
     if opt_d is not None:
         opt_d.zero_grad(set_to_none=True)
@@ -1629,20 +1845,48 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
             if args.stage == "1":
                 last_metrics = train_step_stage1(
-                    model, stage1_loss, batch, device, bf16=use_bf16, grad_accum=args.grad_accum
+                    train_model,
+                    stage1_loss,
+                    batch,
+                    device,
+                    bf16=use_bf16,
+                    grad_accum=args.grad_accum,
+                    fp16_amp=use_fp16_amp,
+                    scaler=scaler,
                 )
             elif args.stage == "1v4":
                 last_metrics = train_step_stage1_v34(
-                    model, v34_stage1_loss, batch, device, bf16=use_bf16, grad_accum=args.grad_accum
+                    train_model,
+                    v34_stage1_loss,
+                    batch,
+                    device,
+                    bf16=use_bf16,
+                    grad_accum=args.grad_accum,
+                    fp16_amp=use_fp16_amp,
+                    scaler=scaler,
                 )
             elif args.stage == "2v4":
                 assert v34_stage2_loss is not None
                 last_metrics = train_step_stage2_v34(
-                    model, v34_stage2_loss, batch, device, bf16=use_bf16, grad_accum=args.grad_accum
+                    train_model,
+                    v34_stage2_loss,
+                    batch,
+                    device,
+                    bf16=use_bf16,
+                    grad_accum=args.grad_accum,
+                    fp16_amp=use_fp16_amp,
+                    scaler=scaler,
                 )
             elif args.stage in ("2", "2b", "2c", "2d"):
                 last_metrics = train_step_stage2(
-                    model, stage2_loss, batch, device, bf16=use_bf16, grad_accum=args.grad_accum
+                    train_model,
+                    stage2_loss,
+                    batch,
+                    device,
+                    bf16=use_bf16,
+                    grad_accum=args.grad_accum,
+                    fp16_amp=use_fp16_amp,
+                    scaler=scaler,
                 )
             else:
                 assert gan_helper is not None and opt_d is not None
@@ -1652,7 +1896,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 else:
                     gan_scale = 1.0
                 last_metrics = train_step_stage3(
-                    model,
+                    train_model,
                     stage2_loss,
                     gan_helper,
                     opt_d,
@@ -1663,16 +1907,34 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     grad_accum=args.grad_accum,
                     do_d_step=is_update_boundary,
                     lambda_scale=gan_scale,
+                    fp16_amp=use_fp16_amp,
+                    scaler=scaler,
                 )
 
             if not is_update_boundary:
                 continue
 
-            nn.utils.clip_grad_norm_([p for p in model.v3.parameters() if p.requires_grad], 1.0)
-            opt_g.step()
-            opt_g.zero_grad(set_to_none=True)
-            sched_g.step()
-            ema.update(model)
+            overflow_skipped = False
+            if use_fp16_amp:
+                scale_before = float(scaler.get_scale())
+                scaler.unscale_(opt_g)
+                nn.utils.clip_grad_norm_([p for p in base_model.v3.parameters() if p.requires_grad], 1.0)
+                scaler.step(opt_g)
+                scaler.update()
+                scale_after = float(scaler.get_scale())
+                overflow_skipped = scale_after < scale_before
+                opt_g.zero_grad(set_to_none=True)
+                if overflow_skipped:
+                    amp_overflow_skips += 1
+                else:
+                    sched_g.step()
+                    ema.update(base_model)
+            else:
+                nn.utils.clip_grad_norm_([p for p in base_model.v3.parameters() if p.requires_grad], 1.0)
+                opt_g.step()
+                opt_g.zero_grad(set_to_none=True)
+                sched_g.step()
+                ema.update(base_model)
             step += 1
 
             lr_now = float(opt_g.param_groups[0]["lr"])
@@ -1680,6 +1942,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             steps_done = max(1, step - start_step)
             sec_per_step = elapsed_s / float(steps_done)
             eta_min = max(0.0, (args.max_steps - step) * sec_per_step / 60.0)
+            metrics_for_log: Dict[str, Any] = (
+                {
+                    k: (None if isinstance(v, float) and not math.isfinite(v) else v)
+                    for k, v in last_metrics.items()
+                }
+                if overflow_skipped
+                else dict(last_metrics)
+            )
             append_journal(
                 journal_path,
                 {
@@ -1688,23 +1958,27 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     "step": step,
                     "lr": lr_now,
                     "elapsed_s": round(elapsed_s, 2),
-                    **last_metrics,
+                    "amp_overflow_skips": amp_overflow_skips,
+                    **({"overflow_skipped": True} if overflow_skipped else {}),
+                    **({"amp_scale": float(scaler.get_scale())} if use_fp16_amp else {}),
+                    **metrics_for_log,
                 },
             )
             if args.log_every > 0 and (step % args.log_every == 0 or step == args.max_steps or step == start_step + 1):
+                amp_str = f" skips={amp_overflow_skips}" if use_fp16_amp else ""
                 print(
                     f"[S{args.stage} {step}/{args.max_steps}] "
                     f"loss={last_metrics.get('loss_total', 0.0):.4f} "
-                    f"lr={lr_now:.2e} s/step={sec_per_step:.2f} eta={eta_min:.1f}m",
+                    f"lr={lr_now:.2e} s/step={sec_per_step:.2f} eta={eta_min:.1f}m{amp_str}",
                     flush=True,
                 )
 
             # Periodic DEV evaluation
             if args.dev_manifest is not None and args.eval_every > 0 and step % args.eval_every == 0:
-                backup = ema.copy_to(model)
+                backup = ema.copy_to(base_model)
                 try:
                     if args.stage in ("1", "1v4"):
-                        s1_ev = evaluate_stage1_exit_gates(model, args.dev_manifest, device=device)
+                        s1_ev = evaluate_stage1_exit_gates(base_model, args.dev_manifest, device=device)
                         score = (
                             s1_ev["delta_top1_acc"]
                             - 2.0 * s1_ev["lowlight_photo_mae"]
@@ -1723,7 +1997,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                         )
                     else:
                         ev = evaluate_v3_on_manifest(
-                            model,
+                            base_model,
                             args.dev_manifest,
                             lpips_model=lpips_model,
                             arcface_model=arcface_model,
@@ -1732,7 +2006,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                         native_summary = None
                         if native_cctv_cases:
                             native_summary, _ = evaluate_runner_on_cases(
-                                make_v3_runner(model),
+                                make_v3_runner(base_model),
                                 native_cctv_cases,
                                 lpips_model=None,
                                 arcface_model=arcface_model,
@@ -1785,16 +2059,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                                 "step": step,
                                 "epoch": epoch,
                                 "best_metric": best_metric,
-                                "v3_state_dict": {k: v.detach().cpu() for k, v in model.v3.state_dict().items()},
+                                "v3_state_dict": {k: v.detach().cpu() for k, v in _unwrap_model(base_model).v3.state_dict().items()},
                                 "ema": ema.state_dict(),
                             },
                             args.out_dir / "best_ema.pt",
                         )
-                        atomic_export_v3_npz(model, args.out_dir / "best_v3_modules_ema.npz")
-                        atomic_export_v3_npz(model, args.out_dir / "v3_modules_ema.npz")
+                        atomic_export_v3_npz(base_model, args.out_dir / "best_v3_modules_ema.npz")
+                        atomic_export_v3_npz(base_model, args.out_dir / "v3_modules_ema.npz")
                 finally:
-                    ema.restore(model, backup)
-                    model.train()
+                    ema.restore(base_model, backup)
+                    base_model.train()
 
             # Periodic atomic checkpoint (never overwrites best_v3_modules_ema.npz or DEV-selected v3_modules_ema.npz)
             if args.save_every > 0 and (step % args.save_every == 0 or step == args.max_steps):
@@ -1803,33 +2077,53 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     "step": step,
                     "epoch": epoch,
                     "best_metric": best_metric,
-                    "v3_state_dict": {k: v.detach().cpu() for k, v in model.v3.state_dict().items()},
+                    "v3_state_dict": {k: v.detach().cpu() for k, v in _unwrap_model(base_model).v3.state_dict().items()},
                     "opt_g": opt_g.state_dict(),
                     "sched_g": sched_g.state_dict(),
                     "ema": ema.state_dict(),
+                    "amp_overflow_skips": amp_overflow_skips,
                 }
+                if use_fp16_amp:
+                    ckpt_payload["scaler"] = scaler.state_dict()
                 if disc is not None and opt_d is not None:
                     ckpt_payload["disc"] = disc.state_dict()
                     ckpt_payload["opt_d"] = opt_d.state_dict()
                 atomic_torch_save(ckpt_payload, args.out_dir / "latest.pt")
 
-                backup = ema.copy_to(model)
+                backup = ema.copy_to(base_model)
                 try:
-                    atomic_export_v3_npz(model, args.out_dir / "latest_v3_modules_ema.npz")
+                    atomic_export_v3_npz(base_model, args.out_dir / "latest_v3_modules_ema.npz")
                     if args.dev_manifest is None:
-                        atomic_export_v3_npz(model, args.out_dir / "v3_modules_ema.npz")
+                        atomic_export_v3_npz(base_model, args.out_dir / "v3_modules_ema.npz")
                 finally:
-                    ema.restore(model, backup)
-                    model.train()
+                    ema.restore(base_model, backup)
+                    base_model.train()
 
             # Periodic mid-checkpoint EMA .npz snapshot (for optional Soup blending)
             if args.mid_npz_every > 0 and step % args.mid_npz_every == 0:
-                backup = ema.copy_to(model)
+                backup = ema.copy_to(base_model)
                 try:
-                    atomic_export_v3_npz(model, args.out_dir / f"ema_step_{step:05d}.npz")
+                    atomic_export_v3_npz(base_model, args.out_dir / f"ema_step_{step:05d}.npz")
                 finally:
-                    ema.restore(model, backup)
-                    model.train()
+                    ema.restore(base_model, backup)
+                    base_model.train()
+
+    append_journal(
+        journal_path,
+        {
+            "event": "train_end",
+            "stage": args.stage,
+            "step": step,
+            "epoch": epoch,
+            "best_metric": best_metric,
+            "elapsed_s": round(time.monotonic() - t_start, 2),
+            "fp16_amp": use_fp16_amp,
+            "multi_gpu": use_multi_gpu,
+            "gpu_count": gpu_count,
+            "lr_scale": float(args.lr_scale),
+            "amp_overflow_skips": amp_overflow_skips,
+        },
+    )
 
 
 if __name__ == "__main__":

@@ -31,10 +31,10 @@ CODEFORMER_BASE_FILE = {
 }
 V34_FILE = {
     "bytes": 9065704,
-    "sha256": "65541ac31b50becafec3db34cca8936ab92c5958b0afd75244d85ecd0e0e88b1",
+    "sha256": "1b8267cdeb1da7f4ee86dbf84a43f645981c643896a8db5c85303ed648586a55",
 }
 CODEFORMER_BASE_STATE = "6cb93cee937f67814edcf4625a68bae4bf8f1c2351f7306864ceefa63d4803bd"
-V34_STATE = "cc679bd6ffd919a21a92a2f07de0c2f1f2602d9449a4c714e3ec82cd5dce61bd"
+V34_STATE = "6b57dbf95794cdde8357d8249e09df2adebc256cbe1674d3ec7b57e4002a7757"
 ARCHITECTURE_SOURCES = {
     "third_party.codeformer.codeformer_arch": {
         "path": "third_party/codeformer/codeformer_arch.py",

@@ -68,6 +68,43 @@ def _gn(channels: int, max_groups: int = 8) -> nn.GroupNorm:
     return nn.GroupNorm(groups, channels)
 
 
+_CUDA_SWISH_PATCHED = False
+
+
+def _ensure_cuda_safe_swish(device: torch.device) -> None:
+    """Replace TorchScript JIT swish with native F.silu on CUDA only.
+
+    Preserves CPU FP32 parity while preventing CheckpointError under
+    use_reentrant=False and concurrent JIT profiling under DataParallel.
+    """
+    global _CUDA_SWISH_PATCHED
+    if _CUDA_SWISH_PATCHED or device.type != "cuda":
+        return
+    from third_party.codeformer import vqgan_arch
+
+    if vqgan_arch.swish is not F.silu:
+        vqgan_arch.swish = F.silu
+    _CUDA_SWISH_PATCHED = True
+
+
+def _run_cf_block(block: nn.Module, x: Tensor, use_ckpt: bool = False) -> Tensor:
+    """Run a frozen CodeFormer encoder/generator block safely under CUDA autocast.
+
+    Guards AttnBlock in FP32 to prevent unscaled bmm(q, k) FP16 overflow (65504 -> NaN).
+    """
+    is_attn = block.__class__.__name__ == "AttnBlock"
+
+    def _exec(inp: Tensor) -> Tensor:
+        if is_attn and inp.device.type == "cuda" and torch.is_autocast_enabled():
+            with torch.amp.autocast("cuda", enabled=False):
+                return block(inp.float())
+        return block(inp)
+
+    if use_ckpt:
+        return _grad_ckpt(_exec, x, use_reentrant=False)
+    return _exec(x)
+
+
 def replicate_pad_observed(x_256: Tensor, observed_mask: Tensor) -> Tensor:
     """Replace ~observed bars with nearest-border replicate fill from the observed bbox.
 
@@ -1393,12 +1430,15 @@ class CodeFormerV3Restorer(nn.Module):
         self,
         gt_512: Tensor,
         observed_mask: Optional[Tensor] = None,
+        *,
+        return_enc_gt: bool = True,
     ) -> Dict[str, Any]:
         """Run frozen official CodeFormer encoder + transformer on clean GT 512x512 in [0, 1].
 
         When observed_mask is provided, upsamples it to 512x512 (nearest) and applies
         replicate_pad_observed before encoding so teacher targets match student geometry.
         """
+        _ensure_cuda_safe_swish(gt_512.device)
         with torch.no_grad():
             gt_in = gt_512
             if observed_mask is not None:
@@ -1411,8 +1451,8 @@ class CodeFormerV3Restorer(nn.Module):
             x = gt_in * 2.0 - 1.0
             enc_gt: Dict[str, Tensor] = {}
             for i, block in enumerate(self.base.encoder.blocks):
-                x = block(x)
-                if i in self._enc_out_indices:
+                x = _run_cf_block(block, x, use_ckpt=False)
+                if return_enc_gt and i in self._enc_out_indices:
                     enc_gt[str(x.shape[-1])] = x.detach()
             lq_gt = x.detach()
             pos_emb = self.base.position_emb.unsqueeze(1).repeat(1, x.shape[0], 1)
@@ -1435,6 +1475,7 @@ class CodeFormerV3Restorer(nn.Module):
         *,
         skip_decoder: bool = False,
     ) -> Dict[str, Any]:
+        _ensure_cuda_safe_swish(x_pad_256.device)
         b = x_pad_256.shape[0]
         use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
 
@@ -1456,7 +1497,7 @@ class CodeFormerV3Restorer(nn.Module):
         enc_feat_dict: Dict[str, Tensor] = {}
         x = x_pre_512
         for i, block in enumerate(self.base.encoder.blocks):
-            x = _grad_ckpt(block, x, use_reentrant=False) if use_ckpt else block(x)
+            x = _run_cf_block(block, x, use_ckpt=use_ckpt)
             if i in self._enc_out_indices:
                 enc_feat_dict[str(x.shape[-1])] = x
         lq_feat_16 = x  # (B, 256, 16, 16)
@@ -1513,7 +1554,7 @@ class CodeFormerV3Restorer(nn.Module):
         x_dec = quant_feat
         w_scalar = deg_out["w_pred"].view(b, 1, 1, 1).to(dtype=x_dec.dtype)
         for i, block in enumerate(self.base.generator.blocks):
-            x_dec = _grad_ckpt(block, x_dec, use_reentrant=False) if use_ckpt else block(x_dec)
+            x_dec = _run_cf_block(block, x_dec, use_ckpt=use_ckpt)
             if i in self._gen_fuse_map:
                 site = self._gen_fuse_map[i]
                 fuse_blk = self.base.fuse_convs_dict[site]
@@ -1571,6 +1612,7 @@ class CodeFormerV3Restorer(nn.Module):
             stage1_only: if True, skips the frozen generator & Module D for fast Stage-1 training.
             skip_decoder: V3.4 alias for skipping frozen generator during Stage-1v4 warmup.
         """
+        _ensure_cuda_safe_swish(x_256.device)
         b, c, h, w = x_256.shape
         if (c, h, w) != (3, 256, 256):
             raise ValueError(f"Expected x_256 shape (B, 3, 256, 256), got {tuple(x_256.shape)}")
@@ -1609,7 +1651,7 @@ class CodeFormerV3Restorer(nn.Module):
         enc_feat_dict: Dict[str, Tensor] = {}
         x = x_photo_512
         for i, block in enumerate(self.base.encoder.blocks):
-            x = _grad_ckpt(block, x, use_reentrant=False) if use_ckpt else block(x)
+            x = _run_cf_block(block, x, use_ckpt=use_ckpt)
             if i in self._enc_out_indices:
                 enc_feat_dict[str(x.shape[-1])] = x
         lq_feat_16 = x  # (B, 256, 16, 16)
@@ -1668,7 +1710,7 @@ class CodeFormerV3Restorer(nn.Module):
         coarse_32 = enc_used["32"]
         freq_gates: Dict[str, Tensor] = {}
         for i, block in enumerate(self.base.generator.blocks):
-            x_dec = _grad_ckpt(block, x_dec, use_reentrant=False) if use_ckpt else block(x_dec)
+            x_dec = _run_cf_block(block, x_dec, use_ckpt=use_ckpt)
             if i in self._gen_fuse_map:
                 site = self._gen_fuse_map[i]
                 dec_s = x_dec

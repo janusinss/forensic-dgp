@@ -18,7 +18,7 @@
     "v34_precond_modules": {
       "filename": "v34_precond_modules.npz",
       "size": 9065704,
-      "sha256": "65541ac31b50becafec3db34cca8936ab92c5958b0afd75244d85ecd0e0e88b1",
+      "sha256": "1b8267cdeb1da7f4ee86dbf84a43f645981c643896a8db5c85303ed648586a55",
       "url": "https://github.com/janusinss/forensic-dgp/releases/download/implementation-models-v1/v34_precond_modules.npz"
     }
   }
