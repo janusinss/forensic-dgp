@@ -47,8 +47,22 @@ class PortableRuntimeTests(unittest.TestCase):
         contract = runtime.model_contract("v3")
         self.assertEqual(contract["frozen_tensors"], 859)
         self.assertEqual(contract["arch_variant"], "v34")
+        self.assertEqual(contract["backbone_variant"], "v351_r1")
         self.assertEqual(contract["v34_state_sha"], runtime.V34_STATE)
-        self.assertEqual(set(contract["assets"]), {"codeformer.pth", "v34_precond_modules.npz"})
+        self.assertEqual(contract["codeformer_state_sha"], runtime.CODEFORMER_V351_R1_STATE)
+        self.assertEqual(contract["codeformer_merged_flat_sha256"], runtime.CODEFORMER_V351_R1_FLAT_STATE)
+        self.assertEqual(
+            set(contract["assets"]),
+            {"codeformer.pth", "v34_precond_modules.npz", "v351_r1_lora.npz"},
+        )
+        fallback = runtime.model_contract("v3", backbone_variant="v341_run2")
+        self.assertEqual(fallback["frozen_tensors"], 859)
+        self.assertEqual(fallback["arch_variant"], "v34")
+        self.assertEqual(fallback["backbone_variant"], "v341_run2")
+        self.assertEqual(fallback["v34_state_sha"], runtime.V34_STATE)
+        self.assertEqual(fallback["codeformer_state_sha"], runtime.CODEFORMER_BASE_STATE)
+        self.assertIsNone(fallback["codeformer_merged_flat_sha256"])
+        self.assertEqual(set(fallback["assets"]), {"codeformer.pth", "v34_precond_modules.npz"})
         for invalid in ("v2", "u96", "u64", "successor"):
             with self.assertRaises(ValueError):
                 runtime.model_contract(invalid)
@@ -128,34 +142,55 @@ class PortableRuntimeTests(unittest.TestCase):
     def test_v34_real_cpu_forward_tamper_rejection_and_observed_preservation(self):
         cf_path = runtime.MODEL_DIR / "codeformer.pth"
         v34_path = runtime.MODEL_DIR / "v34_precond_modules.npz"
-        if not (cf_path.is_file() and v34_path.is_file()):
-            self.skipTest("V3.4 model weights not staged in MODEL_DIR.")
+        lora_path = runtime.MODEL_DIR / "v351_r1_lora.npz"
+        if not (cf_path.is_file() and v34_path.is_file() and lora_path.is_file()):
+            self.skipTest("V3.4 / V3.5.1 R1 model weights not staged in MODEL_DIR.")
         import torch
         from implementation.architecture_v34 import PreConditionedCodeFormerV34, load_v34_modules_npz, v34_shapes
 
         self.assertEqual(runtime.v34_shapes(), v34_shapes())
         net = runtime.load_frozen_cpu_restorer("v3")
         self.assertEqual(net.validate_invariants(), {"pass": True, "frozen_tensors": 859, "model": "v3"})
+        self.assertEqual(
+            runtime.merged_codeformer_flat_sha256(net.base.state_dict()),
+            runtime.CODEFORMER_V351_R1_FLAT_STATE,
+        )
 
-        # Tamper rejection: flipping one byte inside v34_precond_modules.npz must fail load.
-        with tempfile.TemporaryDirectory(dir=runtime.ROOT / "scratch") as tmp_dir:
+        # Tamper rejection: stage valid v351_r1_lora.npz alongside codeformer.pth so v34 tamper is isolated,
+        # and separately verify v351_r1_lora.npz tamper rejection.
+        scratch_dir = runtime.ROOT / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch_dir) as tmp_dir:
             tamper_dir = Path(tmp_dir)
             shutil.copyfile(cf_path, tamper_dir / "codeformer.pth")
+            shutil.copyfile(lora_path, tamper_dir / "v351_r1_lora.npz")
             raw_v34 = bytearray(v34_path.read_bytes())
             raw_v34[-1] ^= 0xFF
             (tamper_dir / "v34_precond_modules.npz").write_bytes(bytes(raw_v34))
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as v34_ctx:
                 runtime.load_frozen_cpu_restorer("v3", model_dir=tamper_dir)
+            self.assertIn("v34_precond_modules.npz", str(v34_ctx.exception))
 
-        # Real non-square crop CPU forward + exact ~observed neutral-128 preservation + parity
+            shutil.copyfile(v34_path, tamper_dir / "v34_precond_modules.npz")
+            raw_lora = bytearray(lora_path.read_bytes())
+            raw_lora[-1] ^= 0xFF
+            (tamper_dir / "v351_r1_lora.npz").write_bytes(bytes(raw_lora))
+            with self.assertRaises(ValueError) as lora_ctx:
+                runtime.load_frozen_cpu_restorer("v3", model_dir=tamper_dir)
+            self.assertIn("v351_r1_lora.npz", str(lora_ctx.exception))
+
+        # Real non-square crop CPU forward on promoted v351_r1 + exact ~observed neutral-128 preservation
         rng = np.random.default_rng(2026)
         crop = rng.integers(20, 235, size=(120, 80, 3), dtype=np.uint8)
         canvas, observed, _, _ = runtime.prepare_crop(crop)
         self.assertFalse(observed.all())
+        net_v341 = runtime.load_frozen_cpu_restorer("v3", backbone_variant="v341_run2")
+        self.assertEqual(net_v341.validate_invariants(), {"pass": True, "frozen_tensors": 859, "model": "v3"})
         with torch.no_grad():
             raw = net.restore_canvas(canvas, observed=observed)
             raw_delivered, pixels_delivered = runtime.delivered_views(raw, canvas, observed)
-            # Independent PreConditionedCodeFormerV34 parity check
+            raw_v341 = net_v341.restore_canvas(canvas, observed=observed)
+            # Independent unadapted PreConditionedCodeFormerV34 parity check against v341_run2 fallback
             ref = PreConditionedCodeFormerV34().eval()
             ref.base.load_state_dict(torch.load(cf_path, map_location="cpu", weights_only=True)["params_ema"], strict=True)
             load_v34_modules_npz(v34_path, ref)
@@ -163,14 +198,25 @@ class PortableRuntimeTests(unittest.TestCase):
             obs_t = torch.from_numpy(observed.astype(np.float32))[None, None]
             ref_raw = ref(inp_t, obs_t)["y_256"][0].detach().cpu().numpy().transpose(1, 2, 0).astype(np.float32)
 
+        self.assertEqual(raw.shape, (256, 256, 3))
+        self.assertEqual(raw.dtype, np.float32)
+        self.assertTrue(np.isfinite(raw).all())
+        self.assertGreaterEqual(float(raw.min()), 0.0)
+        self.assertLessEqual(float(raw.max()), 1.0)
         self.assertEqual(net.last_base_calls, 1)
         self.assertEqual(net.last_telemetry["arch_variant"], "v34")
+        self.assertEqual(net.last_telemetry["backbone_variant"], "v351_r1")
+        self.assertEqual(net.last_telemetry["codeformer_merged_flat_sha256"], runtime.CODEFORMER_V351_R1_FLAT_STATE)
         self.assertEqual(net.last_telemetry["v34_state_sha"], runtime.V34_STATE)
         for key in ("w_pred", "g_photo", "g_pre", "alpha_clean"):
             self.assertTrue(math.isfinite(net.last_telemetry[key]))
         np.testing.assert_array_equal(raw_delivered[~observed], canvas[~observed].astype(np.float32) / np.float32(255.0))
         np.testing.assert_array_equal(pixels_delivered[~observed], canvas[~observed])
-        self.assertLessEqual(float(np.max(np.abs(raw - ref_raw))), 1e-6)
+
+        self.assertEqual(net_v341.last_base_calls, 1)
+        self.assertEqual(net_v341.last_telemetry["backbone_variant"], "v341_run2")
+        self.assertIsNone(net_v341.last_telemetry["codeformer_merged_flat_sha256"])
+        self.assertLessEqual(float(np.max(np.abs(raw_v341 - ref_raw))), 1e-6)
 
 
 class Stage1AlignmentAndIsolationTests(unittest.TestCase):

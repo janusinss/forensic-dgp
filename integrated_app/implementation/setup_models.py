@@ -30,6 +30,7 @@ COMPONENT_LABELS = {
     "fbcnn_color.pth": "JPEG Deblocking",
     "codeformer.pth": "CodeFormer Base Model",
     "v34_precond_modules.npz": "V3.4 Pre-Conditioning Modules",
+    "v351_r1_lora.npz": "V3.5.1 R1 Component-Aware LoRA",
 }
 
 
@@ -49,6 +50,7 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
             "fbcnn_color",
             "codeformer_base",
             "v34_precond_modules",
+            "v351_r1_lora",
         }:
             raise ValueError("unexpected asset list")
         filenames = set()
@@ -73,6 +75,11 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
                         or asset['sha256'] != '1009e537e0c2a07d4cabce6355f53cb66767cd4b4297ec7a4a64ca4b8a5684b7'
                         or asset['url'] != 'https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth'):
                     raise ValueError('unexpected CodeFormer base model metadata')
+            elif key == 'v351_r1_lora':
+                if (name != 'v351_r1_lora.npz' or asset['size'] != 3938266
+                        or asset['sha256'] != 'bb34f9d38d61e72e6a929b0d0cc255965cbc7ea529977d6ade0677bb2ec76f7e'
+                        or asset['url'] != RELEASE_BASE + urllib.parse.quote(name)):
+                    raise ValueError('unexpected V3.5.1 R1 LoRA model metadata')
             elif asset["url"] != RELEASE_BASE + urllib.parse.quote(name):
                 raise ValueError("asset URL must use the published GitHub release")
         return manifest

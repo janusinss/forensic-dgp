@@ -35,6 +35,26 @@ V34_FILE = {
 }
 CODEFORMER_BASE_STATE = "6cb93cee937f67814edcf4625a68bae4bf8f1c2351f7306864ceefa63d4803bd"
 V34_STATE = "6b57dbf95794cdde8357d8249e09df2adebc256cbe1674d3ec7b57e4002a7757"
+DEFAULT_BACKBONE_VARIANT = "v351_r1"
+FALLBACK_BACKBONE_VARIANT = "v341_run2"
+BACKBONE_ENV_VAR = "DGP_STAGE1_BACKBONE"
+DISABLE_V351_ENV_VAR = "DGP_DISABLE_V351_LORA"
+V351_LORA_FILE = {
+    "bytes": 3938266,
+    "sha256": "bb34f9d38d61e72e6a929b0d0cc255965cbc7ea529977d6ade0677bb2ec76f7e",
+}
+V351_LORA_STATE = "4e544f194192abaf67441bdd917aba27644a286825fa0fcc64058666b6279190"
+V351_LORA_META_KEY = "__v35_metadata_json__"
+V351_LORA_GROUP_SCALES = {
+    "transformer": 1.0,
+    "cft": 0.55,
+    "upper_decoder": 0.0,
+}
+CODEFORMER_V351_R1_STATE = "09b39dac8c89edfe3a03903b600adfef81753322f44fcc4fc87e4a564aa75218"
+CODEFORMER_V351_R1_FLAT_STATE = "0d78258e8af1d5e0c31929aa4e2b78aebe67ac780c27d8fbb9e5fac21bb76c33"
+_V351_LORA_TENSOR_COUNT = 166
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_SUPPORTED_BACKBONE_VARIANTS = frozenset({DEFAULT_BACKBONE_VARIANT, FALLBACK_BACKBONE_VARIANT})
 ARCHITECTURE_SOURCES = {
     "third_party.codeformer.codeformer_arch": {
         "path": "third_party/codeformer/codeformer_arch.py",
@@ -282,8 +302,267 @@ def is_implicit_clean_noop_metrics(
     )
 
 
-def model_contract(model="v3"):
+def resolve_backbone_variant(backbone_variant=None) -> str:
+    """Resolve Stage 1 backbone variant fail-closed: explicit arg > disable flag > env > default."""
+    if backbone_variant is not None:
+        need(isinstance(backbone_variant, str), "backbone_variant must be a string.")
+        chosen = backbone_variant.strip().lower()
+        need(
+            chosen in _SUPPORTED_BACKBONE_VARIANTS,
+            f"Unsupported backbone_variant {backbone_variant!r}; expected one of {sorted(_SUPPORTED_BACKBONE_VARIANTS)}.",
+        )
+        return chosen
+    disable_flag = os.environ.get(DISABLE_V351_ENV_VAR, "").strip().lower()
+    if disable_flag in _TRUE_ENV_VALUES:
+        return FALLBACK_BACKBONE_VARIANT
+    env_variant = os.environ.get(BACKBONE_ENV_VAR)
+    if env_variant is not None:
+        chosen = env_variant.strip().lower()
+        if chosen:
+            need(
+                chosen in _SUPPORTED_BACKBONE_VARIANTS,
+                f"Unsupported {BACKBONE_ENV_VAR}={env_variant!r}; expected one of {sorted(_SUPPORTED_BACKBONE_VARIANTS)}.",
+            )
+            return chosen
+    return DEFAULT_BACKBONE_VARIANT
+
+
+def inspect_v351_lora_npz(raw: bytes):
+    """Validate bounded zero-pickle V3.5.1 R1 LoRA NPZ archive and exact metadata/hash pins."""
+    max_bytes = 16 * 1024**2
+    need(type(raw) is bytes and 0 < len(raw) < max_bytes, "Bounded V3.5.1 LoRA NPZ bytes required.")
+    meta_member = V351_LORA_META_KEY + ".npy"
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        items, names = archive.infolist(), archive.namelist()
+        need(
+            len(items) == len(set(names)) == _V351_LORA_TENSOR_COUNT + 1
+            and meta_member in names
+            and all("/" not in n and "\\" not in n and ":" not in n and n.endswith(".npy") for n in names),
+            f"Expected {_V351_LORA_TENSOR_COUNT} unique flat V3.5.1 LoRA arrays plus metadata.",
+        )
+        need(
+            all(not item.flag_bits & 1 and not stat.S_ISLNK(item.external_attr >> 16) for item in items)
+            and sum(item.file_size for item in items) < max_bytes,
+            "Bounded ordinary expanded V3.5.1 LoRA NPZ required.",
+        )
+        import numpy as np
+
+        for member in items:
+            with archive.open(member) as stream:
+                version = np.lib.format.read_magic(stream)
+                need(version in ((1, 0), (2, 0)), "Unsupported V3.5.1 LoRA NPY version.")
+                reader = (
+                    np.lib.format.read_array_header_1_0
+                    if version == (1, 0)
+                    else np.lib.format.read_array_header_2_0
+                )
+                shape, fortran, dtype = reader(stream, max_header_size=4096)
+                need(not dtype.hasobject and not fortran, "Non-object C-order V3.5.1 LoRA array required.")
+                if member.filename == meta_member:
+                    need(dtype == np.dtype("uint8") and len(shape) == 1, "Exact 1D uint8 V3.5.1 metadata required.")
+                    expected_bytes = math.prod(shape)
+                else:
+                    need(dtype == np.dtype("float32") and len(shape) in (2, 4), "Exact float32 V3.5.1 LoRA schema required.")
+                    expected_bytes = math.prod(shape) * 4
+                need(member.file_size == stream.tell() + expected_bytes, "Incorrect V3.5.1 LoRA array size.")
+
+        with np.load(io.BytesIO(raw), allow_pickle=False) as saved:
+            meta_raw = saved[V351_LORA_META_KEY]
+            need(meta_raw.dtype == np.uint8 and meta_raw.ndim == 1, "Exact 1D uint8 V3.5.1 metadata required.")
+            try:
+                meta = json.loads(meta_raw.tobytes().decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("Invalid V3.5.1 LoRA metadata JSON.") from exc
+            need(isinstance(meta, dict), "V3.5.1 LoRA metadata must be a JSON object.")
+            arrays = {}
+            for key in sorted(saved.files):
+                if key == V351_LORA_META_KEY:
+                    continue
+                arr = saved[key]
+                need(arr.dtype == np.float32 and np.isfinite(arr).all(), f"Finite float32 V3.5.1 LoRA values required: {key}")
+                arrays[key] = np.ascontiguousarray(arr).copy()
+
+    need(len(arrays) == _V351_LORA_TENSOR_COUNT, f"Expected {_V351_LORA_TENSOR_COUNT} V3.5.1 LoRA tensors.")
+    need(meta.get("format") == "v35_lora_npz_v1", "Unexpected V3.5.1 LoRA format tag.")
+    need(type(meta.get("rank")) is int and meta["rank"] == 8, "Expected V3.5.1 LoRA rank 8.")
+    alpha_val = meta.get("alpha")
+    need(
+        type(alpha_val) in (int, float) and math.isfinite(float(alpha_val)) and float(alpha_val) == 16.0,
+        "Expected V3.5.1 LoRA alpha 16.0.",
+    )
+    need(meta.get("base_sha256") == CODEFORMER_BASE_FILE["sha256"], "V3.5.1 LoRA base_sha256 mismatch.")
+    need(meta.get("v34_sha256") == V34_FILE["sha256"], "V3.5.1 LoRA v34_sha256 mismatch.")
+    need(meta.get("lora_state_sha256") == V351_LORA_STATE, "V3.5.1 LoRA metadata state SHA-256 mismatch.")
+    need(numpy_state_sha(arrays) == V351_LORA_STATE, "V3.5.1 LoRA tensor state SHA-256 mismatch.")
+    gs = meta.get("group_scales")
+    need(
+        isinstance(gs, dict)
+        and set(gs) == set(V351_LORA_GROUP_SCALES)
+        and all(
+            type(gs[k]) in (int, float) and math.isfinite(float(gs[k])) and float(gs[k]) == v
+            for k, v in V351_LORA_GROUP_SCALES.items()
+        ),
+        "Unexpected V3.5.1 LoRA group_scales.",
+    )
+    return arrays, meta
+
+
+def merged_codeformer_flat_sha256(state_dict) -> str:
+    """Compute exact 515-tensor sorted-key UTF-8 + contiguous float32 bytes SHA-256."""
+    import numpy as np
+
+    need(isinstance(state_dict, dict) and len(state_dict) == 515, "Expected exact 515-tensor CodeFormer state_dict.")
+    digest = hashlib.sha256()
+    for name in sorted(state_dict.keys()):
+        need(isinstance(name, str) and "lora_" not in name, f"Residual LoRA key refused: {name}")
+        val = state_dict[name]
+        if isinstance(val, np.ndarray):
+            need(val.dtype == np.float32 and np.isfinite(val).all(), f"Finite float32 tensor required: {name}")
+            arr = np.ascontiguousarray(val, dtype=np.float32)
+        else:
+            import torch
+
+            need(
+                isinstance(val, torch.Tensor)
+                and val.dtype == torch.float32
+                and val.device.type == "cpu"
+                and not val.requires_grad
+                and torch.isfinite(val).all().item(),
+                f"Detached finite CPU FP32 tensor required: {name}",
+            )
+            arr = val.detach().contiguous().numpy()
+        digest.update(name.encode("utf-8"))
+        digest.update(arr.tobytes())
+    return digest.hexdigest()
+
+
+def _apply_v351_lora_merge_to_codeformer_sd(cf_sd, lora_arrays, meta):
+    """Merge V3.5.1 R1 LoRA arrays directly into a fresh 515-tensor FP32 CodeFormer state_dict.
+
+    Replicates the exact FP32 operation order of LoRALinear, LoRAMultiheadAttention,
+    and LoRAConv2d with zero LoRA wrapper modules and zero mutation of `cf_sd`.
+    """
+    import torch
+
+    need(isinstance(cf_sd, dict) and len(cf_sd) == 515, "Exact 515-tensor base CodeFormer state_dict required.")
+    rank = int(meta["rank"])
+    alpha = float(meta["alpha"])
+    need(rank > 0 and math.isfinite(alpha), "Valid LoRA rank and finite alpha required.")
+    scale = alpha / float(rank)
+    group_scales = meta["group_scales"]
+    need(isinstance(group_scales, dict), "LoRA group_scales dict required.")
+
+    merged_sd = {
+        name: value.detach().cpu().to(dtype=torch.float32).clone().contiguous()
+        for name, value in cf_sd.items()
+    }
+    consumed = set()
+
+    def _pair_delta_linear(a_key, b_key):
+        need(a_key in lora_arrays and b_key in lora_arrays, f"Missing LoRA linear pair: {a_key}, {b_key}")
+        consumed.add(a_key)
+        consumed.add(b_key)
+        a_t = torch.from_numpy(lora_arrays[a_key]).to(dtype=torch.float32)
+        b_t = torch.from_numpy(lora_arrays[b_key]).to(dtype=torch.float32)
+        return torch.matmul(b_t, a_t) * scale
+
+    def _apply_linear(lora_prefix, target_key, grp_scale):
+        need(target_key in merged_sd, f"Missing CodeFormer linear target: {target_key}")
+        if grp_scale == 0.0:
+            consumed.add(f"{lora_prefix}.lora_A.weight")
+            consumed.add(f"{lora_prefix}.lora_B.weight")
+            return
+        delta = _pair_delta_linear(f"{lora_prefix}.lora_A.weight", f"{lora_prefix}.lora_B.weight")
+        if grp_scale != 1.0:
+            delta = delta * grp_scale
+        base_w = merged_sd[target_key]
+        need(tuple(delta.shape) == tuple(base_w.shape), f"Linear LoRA shape mismatch for {target_key}")
+        w_new = base_w.float() + delta
+        need(torch.isfinite(w_new).all().item(), f"Non-finite merged linear weight: {target_key}")
+        merged_sd[target_key] = w_new.contiguous()
+
+    def _apply_conv2d(lora_prefix, target_key, grp_scale):
+        need(target_key in merged_sd, f"Missing CodeFormer conv target: {target_key}")
+        a_key = f"{lora_prefix}.lora_A.weight"
+        b_key = f"{lora_prefix}.lora_B.weight"
+        need(a_key in lora_arrays and b_key in lora_arrays, f"Missing LoRA conv pair: {a_key}, {b_key}")
+        consumed.add(a_key)
+        consumed.add(b_key)
+        if grp_scale == 0.0:
+            return
+        a_t = torch.from_numpy(lora_arrays[a_key]).to(dtype=torch.float32)
+        b_t = torch.from_numpy(lora_arrays[b_key]).to(dtype=torch.float32)
+        delta = torch.einsum("or,rihw->oihw", b_t[:, :, 0, 0], a_t) * scale
+        if grp_scale != 1.0:
+            delta = delta * grp_scale
+        base_w = merged_sd[target_key]
+        need(tuple(delta.shape) == tuple(base_w.shape), f"Conv LoRA shape mismatch for {target_key}")
+        w_new = base_w.float() + delta
+        need(torch.isfinite(w_new).all().item(), f"Non-finite merged conv weight: {target_key}")
+        merged_sd[target_key] = w_new.contiguous()
+
+    trans_scale = float(group_scales["transformer"])
+    cft_scale = float(group_scales["cft"])
+
+    # Transformer layers 0..8 (self_attn MHA + linear1/linear2)
+    for layer_idx in range(9):
+        attn_prefix = f"v34.base.ft_layers.{layer_idx}.self_attn"
+        in_proj_key = f"ft_layers.{layer_idx}.self_attn.in_proj_weight"
+        out_proj_key = f"ft_layers.{layer_idx}.self_attn.out_proj.weight"
+        need(in_proj_key in merged_sd and out_proj_key in merged_sd, f"Missing MHA target for layer {layer_idx}")
+        if trans_scale == 0.0:
+            for nm in ("q", "k", "v", "out"):
+                consumed.add(f"{attn_prefix}.lora_{nm}_A.weight")
+                consumed.add(f"{attn_prefix}.lora_{nm}_B.weight")
+        else:
+            d_q = _pair_delta_linear(f"{attn_prefix}.lora_q_A.weight", f"{attn_prefix}.lora_q_B.weight")
+            d_k = _pair_delta_linear(f"{attn_prefix}.lora_k_A.weight", f"{attn_prefix}.lora_k_B.weight")
+            d_v = _pair_delta_linear(f"{attn_prefix}.lora_v_A.weight", f"{attn_prefix}.lora_v_B.weight")
+            d_in = torch.cat([d_q, d_k, d_v], dim=0)
+            d_out = _pair_delta_linear(f"{attn_prefix}.lora_out_A.weight", f"{attn_prefix}.lora_out_B.weight")
+            if trans_scale != 1.0:
+                d_in = d_in * trans_scale
+                d_out = d_out * trans_scale
+            need(tuple(d_in.shape) == tuple(merged_sd[in_proj_key].shape), f"MHA in_proj shape mismatch: layer {layer_idx}")
+            need(tuple(d_out.shape) == tuple(merged_sd[out_proj_key].shape), f"MHA out_proj shape mismatch: layer {layer_idx}")
+            in_new = merged_sd[in_proj_key].float() + d_in
+            out_new = merged_sd[out_proj_key].float() + d_out
+            need(torch.isfinite(in_new).all().item() and torch.isfinite(out_new).all().item(), f"Non-finite merged MHA weight: layer {layer_idx}")
+            merged_sd[in_proj_key] = in_new.contiguous()
+            merged_sd[out_proj_key] = out_new.contiguous()
+
+        _apply_linear(f"v34.base.ft_layers.{layer_idx}.linear1", f"ft_layers.{layer_idx}.linear1.weight", trans_scale)
+        _apply_linear(f"v34.base.ft_layers.{layer_idx}.linear2", f"ft_layers.{layer_idx}.linear2.weight", trans_scale)
+
+    # idx_pred_layer.1 (Linear, transformer group)
+    _apply_linear("v34.base.idx_pred_layer.1", "idx_pred_layer.1.weight", trans_scale)
+
+    # CFT fusion blocks across all 4 sites (Conv2d, cft group)
+    cft_sublayers = (
+        "encode_enc.conv1",
+        "encode_enc.conv2",
+        "encode_enc.conv_out",
+        "scale.0",
+        "scale.2",
+        "shift.0",
+        "shift.2",
+    )
+    for site in SITES:
+        for sub in cft_sublayers:
+            _apply_conv2d(
+                f"v34.base.fuse_convs_dict.{site}.{sub}",
+                f"fuse_convs_dict.{site}.{sub}.weight",
+                cft_scale,
+            )
+
+    need(consumed == set(lora_arrays), "Unconsumed or missing V3.5.1 LoRA tensors during merge.")
+    need(merged_codeformer_flat_sha256(merged_sd) == CODEFORMER_V351_R1_FLAT_STATE, "Merged V3.5.1 R1 CodeFormer flat SHA-256 mismatch.")
+    return merged_sd
+
+
+def model_contract(model="v3", *, backbone_variant=None):
     need(model == "v3", "Only the V3.4 (preconditioned_v34_codeformer) model is supported.")
+    variant = resolve_backbone_variant(backbone_variant)
     assets = {
         "codeformer.pth": dict(CODEFORMER_BASE_FILE),
         "v34_precond_modules.npz": dict(V34_FILE),
@@ -292,18 +571,44 @@ def model_contract(model="v3"):
         "codeformer_base_515": CODEFORMER_BASE_STATE,
         "v34_precond_modules_344": V34_STATE,
     }
-    return {
+    if variant == DEFAULT_BACKBONE_VARIANT:
+        assets["v351_r1_lora.npz"] = dict(V351_LORA_FILE)
+        states["codeformer_v351_r1_515"] = CODEFORMER_V351_R1_STATE
+        states["codeformer_v351_r1_flat_515"] = CODEFORMER_V351_R1_FLAT_STATE
+        states["v351_lora_166"] = V351_LORA_STATE
+        cf_state_sha = CODEFORMER_V351_R1_STATE
+        cf_flat_sha = CODEFORMER_V351_R1_FLAT_STATE
+        arch_desc = (
+            "Official frozen CodeFormer by S-Lab (515 tensors) with merged V3.5.1 R1 component-aware LoRA "
+            "(166 tensors; transformer=1.0, cft=0.55) and V3.4 pre-conditioning front-end "
+            "(V34DegradationEncoder, V34PhotoCorrectNet, V34NAFPreConditionNet; 344 tensors, 2,241,395 params)"
+        )
+        policy_desc = (
+            "CPU FP32 singleton512, adaptive w_pred, MaskedAdaIN, Pre-Conditioned Frozen CodeFormer V3.4 + "
+            "merged V3.5.1 R1 LoRA, torch.no_grad"
+        )
+    else:
+        cf_state_sha = CODEFORMER_BASE_STATE
+        cf_flat_sha = None
+        arch_desc = (
+            "Official frozen CodeFormer by S-Lab (515 tensors) with V3.4 pre-conditioning front-end "
+            "(V34DegradationEncoder, V34PhotoCorrectNet, V34NAFPreConditionNet; 344 tensors, 2,241,395 params)"
+        )
+        policy_desc = (
+            "CPU FP32 singleton512, adaptive w_pred, MaskedAdaIN, Pre-Conditioned Frozen CodeFormer V3.4, torch.no_grad"
+        )
+    contract = {
         "model": "v3",
         "arch_variant": "v34",
+        "backbone_variant": variant,
         "v34_state_sha": V34_STATE,
+        "codeformer_state_sha": cf_state_sha,
+        "codeformer_merged_flat_sha256": cf_flat_sha,
         "assets": assets,
         "canonical_states": states,
         "frozen_tensors": 859,
-        "policy": "CPU FP32 singleton512, adaptive w_pred, MaskedAdaIN, Pre-Conditioned Frozen CodeFormer V3.4, torch.no_grad",
-        "architecture": (
-            "Official frozen CodeFormer by S-Lab (515 tensors) with V3.4 pre-conditioning front-end "
-            "(V34DegradationEncoder, V34PhotoCorrectNet, V34NAFPreConditionNet; 344 tensors, 2,241,395 params)"
-        ),
+        "policy": policy_desc,
+        "architecture": arch_desc,
         "license": "S-Lab License 1.0; third_party/codeformer/LICENSE",
         "internal_resolution": 512,
         "output_resolution": 256,
@@ -311,11 +616,18 @@ def model_contract(model="v3"):
         "inference_only": True,
         "model_qualified": False,
     }
+    if variant == DEFAULT_BACKBONE_VARIANT:
+        contract["lora_state_sha"] = V351_LORA_STATE
+        contract["lora_group_scales"] = dict(V351_LORA_GROUP_SCALES)
+    return contract
 
 
-def load_frozen_cpu_restorer(model="v3", model_dir=None):
-    """Construct an exclusive V3.4 restorer after verifying every fixed artifact."""
-    contract = model_contract(model)
+def load_frozen_cpu_restorer(model="v3", model_dir=None, *, backbone_variant=None):
+    """Construct an exclusive V3.4 / V3.5.1 R1 restorer after verifying every fixed artifact."""
+    contract = model_contract(model, backbone_variant=backbone_variant)
+    variant = contract["backbone_variant"]
+    expected_cf_state = contract["codeformer_state_sha"]
+    expected_cf_flat_sha = contract["codeformer_merged_flat_sha256"]
     directory = MODEL_DIR if model_dir is None else Path(model_dir)
     if directory == MODEL_DIR:
         from .setup_models import _stage_bundled_asset_if_needed, load_manifest
@@ -330,6 +642,11 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
              "Retained CodeFormer/V3.4 architecture differs.")
     arrays_v34 = inspect_v34_npz(paths["v34_precond_modules.npz"].read_bytes())
     need(numpy_state_sha(arrays_v34) == V34_STATE, "Exact V3.4 pre-conditioning module values required.")
+    lora_arrays, lora_meta = (
+        inspect_v351_lora_npz(paths["v351_r1_lora.npz"].read_bytes())
+        if variant == DEFAULT_BACKBONE_VARIANT
+        else (None, None)
+    )
 
     import numpy as np
     import torch
@@ -357,12 +674,24 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
         return numpy_state_sha({name: value.detach().contiguous().numpy() for name, value in state.items()})
 
     need(state_sha(cf_sd) == CODEFORMER_BASE_STATE, "Exact official CodeFormer canonical state required.")
+    if variant == DEFAULT_BACKBONE_VARIANT:
+        target_cf_sd = _apply_v351_lora_merge_to_codeformer_sd(cf_sd, lora_arrays, lora_meta)
+        need(
+            merged_codeformer_flat_sha256(target_cf_sd) == CODEFORMER_V351_R1_FLAT_STATE,
+            "Exact merged V3.5.1 R1 flat state SHA-256 required.",
+        )
+        need(
+            state_sha(target_cf_sd) == CODEFORMER_V351_R1_STATE,
+            "Exact merged V3.5.1 R1 canonical state SHA-256 required.",
+        )
+    else:
+        target_cf_sd = cf_sd
 
     class FrozenCPURestorer(torch.nn.Module):
         def __init__(self):
             super().__init__()
             base = CodeFormer(dim_embd=512, codebook_size=1024, n_head=8, n_layers=9, connect_list=list(SITES), fix_modules=None)
-            base.load_state_dict(cf_sd, strict=True)
+            base.load_state_dict(target_cf_sd, strict=True)
             self.v34 = arch_v34.PreConditionedCodeFormerV34(base=base)
             self.v34.v3.load_state_dict(
                 {name: torch.from_numpy(value.copy()) for name, value in arrays_v34.items()},
@@ -397,8 +726,8 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                          and value.grad is None and torch.isfinite(value).all().item() for value in named.values()),
                  "All tensors must remain finite frozen/eval CPU FP32 with no gradients.")
             v34_sd = dict(self.v34.v3.state_dict().items())
-            need(state_sha(self.base.state_dict()) == CODEFORMER_BASE_STATE,
-                 "Frozen CodeFormer base canonical state changed.")
+            need(state_sha(self.base.state_dict()) == expected_cf_state,
+                 "Frozen CodeFormer canonical state changed.")
             need(set(v34_sd) == set(v34_shapes())
                  and all(tuple(value.shape) == v34_shapes()[name] for name, value in v34_sd.items())
                  and state_sha(v34_sd) == V34_STATE,
@@ -464,6 +793,9 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                     self.last_base_calls = 0
                     self.last_telemetry = {
                         "arch_variant": "v34",
+                        "backbone_variant": variant,
+                        "codeformer_state_sha": expected_cf_state,
+                        "codeformer_merged_flat_sha256": expected_cf_flat_sha,
                         "v34_state_sha": V34_STATE,
                         "pixelation_grid_period_px": None,
                         "pixelation_grid_confidence": 0.0,
@@ -513,6 +845,9 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
                         )
                     telemetry = {
                         "arch_variant": "v34",
+                        "backbone_variant": variant,
+                        "codeformer_state_sha": expected_cf_state,
+                        "codeformer_merged_flat_sha256": expected_cf_flat_sha,
                         "w_pred": float(out["w_pred"].detach().cpu().item()),
                         "g_photo": float(out["g_photo"].detach().cpu().item()),
                         "g_pre": float(out["g_pre"].detach().cpu().item()),
@@ -602,6 +937,9 @@ def load_frozen_cpu_restorer(model="v3", model_dir=None):
     net.validate_invariants()
     need(all(value.untyped_storage().data_ptr() != cf_sd[name].untyped_storage().data_ptr()
              for name, value in net.base.state_dict().items()), "Base must own independent tensor storage.")
+    if target_cf_sd is not cf_sd:
+        need(all(value.untyped_storage().data_ptr() != target_cf_sd[name].untyped_storage().data_ptr()
+                 for name, value in net.base.state_dict().items()), "Base must own independent tensor storage.")
     for name, expected in contract["assets"].items():
         need(file_pin(paths[name]) == expected, "Model changed during loading: " + name)
     net.provenance = contract

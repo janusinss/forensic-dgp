@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "default_model": "v3",
+  "active_backbone_variant": "v351_r1",
+  "fallback_backbone_variant": "v341_run2",
   "release": "https://github.com/janusinss/forensic-dgp/releases/tag/implementation-models-v1",
   "assets": {
     "fbcnn_color": {
@@ -20,6 +22,12 @@
       "size": 9065704,
       "sha256": "1b8267cdeb1da7f4ee86dbf84a43f645981c643896a8db5c85303ed648586a55",
       "url": "https://github.com/janusinss/forensic-dgp/releases/download/implementation-models-v1/v34_precond_modules.npz"
+    },
+    "v351_r1_lora": {
+      "filename": "v351_r1_lora.npz",
+      "size": 3938266,
+      "sha256": "bb34f9d38d61e72e6a929b0d0cc255965cbc7ea529977d6ade0677bb2ec76f7e",
+      "url": "https://github.com/janusinss/forensic-dgp/releases/download/implementation-models-v1/v351_r1_lora.npz"
     }
   }
 }
