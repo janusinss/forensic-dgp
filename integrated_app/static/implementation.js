@@ -370,6 +370,9 @@
         byId('brush-result-summary').classList.add('hidden');
         byId('brush-result-downloads').classList.add('hidden');
         byId('brush-full-picture-result').classList.add('hidden');
+        byId('brush-post-sr-result')?.classList.add('hidden');
+        byId('brush-download-post-sr')?.classList.add('hidden');
+        byId('brush-download-post-sr')?.removeAttribute('href');
         byId('brush-standby').classList.remove('hidden');
         for (const id of ['brush-download-input', 'brush-download-prepared', 'brush-download-output', 'brush-result-bundle', 'brush-download-full-picture']) byId(id).removeAttribute('href');
         for (const id of ['brush-result-input', 'brush-result-prepared', 'brush-result-output']) byId(id).removeAttribute('src');
@@ -801,6 +804,9 @@
     for (const id of ['brush-radius', 'brush-size']) byId(id).addEventListener('input', invalidate);
     for (const id of ['brush-plane', 'brush-action', 'brush-restoration', 'brush-preparation', 'brush-match-blur']) byId(id).addEventListener('change', () => { drawing = false; invalidate(); });
     byId('brush-include-bundle').addEventListener('change', () => { revision++; clearResults(); update(); });
+    byId('brush-enable-post-sr')?.addEventListener('change', event => {
+        byId('brush-post-sr-options')?.classList.toggle('hidden', !event.target.checked);
+    });
 
     // Exact grayscale8 binary mask PNG, retained from the reviewed brush UI.
     const crcTable = Uint32Array.from({ length: 256 }, (_, n) => { for (let i = 0; i < 8; i++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
@@ -2947,6 +2953,31 @@
                 : 'Original framing with Gaussian smoothing in the regions Auto flagged.';
         }
         else fullPictureDownload.removeAttribute('href');
+        const postSrContainer = byId('brush-post-sr-result');
+        const postSrDownload = byId('brush-download-post-sr');
+        const postSrNote = byId('brush-post-sr-note');
+        const postSrUrl = result.post_sr_result;
+        const postSrMeta = metadata?.post_sr;
+        if (postSrContainer && postSrDownload) {
+            const hasPostSr = typeof postSrUrl === 'string' && postSrUrl.startsWith('data:image/png;base64,');
+            postSrContainer.classList.toggle('hidden', !hasPostSr && !postSrMeta?.enabled);
+            if (hasPostSr) {
+                const scaleVal = postSrMeta?.scale === 2 ? 2 : 4;
+                postSrDownload.href = postSrUrl;
+                postSrDownload.download = `restored-display-${scaleVal}x.png`;
+                postSrDownload.classList.remove('hidden');
+                if (postSrNote) {
+                    postSrNote.textContent = postSrMeta?.note
+                        || 'Visual display only. Biometric metrics and review records apply to the native 256×256 restoration.';
+                }
+            } else {
+                postSrDownload.removeAttribute('href');
+                postSrDownload.classList.add('hidden');
+                if (postSrNote && postSrMeta?.enabled && postSrMeta?.reason === 'clean_noop_bypass') {
+                    postSrNote.textContent = 'Display upscale bypassed for clean input (no-op). Biometric metrics apply to the native 256×256 image.';
+                }
+            }
+        }
         byId('brush-results').classList.remove('hidden');
         byId('brush-standby').classList.add('hidden');
         renderInputAdvisories(metadata.input_advisories);
@@ -3049,6 +3080,10 @@
         if (captureId) data.append('capture_id', captureId);
         const includeBundle = byId('brush-include-bundle').checked;
         data.append('include_bundle', includeBundle ? 'true' : 'false');
+        if (byId('brush-enable-post-sr')?.checked) {
+            data.append('enable_post_sr', 'true');
+            data.append('post_sr_scale', String(byId('brush-post-sr-scale')?.value || '4'));
+        }
         if (mode === 'manual') { data.append('preview_id', previewId); data.append('confirmed', 'true'); }
         error(''); clearResults(); const token = begin(), version = revision;
         restorationLoading(true, {
@@ -3536,6 +3571,10 @@
                 }
             }
             data.append('include_bundle', String(includeBundle));
+            if (byId('brush-enable-post-sr')?.checked) {
+                data.append('enable_post_sr', 'true');
+                data.append('post_sr_scale', String(byId('brush-post-sr-scale')?.value || '4'));
+            }
             videoBatch.approve(item.id, data);
             showVideoResult({ ...item, status: 'pending' });
         }

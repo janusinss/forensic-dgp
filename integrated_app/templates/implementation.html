@@ -237,6 +237,15 @@
       <div class="work-controls">
         <div class="work-heading"><span class="work-kicker">RESTORATION / 03</span><h1 id="brush-run-heading">Restore the input</h1><p>Keep the original and result together so you can compare them.</p></div>
         <label class="context-confirm" for="brush-include-bundle"><input id="brush-include-bundle" type="checkbox" checked>Save the original, selected areas, result, and available records in a ZIP file.</label>
+        <label class="context-confirm" for="brush-enable-post-sr"><input id="brush-enable-post-sr" type="checkbox">Display Upscale (Experimental — Visual Only)</label>
+        <div id="brush-post-sr-options" class="field hidden">
+          <label for="brush-post-sr-scale">Display upscale factor</label>
+          <select id="brush-post-sr-scale">
+            <option value="2">2x (512 × 512)</option>
+            <option value="4" selected>4x (1024 × 1024)</option>
+          </select>
+          <p class="field-hint">Visual display only. Biometric metrics and review records apply to the native 256×256 restoration.</p>
+        </div>
         <p id="picture-restore-note" class="work-note">Protection applies only while preparing the picture. The generated face may look different and is an experimental estimate.</p>
         <div class="feedback-slot"></div>
         <div class="work-actions"><button class="tool-btn" type="button" data-nav="run-back">Back</button><button id="brush-run" class="execute-btn" type="submit" disabled>Restore selected input</button><button id="brush-refresh" class="text-btn" type="button">Check service</button></div>
@@ -295,6 +304,7 @@
       <p class="field-hint">Image diagnostics describe changes in appearance. A paired benchmark requires a clean reference.</p>
       <div id="brush-result-downloads" class="hidden"><a id="brush-result-bundle" class="tool-btn" download="restoration-review-files.zip">Download review files (ZIP)</a><a id="brush-result-multi-bundle" class="tool-btn hidden" download="restoration-multi-frame-audit.zip">Download All Review Files (ZIP)</a></div>
       <div id="brush-full-picture-result" class="hidden"><a id="brush-download-full-picture" class="tool-btn" download="full-image-smoothed.png">Download smoothed full picture (PNG)</a><p id="brush-full-picture-note" class="field-hint">Original framing with Gaussian smoothing in the regions Auto flagged.</p></div>
+      <div id="brush-post-sr-result" class="hidden"><a id="brush-download-post-sr" class="tool-btn hidden" download="restored-display-upscaled.png">Download display upscale (PNG)</a><p id="brush-post-sr-note" class="field-hint">Visual display only. Biometric metrics and review records apply to the native 256×256 restoration.</p></div>
       <p class="field-hint">Results are experimental. A clearer face does not prove identity.</p>
       <div class="feedback-slot"></div>
       <div class="work-actions"><button id="result-back-inspect" class="tool-btn" type="button" data-nav="inspect">Back to Step 1</button><button class="tool-btn" type="button" data-nav="options">Change input settings</button><button id="result-add-more-face" class="tool-btn hidden" type="button">+ Add Another Face / Frame</button><button id="completion-start" class="execute-btn" type="button" disabled>Remove covering</button><button id="completion-manual-start" class="tool-btn" type="button" disabled>Paint manually</button></div>

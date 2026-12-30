@@ -1119,7 +1119,8 @@ def review(ident, mask_raw, proposal_id='', clean_edges=False):
             'visibility': visibility, 'operating_condition': operating_condition}
 
 
-def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, proposal_id=''):
+def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, proposal_id='',
+             enable_post_sr: bool = False, post_sr_scale: int = 4):
     record = session(ident)
     need(mask_confirmed is True and visible_confirmed is True, 'Confirm the removal area and sufficient visible facial structure.')
     approved = record['review']
@@ -1252,6 +1253,18 @@ def generate(ident, mask_raw, review_id, mask_confirmed, visible_confirmed, prop
         elif input_source_name == 'restoration-full-bg.png':
             alt_rgb[neutral_bg] = np.uint8(128)
             response['visible_face_result'] = restoration.url(png(alt_rgb))
+    if enable_post_sr:
+        from .post_sr import apply_post_sr
+
+        sr_rgb, sr_meta = apply_post_sr(
+            final,
+            enable_post_sr=True,
+            scale=post_sr_scale,
+            is_clean_noop=False,
+        )
+        response['post_sr_metadata'] = sr_meta
+        if sr_meta.get('applied'):
+            response['post_sr_result'] = restoration.url(png(sr_rgb))
     return response
 
 
@@ -1320,14 +1333,26 @@ def register(app):
 
     @app.post('/face/completion/generate')
     async def generate_route(request: Request, session_id: str = Form(...), mask: UploadFile = File(...), review_id: str = Form(''),
-                             mask_confirmed: bool = Form(False), visible_confirmed: bool = Form(False), proposal_id: str = Form('')):
+                             mask_confirmed: bool = Form(False), visible_confirmed: bool = Form(False), proposal_id: str = Form(''),
+                             enable_post_sr: bool = Form(False), post_sr_scale: int = Form(4)):
         restoration._enforce_same_origin_post(request)
         if not HEX.fullmatch(session_id or ''):
             raise HTTPException(422, 'Review a current restoration result before completing a covering.')
         raw = await mask.read(MAX_PNG+1)
         if len(raw) > MAX_PNG:
             raise HTTPException(413, 'Use a PNG smaller than 1 MiB.')
-        return await run_in_threadpool(invoke, generate, session_id, raw, review_id, mask_confirmed, visible_confirmed, proposal_id)
+        return await run_in_threadpool(
+            invoke,
+            generate,
+            session_id,
+            raw,
+            review_id,
+            mask_confirmed,
+            visible_confirmed,
+            proposal_id,
+            enable_post_sr,
+            post_sr_scale,
+        )
 
 
 from . import app as restoration

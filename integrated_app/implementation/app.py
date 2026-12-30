@@ -3795,6 +3795,8 @@ def _execute_restore_pipeline(
     prep_preset='auto',
     prep_strength=3.0,
     preview_only=False,
+    enable_post_sr=False,
+    post_sr_scale=4,
 ):
     video_selection = input_review == 'video_capture'
 
@@ -5793,6 +5795,21 @@ def _execute_restore_pipeline(
             result['scanline_cleaned_full_image'] = url(cleaned_full_image)
         if include_bundle:
             result['bundle'] = url(bundle(payloads), 'application/zip')
+        if enable_post_sr:
+            from .post_sr import apply_post_sr, is_clean_noop_restoration
+
+            with Image.open(io.BytesIO(output)) as _sr_im:
+                _sr_rgb = np.asarray(_sr_im.convert('RGB'), dtype=np.uint8)
+            _sr_noop = is_clean_noop_restoration(restoration, metadata)
+            _sr_out, _sr_meta = apply_post_sr(
+                _sr_rgb,
+                enable_post_sr=True,
+                scale=post_sr_scale,
+                is_clean_noop=_sr_noop,
+            )
+            metadata['post_sr'] = _sr_meta
+            if _sr_meta.get('applied'):
+                result['post_sr_result'] = url(png(_sr_out))
         if return_payloads:
             return result, payloads
         return result
@@ -5812,7 +5829,9 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                   apply_periodic_filter: Annotated[bool, Form()] = True,
                   prefilter_token: Annotated[str, Form()] = '',
                   prep_preset: Annotated[str, Form()] = 'auto',
-                  prep_strength: Annotated[float, Form()] = 3.0):
+                  prep_strength: Annotated[float, Form()] = 3.0,
+                  enable_post_sr: Annotated[bool, Form()] = False,
+                  post_sr_scale: Annotated[int, Form()] = 4):
     if request is not None:
         _enforce_same_origin_post(request)
     video_selection = input_review == 'video_capture'
@@ -5852,6 +5871,8 @@ async def restore(file: UploadFile = File(...), input_review: str = Form(''),
                 prefilter_token=prefilter_token,
                 prep_preset=prep_preset,
                 prep_strength=prep_strength,
+                enable_post_sr=enable_post_sr,
+                post_sr_scale=post_sr_scale,
             )
         finally:
             _set_restore_progress(100, 'done', 'Complete', active=False)
